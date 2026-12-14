@@ -1,4 +1,6 @@
-use crate::render::{controls::format_mm_ss, icons, lerp_color, GlassRenderer, TextAlign};
+use crate::render::{
+    controls::format_mm_ss, icons, lerp_color, palette_from_seed, GlassRenderer, TextAlign,
+};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::theme::ThemeTokens;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F};
@@ -35,24 +37,17 @@ fn draw_lyrics_stage(
 ) -> Result<()> {
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
-    let palette = renderer.cached_art_palette.unwrap_or([
-        ambient,
-        lerp_color(ambient, tokens.accent, 0.35),
-        lerp_color(ambient, tokens.accent, 0.65),
-        tokens.accent,
-    ]);
+    let palette = renderer
+        .cached_art_palette
+        .unwrap_or_else(|| palette_from_seed(ambient));
 
     let pulse = if state.live.media.playing {
         state.liquid_pulse.clamp(0.0, 1.0)
     } else {
-        0.08
+        0.0
     };
 
-    let rim_top = lerp_color(
-        tokens.card_rim_top,
-        ambient,
-        (0.10 + pulse * 0.24) * view_alpha,
-    );
+    let rim_top = lerp_color(tokens.card_rim_top, ambient, 0.14 * view_alpha);
     renderer.draw_glass_card(
         stage,
         20.0,
@@ -62,7 +57,9 @@ fn draw_lyrics_stage(
         tokens.card_rim_bottom,
     )?;
 
-    // Liquid thumbnail-color gradient mesh + 4 slow-drifting color pools with subtle pulse
+    // Apple Music–style liquid mesh:
+    // 1. Steady luminous thumbnail colors drifting slowly (never flashing)
+    // 2. Deep dark shadow pools pulsing by growing & shrinking with the beat
     let glow_rect = RectF::new(stage.x + 1.0, stage.y + 1.0, stage.w - 2.0, stage.h - 2.0);
     let stage_cx = stage.x + stage.w * 0.5;
     let stage_cy = stage.y + stage.h * 0.5;
@@ -71,12 +68,11 @@ fn draw_lyrics_stage(
     let (s1, c1) = state.liquid_phase.sin_cos();
     let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
 
-    let grad_alpha = (0.11 + pulse * 0.11) * view_alpha;
-    let mut s0_col = palette[0];
-    let mut s1_col = palette[1];
-    let mut s2_col = palette[3];
-    let mut s3_col = palette[2];
-    for c in [&mut s0_col, &mut s1_col, &mut s2_col, &mut s3_col] {
+    let grad_alpha = 0.25 * view_alpha;
+    let mut s0_col = palette.light_a;
+    let mut s1_col = palette.mid;
+    let mut s2_col = palette.light_b;
+    for c in [&mut s0_col, &mut s1_col, &mut s2_col] {
         c.a = grad_alpha;
     }
     let grad_stops = [
@@ -85,20 +81,16 @@ fn draw_lyrics_stage(
             color: s0_col,
         },
         D2D1_GRADIENT_STOP {
-            position: 0.36,
+            position: 0.48,
             color: s1_col,
         },
         D2D1_GRADIENT_STOP {
-            position: 0.70,
+            position: 1.0,
             color: s2_col,
         },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: s3_col,
-        },
     ];
-    let gx_off = c1 * stage.w * 0.14;
-    let gy_off = s1 * stage.h * 0.16;
+    let gx_off = c1 * stage.w * 0.16;
+    let gy_off = s1 * stage.h * 0.18;
     renderer.draw_rounded_multi_gradient(
         glow_rect,
         19.0,
@@ -113,68 +105,78 @@ fn draw_lyrics_stage(
         &grad_stops,
     )?;
 
-    let pool_alpha = (0.095 + pulse * 0.135) * view_alpha;
-    let pool_rx = stage.w * (0.43 + pulse * 0.12);
-    let pool_ry = stage.h * (0.65 + pulse * 0.16);
-    let pools = [
+    // Steady light & midtone pools
+    let light_pools = [
         (
-            palette[0],
-            stage.x + stage.w * (0.24 + 0.10 * c1),
-            stage.y + stage.h * (0.28 + 0.12 * s1),
+            palette.light_a,
+            stage.x + stage.w * (0.24 + 0.11 * c1),
+            stage.y + stage.h * (0.28 + 0.13 * s1),
+            stage.w * 0.46,
+            stage.h * 0.68,
+            0.23 * view_alpha,
         ),
         (
-            palette[1],
-            stage.x + stage.w * (0.76 - 0.10 * s1),
-            stage.y + stage.h * (0.26 + 0.12 * c1),
+            palette.light_b,
+            stage.x + stage.w * (0.76 - 0.11 * s1),
+            stage.y + stage.h * (0.70 - 0.13 * c1),
+            stage.w * 0.46,
+            stage.h * 0.68,
+            0.22 * view_alpha,
         ),
         (
-            palette[2],
-            stage.x + stage.w * (0.28 + 0.11 * s2),
-            stage.y + stage.h * (0.76 - 0.10 * c1),
-        ),
-        (
-            palette[3],
-            stage.x + stage.w * (0.74 - 0.11 * c2),
-            stage.y + stage.h * (0.74 - 0.11 * s1),
+            palette.mid,
+            stage.x + stage.w * (0.52 + 0.14 * s2),
+            stage.y + stage.h * (0.34 - 0.11 * c2),
+            stage.w * 0.44,
+            stage.h * 0.62,
+            0.20 * view_alpha,
         ),
     ];
 
-    for (base_col, px, py) in pools {
+    for (base_col, px, py, rx, ry, alpha) in light_pools {
         let mut inner = base_col;
-        inner.a = pool_alpha;
+        inner.a = alpha;
         let mut outer = base_col;
         outer.a = 0.0;
-        renderer.draw_rounded_radial_glow(
-            glow_rect,
-            19.0,
-            px,
-            py,
-            pool_rx,
-            pool_ry,
-            inner,
-            outer,
-        )?;
+        renderer.draw_rounded_radial_glow(glow_rect, 19.0, px, py, rx, ry, inner, outer)?;
     }
 
-    // Subtle soft ambient lift around the active lyric line
-    let mut spot_in = lerp_color(
-        lerp_color(palette[0], palette[1], 0.5 + 0.5 * s1),
-        tokens.text_primary,
-        0.14,
-    );
-    spot_in.a = (0.045 + pulse * 0.095) * view_alpha;
-    let mut spot_out = spot_in;
-    spot_out.a = 0.0;
-    renderer.draw_rounded_radial_glow(
-        glow_rect,
-        19.0,
-        stage_cx,
-        (active_cy + stage_cy) * 0.5 - 12.0,
-        stage.w * (0.40 + pulse * 0.08),
-        stage.h * (0.32 + pulse * 0.08),
-        spot_in,
-        spot_out,
-    )?;
+    // Dark shadow pools that pulse by expanding & contracting with the beat/bass
+    let dark_c = lerp_color(palette.dark_a, palette.dark_b, 0.5);
+    let dark_pools = [
+        (
+            palette.dark_a,
+            stage.x + stage.w * (0.72 - 0.13 * c1),
+            stage.y + stage.h * (0.26 + 0.12 * s2),
+            stage.w * (0.32 + pulse * 0.26),
+            stage.h * (0.46 + pulse * 0.36),
+            0.54 * view_alpha,
+        ),
+        (
+            palette.dark_b,
+            stage.x + stage.w * (0.28 + 0.13 * s1),
+            stage.y + stage.h * (0.74 - 0.12 * c1),
+            stage.w * (0.31 + pulse * 0.25),
+            stage.h * (0.45 + pulse * 0.35),
+            0.52 * view_alpha,
+        ),
+        (
+            dark_c,
+            stage_cx + c2 * stage.w * 0.10,
+            stage_cy + s1 * stage.h * 0.10,
+            stage.w * (0.25 + pulse * 0.22),
+            stage.h * (0.38 + pulse * 0.28),
+            0.40 * view_alpha,
+        ),
+    ];
+
+    for (base_col, px, py, rx, ry, alpha) in dark_pools {
+        let mut inner = base_col;
+        inner.a = alpha;
+        let mut outer = base_col;
+        outer.a = 0.0;
+        renderer.draw_rounded_radial_glow(glow_rect, 19.0, px, py, rx, ry, inner, outer)?;
+    }
 
     // Scrolling lyrics viewport: 1 previous line (-1), highlighted active line (0), 3 upcoming lines (+1..+3)
     let clip_rect = RectF::new(
@@ -311,7 +313,7 @@ fn draw_lyrics_stage(
         } else {
             let scale = 0.79 + 0.21 * focus_ease;
             let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, focus_ease);
-            let mut color = lerp_color(base_text, ambient, focus_ease * (0.04 + pulse * 0.06));
+            let mut color = lerp_color(base_text, ambient, focus_ease * 0.05);
             color.a = row_alpha.clamp(0.0, 1.0);
 
             let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 26.0, text_w, 52.0);

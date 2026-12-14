@@ -109,7 +109,7 @@ pub struct GlassRenderer {
     cached_art_key: String,
     cached_art_bmp: Option<ID2D1Bitmap>,
     pub cached_art_glow: Option<D2D1_COLOR_F>,
-    pub cached_art_palette: Option<[D2D1_COLOR_F; 4]>,
+    pub cached_art_palette: Option<ArtLiquidPalette>,
     cached_art_avg: Option<RgbColor>,
     cached_clip_bmps: RefCell<HashMap<u64, ID2D1Bitmap>>,
 }
@@ -684,16 +684,11 @@ impl GlassRenderer {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                 let on_lyrics_tab =
                     state.expanded && !state.settings_open && state.active_tab == TabId::Lyrics;
-                let beat_boost = if on_lyrics_tab && state.live.media.playing {
-                    state.liquid_pulse * 0.11
-                } else {
-                    0.0
-                };
                 let mut inner = glow_base;
                 inner.a = if state.expand_progress < 0.35 {
                     0.22
                 } else if on_lyrics_tab {
-                    (0.11 + beat_boost).clamp(0.10, 0.24)
+                    0.13
                 } else {
                     0.11
                 };
@@ -708,12 +703,12 @@ impl GlassRenderer {
                 };
                 let gy = body.y + body.h * if on_lyrics_tab { 0.45 } else { 0.5 };
                 let rx = if on_lyrics_tab {
-                    (cw * (0.46 + state.liquid_pulse * 0.08)).max(120.0)
+                    (cw * 0.48).max(120.0)
                 } else {
                     (cw * 0.45).max(80.0)
                 };
                 let ry = if on_lyrics_tab {
-                    (ch * (0.72 + state.liquid_pulse * 0.10)).max(80.0)
+                    (ch * 0.74).max(80.0)
                 } else {
                     (ch * 0.85).max(40.0)
                 };
@@ -1107,7 +1102,7 @@ impl GlassRenderer {
         }
         self.cached_art_key = media.art_key.clone();
         self.cached_art_glow = media.art.as_ref().and_then(extract_ambient_color);
-        self.cached_art_palette = media.art.as_ref().and_then(extract_art_palette);
+        self.cached_art_palette = media.art.as_ref().and_then(extract_liquid_palette);
         self.cached_art_avg = media.art.as_ref().and_then(extract_average_accent);
         self.cached_art_bmp = media.art.as_ref().and_then(|thumb| unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
@@ -1554,102 +1549,212 @@ fn extract_average_accent(thumb: &DecodedThumb) -> Option<RgbColor> {
     ))
 }
 
-/// Extracts 4 representative thumbnail colors (from the 4 image quadrants) for liquid gradients.
-fn extract_art_palette(thumb: &DecodedThumb) -> Option<[D2D1_COLOR_F; 4]> {
+/// Multi-shade liquid palette extracted from album art (bright highlights, midtone, and deep dark pools).
+#[derive(Debug, Clone, Copy)]
+pub struct ArtLiquidPalette {
+    pub light_a: D2D1_COLOR_F,
+    pub light_b: D2D1_COLOR_F,
+    pub mid: D2D1_COLOR_F,
+    pub dark_a: D2D1_COLOR_F,
+    pub dark_b: D2D1_COLOR_F,
+}
+
+pub fn palette_from_seed(seed: D2D1_COLOR_F) -> ArtLiquidPalette {
+    let (h, s, _) = rgb_to_hsv(seed.r, seed.g, seed.b);
+    if s < 0.12 {
+        return ArtLiquidPalette {
+            light_a: hsv_to_color(h, 0.08, 0.76),
+            light_b: hsv_to_color(h, 0.06, 0.58),
+            mid: hsv_to_color(h, 0.08, 0.38),
+            dark_a: hsv_to_color(h, 0.10, 0.12),
+            dark_b: hsv_to_color(h, 0.08, 0.18),
+        };
+    }
+    ArtLiquidPalette {
+        light_a: hsv_to_color(h, (s * 0.78).clamp(0.32, 0.85), 0.80),
+        light_b: hsv_to_color(wrap_hue(h + 30.0), (s * 0.74).clamp(0.30, 0.82), 0.74),
+        mid: hsv_to_color(wrap_hue(h - 26.0), (s * 0.92).clamp(0.38, 0.92), 0.46),
+        dark_a: hsv_to_color(wrap_hue(h - 14.0), (s * 1.08).clamp(0.48, 0.95), 0.15),
+        dark_b: hsv_to_color(wrap_hue(h + 22.0), (s * 1.02).clamp(0.45, 0.92), 0.21),
+    }
+}
+
+#[inline]
+fn wrap_hue(h: f32) -> f32 {
+    let r = h % 360.0;
+    if r < 0.0 { r + 360.0 } else { r }
+}
+
+#[inline]
+fn hue_dist(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs();
+    d.min(360.0 - d)
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let s = if max > 0.0001 { delta / max } else { 0.0 };
+    let h = if delta <= 0.0001 {
+        0.0
+    } else if (max - r).abs() < 0.0001 {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if (max - g).abs() < 0.0001 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    (wrap_hue(h), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+fn hsv_to_color(h: f32, s: f32, v: f32) -> D2D1_COLOR_F {
+    let h = wrap_hue(h);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    D2D1_COLOR_F {
+        r: (r1 + m).clamp(0.0, 1.0),
+        g: (g1 + m).clamp(0.0, 1.0),
+        b: (b1 + m).clamp(0.0, 1.0),
+        a: 1.0,
+    }
+}
+
+/// Extracts an Apple Music–style multi-shade palette (highlights, midtone, and deep dark shadows)
+/// from the thumbnail, synthesizing harmonious shades when the cover is mostly one hue.
+fn extract_liquid_palette(thumb: &DecodedThumb) -> Option<ArtLiquidPalette> {
     let w = thumb.width as usize;
     let h = thumb.height as usize;
     if w < 2 || h < 2 || thumb.bgra.len() < w * h * 4 {
         return None;
     }
 
-    let x_mid = w / 2;
-    let y_mid = h / 2;
-    let step_x = (x_mid / 16).max(1);
-    let step_y = (y_mid / 16).max(1);
+    #[derive(Clone, Copy, Default)]
+    struct HueBin {
+        weight: f32,
+        wr: f32,
+        wg: f32,
+        wb: f32,
+    }
 
-    let quadrants = [
-        (0, x_mid, 0, y_mid),
-        (x_mid, w, 0, y_mid),
-        (0, x_mid, y_mid, h),
-        (x_mid, w, y_mid, h),
-    ];
+    let mut bins = [HueBin::default(); 12];
+    let mut avg_r = 0.0f32;
+    let mut avg_g = 0.0f32;
+    let mut avg_b = 0.0f32;
+    let mut avg_n = 0u32;
 
-    let fallback = extract_ambient_color(thumb).unwrap_or(D2D1_COLOR_F {
-        r: 0.45,
-        g: 0.52,
-        b: 0.68,
-        a: 1.0,
-    });
-    let mut palette = [fallback; 4];
+    let step_x = (w / 24).max(1);
+    let step_y = (h / 24).max(1);
 
-    for (qi, &(x0, x1, y0, y1)) in quadrants.iter().enumerate() {
-        let mut wr = 0.0f32;
-        let mut wg = 0.0f32;
-        let mut wb = 0.0f32;
-        let mut wsum = 0.0f32;
-        let mut best_score = 0.0f32;
-        let mut best_rgb = (fallback.r, fallback.g, fallback.b);
-
-        for y in (y0..y1).step_by(step_y) {
-            for x in (x0..x1).step_by(step_x) {
-                let off = (y * w + x) * 4;
-                let a = thumb.bgra[off + 3] as f32 / 255.0;
-                if a < 0.45 {
-                    continue;
-                }
-                let b = (thumb.bgra[off] as f32 / 255.0 / a).clamp(0.0, 1.0);
-                let g = (thumb.bgra[off + 1] as f32 / 255.0 / a).clamp(0.0, 1.0);
-                let r = (thumb.bgra[off + 2] as f32 / 255.0 / a).clamp(0.0, 1.0);
-
-                let max = r.max(g).max(b);
-                let min = r.min(g).min(b);
-                let sat = if max > 0.02 { (max - min) / max } else { 0.0 };
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                if lum < 0.05 || lum > 0.94 {
-                    continue;
-                }
-
-                let weight = 0.25 + sat * sat * 1.4;
-                wr += r * weight;
-                wg += g * weight;
-                wb += b * weight;
-                wsum += weight;
-
-                let score = sat * sat * (0.45 + lum * 0.55);
-                if score > best_score {
-                    best_score = score;
-                    best_rgb = (r, g, b);
-                }
+    for y in (0..h).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let off = (y * w + x) * 4;
+            let a = thumb.bgra[off + 3] as f32 / 255.0;
+            if a < 0.45 {
+                continue;
             }
-        }
+            let b = (thumb.bgra[off] as f32 / 255.0 / a).clamp(0.0, 1.0);
+            let g = (thumb.bgra[off + 1] as f32 / 255.0 / a).clamp(0.0, 1.0);
+            let r = (thumb.bgra[off + 2] as f32 / 255.0 / a).clamp(0.0, 1.0);
+            avg_r += r;
+            avg_g += g;
+            avg_b += b;
+            avg_n += 1;
 
-        if wsum > 0.01 {
-            let avg_r = wr / wsum;
-            let avg_g = wg / wsum;
-            let avg_b = wb / wsum;
-            let mut r = avg_r * 0.68 + best_rgb.0 * 0.32;
-            let mut g = avg_g * 0.68 + best_rgb.1 * 0.32;
-            let mut b = avg_b * 0.68 + best_rgb.2 * 0.32;
-
-            // Keep very dark quadrant colors rich enough to glow softly on dark glass
-            let max = r.max(g).max(b);
-            if max < 0.48 && max > 0.04 {
-                let scale = 0.58 / max;
-                r = (r * scale).clamp(0.0, 1.0);
-                g = (g * scale).clamp(0.0, 1.0);
-                b = (b * scale).clamp(0.0, 1.0);
+            let (hue, sat, val) = rgb_to_hsv(r, g, b);
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if sat < 0.14 || val < 0.06 || lum > 0.94 {
+                continue;
             }
-
-            palette[qi] = D2D1_COLOR_F {
-                r: r.clamp(0.0, 1.0),
-                g: g.clamp(0.0, 1.0),
-                b: b.clamp(0.0, 1.0),
-                a: 1.0,
-            };
+            let bi = ((hue / 30.0).floor() as usize).min(11);
+            let weight = 0.25 + sat * sat * 1.5;
+            bins[bi].weight += weight;
+            bins[bi].wr += r * weight;
+            bins[bi].wg += g * weight;
+            bins[bi].wb += b * weight;
         }
     }
 
-    Some(palette)
+    let mut ranked: Vec<(f32, f32, f32)> = bins
+        .iter()
+        .filter(|b| b.weight > 0.01)
+        .map(|b| {
+            let r = b.wr / b.weight;
+            let g = b.wg / b.weight;
+            let bl = b.wb / b.weight;
+            let (hue, sat, _) = rgb_to_hsv(r, g, bl);
+            (b.weight, hue, sat)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    if ranked.is_empty() {
+        if avg_n == 0 {
+            return None;
+        }
+        let n = avg_n as f32;
+        return Some(palette_from_seed(D2D1_COLOR_F {
+            r: avg_r / n,
+            g: avg_g / n,
+            b: avg_b / n,
+            a: 1.0,
+        }));
+    }
+
+    let (w0, h0, s0) = ranked[0];
+    let sec = ranked
+        .iter()
+        .skip(1)
+        .find(|&&(w_i, h_i, _)| w_i >= w0 * 0.10 && hue_dist(h_i, h0) >= 38.0)
+        .copied();
+    let ter = ranked
+        .iter()
+        .skip(1)
+        .find(|&&(w_i, h_i, _)| {
+            w_i >= w0 * 0.08
+                && hue_dist(h_i, h0) >= 38.0
+                && sec.map_or(true, |(_, h1, _)| hue_dist(h_i, h1) >= 38.0)
+        })
+        .copied();
+
+    let light_a = hsv_to_color(h0, (s0 * 0.78).clamp(0.32, 0.85), 0.80);
+    let light_b = match sec {
+        Some((_, h1, s1)) => hsv_to_color(h1, (s1 * 0.85).clamp(0.34, 0.88), 0.76),
+        None => hsv_to_color(wrap_hue(h0 + 30.0), (s0 * 0.74).clamp(0.30, 0.82), 0.74),
+    };
+    let mid = match ter {
+        Some((_, h2, s2)) => hsv_to_color(h2, (s2 * 0.92).clamp(0.38, 0.92), 0.48),
+        None => hsv_to_color(wrap_hue(h0 - 26.0), (s0 * 0.92).clamp(0.38, 0.92), 0.46),
+    };
+    let dark_a = hsv_to_color(wrap_hue(h0 - 14.0), (s0 * 1.08).clamp(0.48, 0.95), 0.15);
+    let dark_b = match sec {
+        Some((_, h1, s1)) => hsv_to_color(h1, (s1 * 1.05).clamp(0.45, 0.92), 0.19),
+        None => hsv_to_color(wrap_hue(h0 + 22.0), (s0 * 1.02).clamp(0.45, 0.92), 0.21),
+    };
+
+    Some(ArtLiquidPalette {
+        light_a,
+        light_b,
+        mid,
+        dark_a,
+        dark_b,
+    })
 }
 
 pub fn draw_gear_icon(
@@ -1727,5 +1832,57 @@ pub fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
         g: a.g + (b.g - a.g) * t,
         b: a.b + (b.b - a.b) * t,
         a: a.a + (b.a - a.a) * t,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_liquid_palette, rgb_to_hsv};
+    use crate::sys::media::DecodedThumb;
+
+    #[test]
+    fn monochrome_purple_thumb_produces_distinct_light_and_dark_shades() {
+        let mut bgra = Vec::with_capacity(24 * 24 * 4);
+        for _ in 0..(24 * 24) {
+            bgra.extend_from_slice(&[210, 60, 145, 255]); // rich purple
+        }
+        let thumb = DecodedThumb {
+            width: 24,
+            height: 24,
+            bgra,
+        };
+        let pal = extract_liquid_palette(&thumb).expect("palette");
+        let (ha, _, va) = rgb_to_hsv(pal.light_a.r, pal.light_a.g, pal.light_a.b);
+        let (hb, _, vb) = rgb_to_hsv(pal.light_b.r, pal.light_b.g, pal.light_b.b);
+        let (_, _, vda) = rgb_to_hsv(pal.dark_a.r, pal.dark_a.g, pal.dark_a.b);
+        let (_, _, vdb) = rgb_to_hsv(pal.dark_b.r, pal.dark_b.g, pal.dark_b.b);
+
+        assert!(va > 0.70 && vb > 0.65);
+        assert!(vda < 0.22 && vdb < 0.25);
+        assert!((ha - hb).abs() > 15.0);
+    }
+
+    #[test]
+    fn bicolor_thumb_preserves_both_distinct_hues() {
+        let mut bgra = Vec::with_capacity(24 * 24 * 4);
+        for y in 0..24 {
+            for _x in 0..24 {
+                if y < 14 {
+                    bgra.extend_from_slice(&[210, 60, 145, 255]); // purple
+                } else {
+                    bgra.extend_from_slice(&[220, 200, 40, 255]); // cyan-teal
+                }
+            }
+        }
+        let thumb = DecodedThumb {
+            width: 24,
+            height: 24,
+            bgra,
+        };
+        let pal = extract_liquid_palette(&thumb).expect("palette");
+        let (ha, _, _) = rgb_to_hsv(pal.light_a.r, pal.light_a.g, pal.light_a.b);
+        let (hb, _, _) = rgb_to_hsv(pal.light_b.r, pal.light_b.g, pal.light_b.b);
+        let diff = (ha - hb).abs().min(360.0 - (ha - hb).abs());
+        assert!(diff > 50.0, "expected distinct hues, got {ha} and {hb}");
     }
 }
