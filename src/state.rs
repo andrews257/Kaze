@@ -628,7 +628,7 @@ impl AppState {
     }
 
     pub fn should_hide(&self) -> bool {
-        if self.expanded {
+        if self.expanded || (self.lyrics_mode && self.has_synced_lyrics()) {
             return false;
         }
         match self.config.visibility_mode {

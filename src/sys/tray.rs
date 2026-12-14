@@ -78,7 +78,7 @@ impl TrayIcon {
             append_check_item(
                 hmenu,
                 CMD_VIS_SMART,
-                "Smart (hide in fullscreen)\0",
+                "Smart (hide in fullscreen / max)\0",
                 current_mode == VisibilityMode::SmartFullscreenHide,
             );
             append_check_item(

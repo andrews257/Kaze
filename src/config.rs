@@ -17,7 +17,7 @@ pub enum VisibilityMode {
 impl VisibilityMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::SmartFullscreenHide => "Smart (hide in fullscreen)",
+            Self::SmartFullscreenHide => "Smart (hide in fullscreen & max)",
             Self::AlwaysVisible => "Always visible",
             Self::AutoHideTopHover => "Auto-hide (top-edge hover)",
         }
@@ -26,7 +26,7 @@ impl VisibilityMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::SmartFullscreenHide => {
-                "Stays on top normally; tucks away in fullscreen games or browsers and peeks on top-edge hover."
+                "Stays on desktop and floating apps; tucks away when maximized or fullscreen and peeks on top hover."
             }
             Self::AlwaysVisible => "Remains pinned at the top edge even over fullscreen apps.",
             Self::AutoHideTopHover => "Hidden by default; slides down whenever your cursor meets the top edge.",

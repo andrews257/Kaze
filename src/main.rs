@@ -318,6 +318,9 @@ unsafe extern "system" fn wnd_proc(
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
                 {
+                    if !rt.state.should_hide() {
+                        ensure_visible(rt);
+                    }
                     ensure_anim_timer(rt);
                 }
             });
@@ -881,6 +884,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     // 2. Top-edge hover peek logic when hidden
     let needs_peek_check = !rt.state.expanded
+        && !(rt.state.lyrics_mode && rt.state.has_synced_lyrics())
         && matches!(
             rt.state.config.visibility_mode,
             VisibilityMode::SmartFullscreenHide | VisibilityMode::AutoHideTopHover
@@ -1252,6 +1256,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.active_lyric_idx = None;
             rt.state.spring_lyric.set(0.0);
             rt.state.dirty = true;
+            if !rt.state.should_hide() {
+                ensure_visible(rt);
+            }
             ensure_anim_timer(rt);
         }
         HitAction::NudgeLyrics(dir) => {

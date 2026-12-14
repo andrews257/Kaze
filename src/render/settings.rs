@@ -78,7 +78,7 @@ pub fn draw_settings_view(
     )?;
     renderer.draw_text(
         if state.fullscreen_active {
-            "Detector: Fullscreen app active"
+            "Detector: Fullscreen / maximized active"
         } else {
             "Detector: Desktop / windowed"
         },

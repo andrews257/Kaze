@@ -431,7 +431,11 @@ impl GlassRenderer {
         }
         if state.lyrics_mode && state.has_synced_lyrics() {
             let line = state.active_lyric_text().1.to_string();
-            let measured = self.measure_text_width(&line, &self.font_label);
+            let measured = if line.is_empty() {
+                136.0
+            } else {
+                self.measure_text_width(&line, &self.font_label)
+            };
             if (measured - state.lyric_display_width).abs() > 1.0 {
                 state.lyric_display_width = measured;
             }

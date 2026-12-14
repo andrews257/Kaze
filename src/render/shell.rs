@@ -190,18 +190,59 @@ pub fn draw_compact_notch(
         let dy = (1.0 - ease) * 8.0;
         let line = state.active_lyric_text().1.to_string();
         let text_rect = RectF::new(title_x, body.y + 2.0, title_w, body.h - 4.0);
-        let mut color = lerp_color(mt.text_primary, ambient_tint, 0.14);
-        color.a *= (0.18 + 0.82 * ease).clamp(0.0, 1.0);
 
-        renderer.push_clip(text_rect);
-        renderer.draw_text(
-            &line,
-            &renderer.font_label,
-            text_rect.offset(0.0, dy),
-            color,
-            TextAlign::LeftCenter,
-        )?;
-        renderer.pop_clip();
+        if line.is_empty() {
+            // Flowing liquid wave animation for explicit `.lrc` instrumental break markers
+            let pitch = 5.4;
+            let bar_w = 2.4;
+            let max_bars = ((title_w - 8.0) / pitch).floor().clamp(8.0, 20.0) as usize;
+            let span_w = (max_bars.saturating_sub(1)) as f32 * pitch + bar_w;
+            let start_x = text_rect.x + (text_rect.w - span_w) * 0.5;
+            let cy = text_rect.y + text_rect.h * 0.5 + (1.0 - ease) * 4.0;
+            let peak = state.live.audio.peak;
+            let alpha = (0.20 + 0.80 * ease).clamp(0.0, 1.0);
+
+            for i in 0..max_bars {
+                let u = if max_bars > 1 {
+                    i as f32 / (max_bars - 1) as f32
+                } else {
+                    0.5
+                };
+                let arch = (std::f32::consts::PI * u).sin().clamp(0.0, 1.0).powf(0.75);
+                let envelope = 0.25 + 0.75 * arch;
+                let level = if state.live.media.playing {
+                    let w1 = 0.5 + 0.5 * (state.wave_phase - i as f32 * 0.52).sin();
+                    let w2 = 0.5 + 0.5 * (state.wave_phase * 2.0 + i as f32 * 0.85).cos();
+                    let eq = state.wave_bars[i % 5];
+                    ((0.18 + (0.56 * w1 + 0.26 * w2 + 0.18 * eq) * (0.55 + peak * 0.55)) * envelope)
+                        .clamp(0.14, 1.0)
+                } else {
+                    (0.22 * envelope).clamp(0.14, 1.0)
+                };
+                let bh = (3.0 + level * 15.0 * (0.65 + 0.35 * ease)).clamp(3.0, 18.0);
+                let mut color = lerp_color(mt.text_secondary, ambient_tint, 0.30 + 0.65 * level);
+                color.a *= alpha;
+                renderer.draw_rounded_card(
+                    RectF::new(start_x + i as f32 * pitch, cy - bh * 0.5, bar_w, bh),
+                    bar_w * 0.5,
+                    color,
+                    None,
+                )?;
+            }
+        } else {
+            let mut color = lerp_color(mt.text_primary, ambient_tint, 0.14);
+            color.a *= (0.18 + 0.82 * ease).clamp(0.0, 1.0);
+
+            renderer.push_clip(text_rect);
+            renderer.draw_text(
+                &line,
+                &renderer.font_label,
+                text_rect.offset(0.0, dy),
+                color,
+                TextAlign::LeftCenter,
+            )?;
+            renderer.pop_clip();
+        }
     } else {
         renderer.draw_text(
             &state.live.media.title,

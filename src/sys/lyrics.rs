@@ -144,15 +144,24 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
 
         let text = rest.trim();
-        if timestamps.is_empty() || text.is_empty() {
+        if timestamps.is_empty() {
             continue;
         }
+        let clean = if is_instrumental_marker(text) {
+            ""
+        } else {
+            text
+        };
         for t in timestamps {
             lines.push(LyricLine {
                 time_secs: t,
-                text: text.to_string(),
+                text: clean.to_string(),
             });
         }
+    }
+
+    if !lines.iter().any(|l| !l.text.is_empty()) {
+        return Vec::new();
     }
 
     lines.sort_by(|a, b| {
@@ -161,6 +170,10 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     lines
+}
+
+fn is_instrumental_marker(s: &str) -> bool {
+    matches!(s, "" | "~" | "♪" | "♫" | "..." | "•••")
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
@@ -280,5 +293,22 @@ mod tests {
             clean_artist_text("BLACKPINK, Selena Gomez"),
             "BLACKPINK"
         );
+    }
+
+    #[test]
+    fn preserves_explicit_break_markers() {
+        let raw = "\
+[01:12.40] Last vocal line
+[01:16.80]
+[01:34.10] Next verse line
+";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "Last vocal line");
+        assert_eq!(lines[1].text, "");
+        assert!((lines[1].time_secs - 76.80).abs() < 0.001);
+        assert_eq!(lines[2].text, "Next verse line");
+
+        assert!(parse_lrc("[00:10.00]\n[00:20.00]").is_empty());
     }
 }

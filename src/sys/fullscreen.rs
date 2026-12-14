@@ -8,8 +8,8 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic,
-    IsWindowVisible, IsZoomed, GWL_STYLE, WS_CAPTION,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    IsZoomed,
 };
 
 /// Returns the primary monitor bounds (rcMonitor).
@@ -33,8 +33,8 @@ pub fn primary_monitor_rect() -> RECT {
     }
 }
 
-/// Detects whether a fullscreen application, browser (F11 / video), or game is active.
-/// Desktop/home screen and normal windowed/maximized apps return false.
+/// Detects whether a fullscreen or maximized application is active on screen.
+/// Desktop/home screen and floating/snapped windows return false.
 pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
@@ -73,6 +73,9 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             }
         }
 
+        let primary_hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+
         let mut win_rect = RECT::default();
         if GetWindowRect(fg, &mut win_rect).is_err() {
             return false;
@@ -86,7 +89,6 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             std::mem::size_of::<RECT>() as u32,
         );
 
-        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let mut mon_info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -104,30 +106,25 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             && ext_rect.right >= mr.right - 2
             && ext_rect.bottom >= mr.bottom - 2;
 
-        if !covers_monitor {
-            return false;
-        }
-
-        let has_visible_taskbar = wr.left > mr.left
-            || wr.top > mr.top
-            || wr.right < mr.right
-            || wr.bottom < mr.bottom;
-
-        if has_visible_taskbar {
-            // Normal maximized windows stop at rcWork; covering rcMonitor means true fullscreen.
+        if covers_monitor {
             return true;
         }
 
-        // Taskbar is auto-hidden (rcWork == rcMonitor): distinguish maximized vs fullscreen.
-        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-        let zoomed = IsZoomed(fg).as_bool();
-        if !has_caption || !zoomed {
-            return true;
+        // Also treat maximized / work-area-filling windows on Athena's monitor as obscured.
+        if hmon == primary_hmon {
+            if IsZoomed(fg).as_bool() {
+                return true;
+            }
+            let covers_work_area = ext_rect.left <= wr.left + 4
+                && ext_rect.top <= wr.top + 4
+                && ext_rect.right >= wr.right - 4
+                && ext_rect.bottom >= wr.bottom - 4;
+            if covers_work_area {
+                return true;
+            }
         }
 
-        // Normal maximized windows have an invisible negative resize frame overhang (< mr.top - 2).
-        win_rect.top >= mr.top - 2
+        false
     }
 }
 
