@@ -38,7 +38,7 @@ pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
             });
             sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
             sink.Close()?;
-            renderer.rt.DrawGeometry(&geom, &brush, 1.5, None);
+            renderer.rt.DrawGeometry(&geom, &brush, 1.5, Some(&renderer.round_stroke));
         }
         renderer.rt.FillEllipse(
             &D2D1_ELLIPSE {
@@ -78,11 +78,11 @@ pub fn draw_bluetooth(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_CO
             x: cx - w,
             y: cy + h * 0.42,
         };
-        renderer.rt.DrawLine(p_top, p_bot, &brush, 1.4, None);
-        renderer.rt.DrawLine(p_top, p_tr, &brush, 1.4, None);
-        renderer.rt.DrawLine(p_tr, p_bl, &brush, 1.4, None);
-        renderer.rt.DrawLine(p_bot, p_br, &brush, 1.4, None);
-        renderer.rt.DrawLine(p_br, p_tl, &brush, 1.4, None);
+        renderer.rt.DrawLine(p_top, p_bot, &brush, 1.4, Some(&renderer.round_stroke));
+        renderer.rt.DrawLine(p_top, p_tr, &brush, 1.4, Some(&renderer.round_stroke));
+        renderer.rt.DrawLine(p_tr, p_bl, &brush, 1.4, Some(&renderer.round_stroke));
+        renderer.rt.DrawLine(p_bot, p_br, &brush, 1.4, Some(&renderer.round_stroke));
+        renderer.rt.DrawLine(p_br, p_tl, &brush, 1.4, Some(&renderer.round_stroke));
     }
     Ok(())
 }
@@ -141,7 +141,7 @@ pub fn draw_speaker(
                 },
                 &brush,
                 1.5,
-                None,
+                Some(&renderer.round_stroke),
             );
             renderer.rt.DrawLine(
                 D2D_POINT_2F {
@@ -154,7 +154,7 @@ pub fn draw_speaker(
                 },
                 &brush,
                 1.5,
-                None,
+                Some(&renderer.round_stroke),
             );
         } else {
             for r in [3.5f32, 6.2] {
@@ -182,7 +182,7 @@ pub fn draw_speaker(
                 });
                 s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
                 s.Close()?;
-                renderer.rt.DrawGeometry(&arc, &brush, 1.4, None);
+                renderer.rt.DrawGeometry(&arc, &brush, 1.4, Some(&renderer.round_stroke));
             }
         }
     }
@@ -216,7 +216,7 @@ pub fn draw_sun(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F)
                 },
                 &brush,
                 1.35,
-                None,
+                Some(&renderer.round_stroke),
             );
         }
     }
@@ -439,7 +439,7 @@ pub fn draw_skip(
             },
             &brush,
             1.6,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -470,7 +470,7 @@ pub fn draw_music_note(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_C
             },
             &brush,
             1.6,
-            None,
+            Some(&renderer.round_stroke),
         );
         renderer.rt.DrawLine(
             D2D_POINT_2F {
@@ -483,7 +483,7 @@ pub fn draw_music_note(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_C
             },
             &brush,
             1.8,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -512,8 +512,8 @@ pub fn draw_chevron_h(
             x: cx - size * 0.45 * dir,
             y: cy + size,
         };
-        renderer.rt.DrawLine(top, tip, &brush, 1.5, None);
-        renderer.rt.DrawLine(tip, bot, &brush, 1.5, None);
+        renderer.rt.DrawLine(top, tip, &brush, 1.5, Some(&renderer.round_stroke));
+        renderer.rt.DrawLine(tip, bot, &brush, 1.5, Some(&renderer.round_stroke));
     }
     Ok(())
 }
@@ -565,7 +565,7 @@ pub fn draw_mic(
         });
         s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
         s.Close()?;
-        renderer.rt.DrawGeometry(&arc, &brush, 1.35, None);
+        renderer.rt.DrawGeometry(&arc, &brush, 1.35, Some(&renderer.round_stroke));
 
         // Stem & base
         renderer.rt.DrawLine(
@@ -573,7 +573,7 @@ pub fn draw_mic(
             D2D_POINT_2F { x: cx, y: cy + 6.2 },
             &brush,
             1.35,
-            None,
+            Some(&renderer.round_stroke),
         );
         renderer.rt.DrawLine(
             D2D_POINT_2F {
@@ -586,7 +586,7 @@ pub fn draw_mic(
             },
             &brush,
             1.35,
-            None,
+            Some(&renderer.round_stroke),
         );
 
         if muted {
@@ -601,7 +601,7 @@ pub fn draw_mic(
                 },
                 &brush,
                 1.6,
-                None,
+                Some(&renderer.round_stroke),
             );
         }
     }
@@ -657,7 +657,7 @@ pub fn draw_lock(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
         });
         s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
         s.Close()?;
-        renderer.rt.DrawGeometry(&arc, &brush, 1.5, None);
+        renderer.rt.DrawGeometry(&arc, &brush, 1.5, Some(&renderer.round_stroke));
     }
     Ok(())
 }
@@ -690,7 +690,7 @@ pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLO
         });
         s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
         s.Close()?;
-        renderer.rt.DrawGeometry(&arc, &brush, 1.5, None);
+        renderer.rt.DrawGeometry(&arc, &brush, 1.5, Some(&renderer.round_stroke));
 
         // Arrowhead near top-right
         let tip = D2D_POINT_2F {
@@ -705,7 +705,7 @@ pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLO
             },
             &brush,
             1.45,
-            None,
+            Some(&renderer.round_stroke),
         );
         renderer.rt.DrawLine(
             tip,
@@ -715,7 +715,7 @@ pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLO
             },
             &brush,
             1.45,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -754,14 +754,14 @@ pub fn draw_power_symbol(
         });
         s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
         s.Close()?;
-        renderer.rt.DrawGeometry(&arc, &brush, 1.55, None);
+        renderer.rt.DrawGeometry(&arc, &brush, 1.55, Some(&renderer.round_stroke));
 
         renderer.rt.DrawLine(
             D2D_POINT_2F { x: cx, y: cy - 6.8 },
             D2D_POINT_2F { x: cx, y: cy - 0.8 },
             &brush,
             1.65,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -794,7 +794,7 @@ pub fn draw_search(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR
             },
             &brush,
             1.5,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -849,7 +849,7 @@ pub fn draw_doc_text(
                 },
                 &brush,
                 1.4,
-                None,
+                Some(&renderer.round_stroke),
             );
         }
     }
@@ -880,7 +880,7 @@ pub fn draw_pin(
             D2D_POINT_2F { x: cx, y: cy + 5.6 },
             &brush,
             1.4,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -906,7 +906,7 @@ pub fn draw_close_x(
             },
             &brush,
             1.4,
-            None,
+            Some(&renderer.round_stroke),
         );
         renderer.rt.DrawLine(
             D2D_POINT_2F {
@@ -919,7 +919,7 @@ pub fn draw_close_x(
             },
             &brush,
             1.4,
-            None,
+            Some(&renderer.round_stroke),
         );
     }
     Ok(())
@@ -993,7 +993,7 @@ pub fn draw_weather(
                     },
                     &rain_brush,
                     1.35,
-                    None,
+                    Some(&renderer.round_stroke),
                 );
             }
         }

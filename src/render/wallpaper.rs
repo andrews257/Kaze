@@ -1,4 +1,4 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::theme::ThemeTokens;
 use windows::core::Result;
@@ -57,41 +57,26 @@ pub fn draw_wallpaper_tab(
     // Carousel < > Buttons
     for (rect, is_right, step) in [(prev_rect, false, -1), (next_rect, true, 1)] {
         let action = HitAction::ScrollWallpapers(step);
-        let hovered = state.hover_action == Some(action);
+        let hover_t = state.hover_t(action);
         state.hit_regions.push(HitRegion { rect, action });
-        renderer.draw_glass_card(
-            rect,
-            9.0,
-            if hovered {
-                tokens.card_hover_top
-            } else {
-                tokens.card_top
-            },
-            if hovered {
-                tokens.card_hover_bottom
-            } else {
-                tokens.card_bottom
-            },
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )?;
+        renderer.draw_interactive_card(state, rect, 9.0, false, action, tokens)?;
         icons::draw_chevron_h(
             renderer,
             rect.x + rect.w * 0.5,
             rect.y + rect.h * 0.5,
             is_right,
             4.0,
-            if hovered {
-                tokens.text_primary
-            } else {
-                tokens.text_secondary
-            },
+            lerp_color(tokens.text_secondary, tokens.text_primary, hover_t),
         )?;
     }
 
     // Apply Button
     let can_apply = selected.map(|w| !w.is_active).unwrap_or(false);
-    let apply_hover = can_apply && state.hover_action == Some(HitAction::ApplyWallpaper);
+    let apply_hover = if can_apply {
+        state.hover_t(HitAction::ApplyWallpaper)
+    } else {
+        0.0
+    };
     if can_apply {
         state.hit_regions.push(HitRegion {
             rect: apply_rect,
@@ -100,11 +85,7 @@ pub fn draw_wallpaper_tab(
         renderer.draw_rounded_card(
             apply_rect,
             9.0,
-            if apply_hover {
-                tokens.text_primary
-            } else {
-                tokens.accent
-            },
+            lerp_color(tokens.accent, tokens.text_primary, apply_hover),
             None,
         )?;
         renderer.draw_text(
@@ -137,33 +118,14 @@ pub fn draw_wallpaper_tab(
         (folder_rect, HitAction::PickWallpaperFolder, "Folder"),
         (scan_rect, HitAction::RefreshWallpapers, "Scan"),
     ] {
-        let hovered = state.hover_action == Some(action);
+        let hover_t = state.hover_t(action);
         state.hit_regions.push(HitRegion { rect, action });
-        renderer.draw_glass_card(
-            rect,
-            9.0,
-            if hovered {
-                tokens.card_hover_top
-            } else {
-                tokens.card_top
-            },
-            if hovered {
-                tokens.card_hover_bottom
-            } else {
-                tokens.card_bottom
-            },
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )?;
+        renderer.draw_interactive_card(state, rect, 9.0, false, action, tokens)?;
         renderer.draw_text(
             label,
             &renderer.font_small,
             rect,
-            if hovered {
-                tokens.text_primary
-            } else {
-                tokens.text_secondary
-            },
+            lerp_color(tokens.text_secondary, tokens.text_primary, hover_t),
             TextAlign::Center,
         )?;
     }
@@ -225,35 +187,12 @@ pub fn draw_wallpaper_tab(
         let card = RectF::new(cx, car_rect.y, card_w, card_h);
         let action = HitAction::SelectWallpaper(*id);
         let is_selected = selected_id == Some(*id);
-        let hovered = state.hover_action == Some(action);
 
         if let Some(vis) = card.intersect(car_rect) {
             state.hit_regions.push(HitRegion { rect: vis, action });
         }
 
-        let (ft, fb, rt, rb) = if *is_active || is_selected {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(card, 12.0, ft, fb, rt, rb)?;
+        renderer.draw_interactive_card(state, card, 12.0, *is_active || is_selected, action, tokens)?;
 
         let thumb_rect = RectF::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, card_h - 46.0);
         let drawn = state.live.wallpapers[idx]

@@ -1,4 +1,4 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::theme::ThemeTokens;
 use windows::core::Result;
@@ -19,36 +19,31 @@ pub fn draw_apps_tab(
     let search_w = (content.w - scan_w - count_w - 16.0).max(200.0);
 
     let search_rect = RectF::new(content.x, content.y, search_w, bar_h);
-    let search_hover = state.hover_action == Some(HitAction::FocusAppsSearch);
+    let search_hover = state.hover_t(HitAction::FocusAppsSearch);
     state.hit_regions.push(HitRegion {
         rect: search_rect,
         action: HitAction::FocusAppsSearch,
     });
 
-    renderer.draw_glass_card(
-        search_rect,
-        10.0,
-        if state.apps_search_active {
-            tokens.nav_pill_active_top
-        } else if search_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if state.apps_search_active {
-            tokens.nav_pill_active_bottom
-        } else if search_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        if state.apps_search_active {
-            tokens.accent_stroke
-        } else {
-            tokens.card_rim_top
-        },
-        tokens.card_rim_bottom,
-    )?;
+    if state.apps_search_active {
+        renderer.draw_glass_card(
+            search_rect,
+            10.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            tokens.accent_stroke,
+            tokens.card_rim_bottom,
+        )?;
+    } else if search_hover > 0.01 {
+        renderer.draw_rounded_card(
+            search_rect,
+            10.0,
+            lerp_color(tokens.surface_sunken, tokens.card_hover_top, search_hover * 0.45),
+            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, search_hover)),
+        )?;
+    } else {
+        renderer.draw_sunken_field(search_rect, 10.0, tokens)?;
+    }
 
     icons::draw_search(
         renderer,
@@ -129,27 +124,11 @@ pub fn draw_apps_tab(
     )?;
 
     let scan_rect = RectF::new(content.x + content.w - scan_w, content.y, scan_w, bar_h);
-    let scan_hover = state.hover_action == Some(HitAction::RefreshApps);
     state.hit_regions.push(HitRegion {
         rect: scan_rect,
         action: HitAction::RefreshApps,
     });
-    renderer.draw_glass_card(
-        scan_rect,
-        10.0,
-        if scan_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if scan_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
+    renderer.draw_interactive_card(state, scan_rect, 10.0, false, HitAction::RefreshApps, tokens)?;
     renderer.draw_text(
         "Scan",
         &renderer.font_small,
@@ -218,36 +197,14 @@ pub fn draw_apps_tab(
         let app = &state.live.apps[app_idx];
         let id = app.id;
         let action = HitAction::LaunchApp(id);
-        let hovered = state.hover_action == Some(action);
+        let hover_t = state.hover_t(action);
         let is_top_search_hit = has_query && vis_idx == 0;
 
         if let Some(vis) = tile.intersect(grid_rect) {
             state.hit_regions.push(HitRegion { rect: vis, action });
         }
 
-        let (ft, fb, rt, rb) = if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if is_top_search_hit {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(tile, 12.0, ft, fb, rt, rb)?;
+        renderer.draw_interactive_card(state, tile, 12.0, is_top_search_hit, action, tokens)?;
 
         let icon_rect = RectF::new(tile.x + (tile.w - 38.0) * 0.5, tile.y + 11.0, 38.0, 38.0);
         let drawn = app
@@ -276,10 +233,10 @@ pub fn draw_apps_tab(
             &app.name,
             &renderer.font_small,
             RectF::new(tile.x + 8.0, tile.y + 55.0, tile.w - 16.0, 20.0),
-            if hovered || is_top_search_hit {
+            if is_top_search_hit {
                 tokens.text_primary
             } else {
-                tokens.text_secondary
+                lerp_color(tokens.text_secondary, tokens.text_primary, hover_t)
             },
             TextAlign::Center,
         )?;

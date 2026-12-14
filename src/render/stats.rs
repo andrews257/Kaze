@@ -1,4 +1,4 @@
-use crate::render::{GlassRenderer, TextAlign};
+use crate::render::{lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::sys::stats::{SpeedTestPhase, StatsSort};
 use crate::theme::{rgba, ThemeTokens};
@@ -124,13 +124,23 @@ fn draw_gauge_card(
         tokens.accent
     };
 
+    if pct.is_some() {
+        renderer.push_clip(card);
+        let mut inner = ring_color;
+        inner.a = 0.16;
+        let mut outer = ring_color;
+        outer.a = 0.0;
+        renderer.draw_radial_glow(ring_cx, ring_cy, 44.0, 44.0, inner, outer)?;
+        renderer.pop_clip();
+    }
+
     draw_ring_gauge(
         renderer,
         ring_cx,
         ring_cy,
         ring_r,
         if pct.is_some() { val / 100.0 } else { 0.0 },
-        tokens.nav_pill_hover,
+        tokens.surface_sunken_rim,
         ring_color,
     )?;
 
@@ -248,7 +258,7 @@ fn draw_ring_gauge(
         });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
-        renderer.rt.DrawGeometry(&geom, &fill_brush, 5.0, None);
+        renderer.rt.DrawGeometry(&geom, &fill_brush, 5.0, Some(&renderer.round_stroke));
     }
     Ok(())
 }
@@ -286,21 +296,8 @@ fn draw_top_apps_card(
     ] {
         let action = HitAction::SetStatsSort(sort);
         let active = state.stats_sort == sort;
-        let hovered = state.hover_action == Some(action);
         state.hit_regions.push(HitRegion { rect: pill, action });
-
-        if active {
-            renderer.draw_glass_card(
-                pill,
-                7.0,
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )?;
-        } else if hovered {
-            renderer.draw_rounded_card(pill, 7.0, tokens.nav_pill_hover, None)?;
-        }
+        renderer.draw_interactive_card(state, pill, 7.0, active, action, tokens)?;
         renderer.draw_text(
             label,
             &renderer.font_small,
@@ -429,7 +426,15 @@ fn draw_speed_test_card(
 
     let sp = &state.live.stats.speed;
     let btn_rect = RectF::new(card.x + card.w - 90.0, card.y + 7.0, 78.0, 24.0);
-    let btn_hover = state.hover_action == Some(HitAction::ToggleSpeedTest);
+    let btn_hover = state.hover_t(HitAction::ToggleSpeedTest);
+    let btn_press = state.press_t(HitAction::ToggleSpeedTest);
+    let bp = btn_press * 1.0;
+    let draw_btn = RectF::new(
+        btn_rect.x + bp,
+        btn_rect.y + bp,
+        btn_rect.w - bp * 2.0,
+        btn_rect.h - bp * 2.0,
+    );
     state.hit_regions.push(HitRegion {
         rect: btn_rect,
         action: HitAction::ToggleSpeedTest,
@@ -437,22 +442,20 @@ fn draw_speed_test_card(
 
     if sp.running {
         renderer.draw_glass_card(
-            btn_rect,
+            draw_btn,
             8.0,
             rgba(242, 95, 92, 0.24),
             rgba(242, 95, 92, 0.10),
             tokens.danger,
             tokens.card_rim_bottom,
         )?;
-    } else if btn_hover {
-        renderer.draw_rounded_card(btn_rect, 8.0, tokens.text_primary, None)?;
     } else {
         renderer.draw_glass_card(
-            btn_rect,
+            draw_btn,
             8.0,
-            tokens.accent_soft_top,
-            tokens.accent_soft_bottom,
-            tokens.accent_stroke,
+            lerp_color(tokens.accent_soft_top, tokens.text_primary, btn_hover),
+            lerp_color(tokens.accent_soft_bottom, tokens.text_primary, btn_hover),
+            lerp_color(tokens.accent_stroke, tokens.text_primary, btn_hover),
             tokens.card_rim_bottom,
         )?;
     }
@@ -462,10 +465,8 @@ fn draw_speed_test_card(
         btn_rect,
         if sp.running {
             tokens.danger
-        } else if btn_hover {
-            tokens.accent_text_on
         } else {
-            tokens.accent
+            lerp_color(tokens.accent, tokens.accent_text_on, btn_hover)
         },
         TextAlign::Center,
     )?;
@@ -501,26 +502,18 @@ fn draw_speed_test_card(
             card.w - 24.0,
             row_h,
         );
-        renderer.draw_glass_card(
-            row,
-            9.0,
-            if *active {
-                tokens.accent_soft_top
-            } else {
-                rgba(255, 255, 255, 0.03)
-            },
-            if *active {
-                tokens.accent_soft_bottom
-            } else {
-                rgba(0, 0, 0, 0.14)
-            },
-            if *active {
-                tokens.accent_stroke
-            } else {
-                tokens.card_rim_bottom
-            },
-            tokens.card_rim_bottom,
-        )?;
+        if *active {
+            renderer.draw_glass_card(
+                row,
+                9.0,
+                tokens.accent_soft_top,
+                tokens.accent_soft_bottom,
+                tokens.accent_stroke,
+                tokens.card_rim_bottom,
+            )?;
+        } else {
+            renderer.draw_sunken_field(row, 9.0, tokens)?;
+        }
         renderer.draw_text(
             label,
             &renderer.font_small,
@@ -564,7 +557,7 @@ fn draw_speed_test_card(
     )?;
 
     let bar_track = RectF::new(card.x + 12.0, card.y + card.h - 12.0, card.w - 24.0, 4.0);
-    renderer.draw_rounded_card(bar_track, 2.0, tokens.nav_pill_hover, None)?;
+    renderer.draw_sunken_field(bar_track, 2.0, tokens)?;
     if sp.progress > 0.01 {
         let fill_w = (bar_track.w * sp.progress.clamp(0.0, 1.0)).max(6.0);
         renderer.draw_rounded_card(

@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{s, w, PCWSTR};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatsSort {
     Cpu,
     Ram,

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -46,12 +47,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE, IDC_ARROW, IDC_HAND, MSG,
-    SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowLongW, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE,
+    IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -133,9 +134,44 @@ fn main() {
         };
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            let should_drive = RUNTIME.with(|cell| {
+                cell.borrow().as_ref().is_some_and(|rt| {
+                    rt.window_visible
+                        && (rt.state.is_animating()
+                            || rt.state.live.media.playing
+                            || rt.state.dirty)
+                })
+            });
+
+            if should_drive {
+                let mut quit = false;
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        quit = true;
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if quit {
+                    break;
+                }
+                RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow_mut().as_mut() {
+                        tick_animation(rt);
+                    }
+                });
+                if DwmFlush().is_err() {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            } else {
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         RUNTIME.with(|cell| {
@@ -182,6 +218,7 @@ unsafe extern "system" fn wnd_proc(
             let mut window_visible = true;
             if state.should_hide() {
                 state.hide_progress = 1.0;
+                state.spring_hide.set(1.0);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 window_visible = false;
             } else {
@@ -232,6 +269,8 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 let prev_media_active = rt.state.live.media.active;
+                let prev_media_playing = rt.state.live.media.playing;
+                let prev_art_key = rt.state.live.media.art_key.clone();
                 if let Ok(snap) = rt.worker.snapshot.lock() {
                     let mut next = snap.clone();
                     // Preserve smooth drag feedback while user is actively dragging sliders
@@ -251,13 +290,12 @@ unsafe extern "system" fn wnd_proc(
                 rt.state.dirty = true;
 
                 if rt.state.live.media.active != prev_media_active
+                    || rt.state.live.media.playing != prev_media_playing
+                    || rt.state.live.media.art_key != prev_art_key
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
                 {
                     ensure_anim_timer(rt);
-                }
-                if rt.window_visible && !rt.anim_timer_active {
-                    present_now(rt);
                 }
             });
             LRESULT(0)
@@ -321,7 +359,7 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 if rt.state.update_hover(Some((dip_x, dip_y))) {
-                    present_now(rt);
+                    ensure_anim_timer(rt);
                 }
             });
 
@@ -349,7 +387,6 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.picker_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Clipboard
@@ -359,7 +396,6 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.clip_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Today
@@ -369,7 +405,6 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.todo_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Apps
@@ -379,7 +414,6 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.apps_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Wallpaper
@@ -389,7 +423,6 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.wp_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Shelf
@@ -399,7 +432,6 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.shelf_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 }
             });
             LRESULT(0)
@@ -411,14 +443,14 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 rt.state.shelf_drag_hover = true;
-                rt.state.active_tab = TabId::Shelf;
-                rt.state.settings_open = false;
+                if rt.state.active_tab != TabId::Shelf || rt.state.settings_open {
+                    rt.state.select_tab(TabId::Shelf);
+                }
                 if !rt.state.expanded {
                     expand_panel(rt, false);
                 } else {
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
-                    present_now(rt);
                 }
             });
             LRESULT(0)
@@ -431,7 +463,7 @@ unsafe extern "system" fn wnd_proc(
                 };
                 rt.state.shelf_drag_hover = false;
                 rt.state.dirty = true;
-                present_now(rt);
+                ensure_anim_timer(rt);
             });
             LRESULT(0)
         }
@@ -451,7 +483,7 @@ unsafe extern "system" fn wnd_proc(
                 };
                 rt.mouse_tracking = false;
                 if rt.state.active_drag.is_none() && rt.state.update_hover(None) {
-                    present_now(rt);
+                    ensure_anim_timer(rt);
                 }
             });
             LRESULT(0)
@@ -484,6 +516,8 @@ unsafe extern "system" fn wnd_proc(
                 let dip_y = y / rt.dpi_scale;
                 let _ = rt.state.update_hover(Some((dip_x, dip_y)));
                 if let Some(action) = rt.state.hover_action {
+                    rt.state.trigger_press(action);
+                    ensure_anim_timer(rt);
                     handle_hit_action(rt, action, dip_x, dip_y);
                 }
             });
@@ -775,15 +809,14 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
 
 unsafe fn ensure_anim_timer(rt: &mut Runtime) {
     if !rt.anim_timer_active {
-        let _ = SetTimer(rt.hwnd, TIMER_ANIM, 10, None);
+        rt.state.reset_anim_clock();
         rt.anim_timer_active = true;
     }
 }
 
 unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
     let keep_wave = rt.window_visible && rt.state.live.media.playing;
-    if !rt.state.is_animating() && !keep_wave && rt.anim_timer_active {
-        let _ = KillTimer(rt.hwnd, TIMER_ANIM);
+    if !rt.state.is_animating() && !keep_wave && !rt.state.dirty && rt.anim_timer_active {
         rt.anim_timer_active = false;
     }
 }
@@ -905,7 +938,6 @@ unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
     sync_window_visibility(rt);
     let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
     ensure_anim_timer(rt);
-    present_now(rt);
 }
 
 unsafe fn collapse_panel(rt: &mut Runtime) {
@@ -914,6 +946,7 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.controls_view = ControlsSubView::Main;
     rt.state.subview_anim = 0.0;
     rt.state.subview_target = 0.0;
+    rt.state.spring_subview.set(0.0);
     rt.state.picker_scroll_target = 0.0;
     rt.state.picker_scroll_anim = 0.0;
     rt.state.hex_input_active = false;
@@ -929,7 +962,6 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     set_no_activate(rt.hwnd, true);
     rt.state.dirty = true;
     ensure_anim_timer(rt);
-    present_now(rt);
 }
 
 unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32) {
@@ -987,27 +1019,16 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::ExpandPill => expand_panel(rt, false),
         HitAction::Collapse => collapse_panel(rt),
         HitAction::SelectTab(tab) => {
-            rt.state.active_tab = tab;
-            rt.state.settings_open = false;
-            rt.state.controls_view = ControlsSubView::Main;
-            rt.state.subview_anim = 0.0;
-            rt.state.subview_target = 0.0;
-            rt.state.picker_scroll_target = 0.0;
-            rt.state.picker_scroll_anim = 0.0;
-            rt.state.pending_power = None;
-            rt.state.clip_search_active = false;
-            rt.state.todo_input_active = false;
-            rt.state.apps_search_active = false;
-            rt.state.hex_input_active = false;
+            rt.state.select_tab(tab);
             set_no_activate(rt.hwnd, true);
-            rt.state.dirty = true;
             sync_window_visibility(rt);
             let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ToggleSettings => {
             rt.state.settings_open = !rt.state.settings_open;
+            rt.state.spring_tab.set(0.0);
+            rt.state.tab_dir = if rt.state.settings_open { 1.0 } else { -1.0 };
             if !rt.state.settings_open {
                 rt.state.hex_input_active = false;
                 set_no_activate(rt.hwnd, true);
@@ -1019,7 +1040,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::SetVisibility(mode) => {
             rt.state.config.visibility_mode = mode;
@@ -1032,7 +1052,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.posture = posture;
             rt.state.config.save();
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::FrostSlider => {
             rt.state.active_drag = Some(ActiveDrag::Frost);
@@ -1060,7 +1080,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.hex_input_active = false;
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::OpenCustomHexPrompt => {
             rt.state.hex_input_active = true;
@@ -1074,7 +1094,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.hex_error = false;
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ToggleWifi => {
             let _ = rt.worker.tx.send(SystemCommand::ToggleWifi);
@@ -1211,12 +1231,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 Some(action)
             };
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::CancelPower => {
             rt.state.pending_power = None;
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ConfirmPower => {
             if let Some(action) = rt.state.pending_power.take() {
@@ -1238,14 +1258,14 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.clip_search_active = true;
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ClearClipSearch => {
             rt.state.clip_search.clear();
             rt.state.clip_scroll_target = 0.0;
             rt.state.clip_scroll_anim = 0.0;
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::SetClipFilter(filter) => {
             rt.state.clip_filter = filter;
@@ -1254,7 +1274,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.clip_scroll_anim = 0.0;
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ClearUnpinnedClips => {
             rt.state.clip_search_active = false;
@@ -1290,7 +1310,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.focus_remaining_secs = secs as f32;
             rt.state.focus_finished_flash = None;
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ToggleFocusTimer => {
             if rt.state.focus_running {
@@ -1305,20 +1325,20 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.focus_running = true;
             }
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ResetFocusTimer => {
             rt.state.focus_running = false;
             rt.state.focus_remaining_secs = rt.state.focus_duration_secs as f32;
             rt.state.focus_finished_flash = None;
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::FocusTodoInput => {
             rt.state.todo_input_active = true;
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ToggleTodo(id) => {
             rt.state.todo_input_active = false;
@@ -1337,14 +1357,14 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.apps_search_active = true;
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::ClearAppsSearch => {
             rt.state.apps_search.clear();
             rt.state.apps_scroll_target = 0.0;
             rt.state.apps_scroll_anim = 0.0;
             rt.state.dirty = true;
-            present_now(rt);
+            ensure_anim_timer(rt);
         }
         HitAction::RefreshApps => {
             let _ = rt.worker.tx.send(SystemCommand::RefreshApps);

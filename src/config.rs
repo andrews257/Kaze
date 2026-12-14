@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Controls when the Athena notch/pill is visible on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VisibilityMode {
     /// Always visible on desktop and windowed apps; hides when a fullscreen app/game is active
     /// and slides back down when the cursor touches the top screen edge.
@@ -35,7 +35,7 @@ impl VisibilityMode {
 }
 
 /// Top attachment posture of Athena.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Posture {
     /// Flush against the top screen edge (y = 0) with rounded bottom corners.
     Notch,
@@ -52,7 +52,7 @@ impl Posture {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RgbColor {
     pub r: u8,
     pub g: u8,

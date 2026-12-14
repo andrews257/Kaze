@@ -1,7 +1,7 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
-use crate::state::{AppState, ControlsSubView, HitAction, HitRegion, RectF};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
+use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, HitRegion, RectF};
 use crate::theme::ThemeTokens;
-use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::core::Result;
 
@@ -227,33 +227,44 @@ fn draw_main_controls(
             push_hit(state, interactive, rect, tile.body_action);
         }
 
-        let hovered = interactive
-            && (state.hover_action == Some(tile.body_action)
-                || state.hover_action == Some(tile.icon_action));
+        let hover_t = if interactive {
+            state
+                .hover_t(tile.body_action)
+                .max(state.hover_t(tile.icon_action))
+        } else {
+            0.0
+        };
+        let press_t = if interactive {
+            state
+                .press_t(tile.body_action)
+                .max(state.press_t(tile.icon_action))
+        } else {
+            0.0
+        };
+        let inset = press_t * 1.1;
+        let draw_rect = RectF::new(
+            rect.x + inset,
+            rect.y + inset,
+            rect.w - inset * 2.0,
+            rect.h - inset * 2.0,
+        );
 
         let (ft, fb, rt, rb) = if tile.active {
             (
-                tokens.accent_soft_top,
+                lerp_color(tokens.accent_soft_top, tokens.accent_stroke, hover_t * 0.25),
                 tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
+                lerp_color(tokens.accent_stroke, tokens.accent, hover_t * 0.35),
                 tokens.card_rim_bottom,
             )
         } else {
             (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
+                lerp_color(tokens.card_top, tokens.card_hover_top, hover_t),
+                lerp_color(tokens.card_bottom, tokens.card_hover_bottom, hover_t),
+                lerp_color(tokens.card_rim_top, tokens.accent_stroke, hover_t * 0.28),
                 tokens.card_rim_bottom,
             )
         };
-        renderer.draw_glass_card(rect, 13.0, ft, fb, rt, rb)?;
+        renderer.draw_glass_card(draw_rect, (13.0 - inset * 0.5).max(4.0), ft, fb, rt, rb)?;
 
         let badge = RectF::new(rect.x + 10.0, rect.y + 11.0, 32.0, 32.0);
         let badge_hovered =
@@ -388,6 +399,25 @@ fn draw_main_controls(
         tokens.card_rim_bottom,
     )?;
 
+    let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 30.0, 50.0, 50.0);
+
+    if state.live.media.active {
+        renderer.push_clip(np_card);
+        let mut inner = renderer.cached_art_glow.unwrap_or(tokens.accent);
+        inner.a = 0.22;
+        let mut outer = inner;
+        outer.a = 0.0;
+        renderer.draw_radial_glow(
+            art_rect.x + art_rect.w * 0.5,
+            art_rect.y + art_rect.h * 0.5,
+            135.0,
+            68.0,
+            inner,
+            outer,
+        )?;
+        renderer.pop_clip();
+    }
+
     let dev_text = if state.live.media.app_id.is_empty() {
         state.live.audio.device_name.clone()
     } else {
@@ -396,15 +426,30 @@ fn draw_main_controls(
             state.live.audio.device_name, state.live.media.app_id
         )
     };
+    let eq_reserve = if state.live.media.playing { 34.0 } else { 0.0 };
     renderer.draw_text(
         &dev_text,
         &renderer.font_small,
-        RectF::new(np_card.x + 14.0, np_card.y + 8.0, np_card.w - 28.0, 16.0),
+        RectF::new(np_card.x + 14.0, np_card.y + 8.0, np_card.w - 28.0 - eq_reserve, 16.0),
         tokens.accent,
         TextAlign::LeftCenter,
     )?;
 
-    let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 30.0, 50.0, 50.0);
+    if state.live.media.playing {
+        let bars_x = np_card.x + np_card.w - 36.0;
+        let cy = np_card.y + 16.0;
+        for i in 0..5 {
+            let level = state.wave_bars[i];
+            let bh = (2.5 + level * 9.5).clamp(2.5, 12.0);
+            renderer.draw_rounded_card(
+                RectF::new(bars_x + i as f32 * 4.2, cy - bh * 0.5, 2.2, bh),
+                1.1,
+                tokens.accent,
+                None,
+            )?;
+        }
+    }
+
     if !renderer.draw_album_art(art_rect, 10.0)? {
         renderer.draw_glass_card(
             art_rect,
@@ -419,6 +464,18 @@ fn draw_main_controls(
             art_rect.x + art_rect.w * 0.5,
             art_rect.y + art_rect.h * 0.5,
             tokens.text_secondary,
+        )?;
+    } else {
+        renderer.draw_rounded_card(
+            art_rect,
+            10.0,
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            Some(tokens.card_rim_top),
         )?;
     }
 
@@ -465,8 +522,15 @@ fn draw_main_controls(
     push_hit(state, interactive, play_rect, HitAction::MediaPlayPause);
     push_hit(state, interactive, next_rect, HitAction::MediaNext);
 
-    if interactive && state.hover_action == Some(HitAction::MediaPrev) {
-        renderer.draw_rounded_card(prev_rect, 15.0, tokens.nav_pill_hover, None)?;
+    let prev_hover = if interactive {
+        state.hover_t(HitAction::MediaPrev)
+    } else {
+        0.0
+    };
+    if prev_hover > 0.01 {
+        let mut bg = tokens.nav_pill_hover;
+        bg.a *= prev_hover;
+        renderer.draw_rounded_card(prev_rect, 15.0, bg, None)?;
     }
     icons::draw_skip(
         renderer,
@@ -476,15 +540,27 @@ fn draw_main_controls(
         tokens.text_primary,
     )?;
 
-    let play_hover = interactive && state.hover_action == Some(HitAction::MediaPlayPause);
+    let play_hover = if interactive {
+        state.hover_t(HitAction::MediaPlayPause)
+    } else {
+        0.0
+    };
+    let play_press = if interactive {
+        state.press_t(HitAction::MediaPlayPause)
+    } else {
+        0.0
+    };
+    let p_inset = play_press * 1.4;
+    let play_draw = RectF::new(
+        play_rect.x + p_inset,
+        play_rect.y + p_inset,
+        play_rect.w - p_inset * 2.0,
+        play_rect.h - p_inset * 2.0,
+    );
     renderer.draw_rounded_card(
-        play_rect,
+        play_draw,
         17.0,
-        if play_hover {
-            tokens.text_primary
-        } else {
-            tokens.accent
-        },
+        lerp_color(tokens.accent, tokens.text_primary, play_hover),
         None,
     )?;
     if state.live.media.playing {
@@ -505,8 +581,15 @@ fn draw_main_controls(
         )?;
     }
 
-    if interactive && state.hover_action == Some(HitAction::MediaNext) {
-        renderer.draw_rounded_card(next_rect, 15.0, tokens.nav_pill_hover, None)?;
+    let next_hover = if interactive {
+        state.hover_t(HitAction::MediaNext)
+    } else {
+        0.0
+    };
+    if next_hover > 0.01 {
+        let mut bg = tokens.nav_pill_hover;
+        bg.a *= next_hover;
+        renderer.draw_rounded_card(next_rect, 15.0, bg, None)?;
     }
     icons::draw_skip(
         renderer,
@@ -1274,24 +1357,26 @@ fn draw_picker_header(
     interactive: bool,
 ) -> Result<()> {
     let back_rect = RectF::new(content.x, content.y, 74.0, 32.0);
-    let back_hover = interactive && state.hover_action == Some(HitAction::CloseControlsSubView);
     push_hit(state, interactive, back_rect, HitAction::CloseControlsSubView);
-    renderer.draw_glass_card(
-        back_rect,
-        10.0,
-        if back_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if back_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
+    if interactive {
+        renderer.draw_interactive_card(
+            state,
+            back_rect,
+            10.0,
+            false,
+            HitAction::CloseControlsSubView,
+            tokens,
+        )?;
+    } else {
+        renderer.draw_glass_card(
+            back_rect,
+            10.0,
+            tokens.card_top,
+            tokens.card_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+    }
     icons::draw_chevron_h(
         renderer,
         back_rect.x + 16.0,
@@ -1540,7 +1625,7 @@ fn draw_slider_card(
             action,
         );
     }
-    renderer.draw_rounded_card(track, 4.0, tokens.nav_pill_hover, Some(tokens.card_rim_bottom))?;
+    renderer.draw_sunken_field(track, 4.0, tokens)?;
 
     if enabled {
         let clamped = ratio.clamp(0.0, 1.0);
@@ -1551,15 +1636,36 @@ fn draw_slider_card(
             tokens.accent,
             None,
         )?;
+        let dragging = match action {
+            HitAction::VolumeSlider => state.active_drag == Some(ActiveDrag::Volume),
+            HitAction::MicVolumeSlider => state.active_drag == Some(ActiveDrag::MicVolume),
+            HitAction::BrightnessSlider => state.active_drag == Some(ActiveDrag::Brightness),
+            _ => false,
+        };
+        let thumb_boost = if dragging {
+            1.0
+        } else if interactive {
+            state.hover_t(action)
+        } else {
+            0.0
+        };
         let tx = (track.x + track.w * clamped).clamp(track.x + 4.0, track.x + track.w - 4.0);
         let ty = track.y + track.h * 0.5;
+        if thumb_boost > 0.01 {
+            let mut inner = tokens.accent;
+            inner.a = 0.35 * thumb_boost;
+            let mut outer = tokens.accent;
+            outer.a = 0.0;
+            renderer.draw_radial_glow(tx, ty, 13.0, 13.0, inner, outer)?;
+        }
+        let tr = 5.5 + thumb_boost * 2.0;
         unsafe {
             let b = renderer.solid_brush(tokens.text_primary)?;
             renderer.rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: tx, y: ty },
-                    radiusX: 5.5,
-                    radiusY: 5.5,
+                    radiusX: tr,
+                    radiusY: tr,
                 },
                 &b,
             );

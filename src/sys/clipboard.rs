@@ -31,7 +31,7 @@ pub enum ClipboardKind {
     Image,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClipboardFilter {
     All,
     Text,

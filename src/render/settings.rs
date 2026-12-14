@@ -1,6 +1,6 @@
 use crate::config::{ACCENT_PRESETS, Posture, VisibilityMode};
-use crate::render::{GlassRenderer, TextAlign};
-use crate::state::{AppState, HitAction, HitRegion, RectF};
+use crate::render::{lerp_color, GlassRenderer, TextAlign};
+use crate::state::{ActiveDrag, AppState, HitAction, HitRegion, RectF};
 use crate::theme::{rgb_with_alpha, ThemeTokens};
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
@@ -38,36 +38,10 @@ pub fn draw_settings_view(
     for mode in modes {
         let card = RectF::new(left_x, y, left_w, 64.0);
         let active = state.config.visibility_mode == mode;
-        let hovered = state.hover_action == Some(HitAction::SetVisibility(mode));
+        let action = HitAction::SetVisibility(mode);
 
-        state.hit_regions.push(HitRegion {
-            rect: card,
-            action: HitAction::SetVisibility(mode),
-        });
-
-        let (ft, fb, rt, rb) = if active {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(card, 12.0, ft, fb, rt, rb)?;
+        state.hit_regions.push(HitRegion { rect: card, action });
+        renderer.draw_interactive_card(state, card, 12.0, active, action, tokens)?;
 
         renderer.draw_text(
             mode.label(),
@@ -136,35 +110,9 @@ pub fn draw_settings_view(
             32.0,
         );
         let active = state.config.posture == *posture;
-        let hovered = state.hover_action == Some(HitAction::SetPosture(*posture));
-        state.hit_regions.push(HitRegion {
-            rect: btn,
-            action: HitAction::SetPosture(*posture),
-        });
-
-        let (ft, fb, rt, rb) = if active {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(btn, 10.0, ft, fb, rt, rb)?;
+        let action = HitAction::SetPosture(*posture);
+        state.hit_regions.push(HitRegion { rect: btn, action });
+        renderer.draw_interactive_card(state, btn, 10.0, active, action, tokens)?;
         renderer.draw_text(
             posture.label(),
             &renderer.font_small,
@@ -223,7 +171,7 @@ pub fn draw_settings_view(
         action: HitAction::FrostSlider,
     });
 
-    renderer.draw_rounded_card(track, 5.0, tokens.nav_pill_hover, Some(tokens.card_rim_bottom))?;
+    renderer.draw_sunken_field(track, 5.0, tokens)?;
     let fill_w = (track.w * state.config.glass_frost).max(10.0);
     renderer.draw_rounded_card(
         RectF::new(track.x, track.y, fill_w, track.h),
@@ -235,6 +183,12 @@ pub fn draw_settings_view(
     let thumb_x = (track.x + track.w * state.config.glass_frost)
         .clamp(track.x + 5.0, track.x + track.w - 5.0);
     let thumb_y = track.y + track.h * 0.5;
+    let frost_boost = if state.active_drag == Some(ActiveDrag::Frost) {
+        1.0
+    } else {
+        state.hover_t(HitAction::FrostSlider)
+    };
+    let fr = 7.0 + frost_boost * 2.0;
     unsafe {
         let thumb_brush = renderer.solid_brush(tokens.text_primary)?;
         renderer.rt.FillEllipse(
@@ -243,8 +197,8 @@ pub fn draw_settings_view(
                     x: thumb_x,
                     y: thumb_y,
                 },
-                radiusX: 7.0,
-                radiusY: 7.0,
+                radiusX: fr,
+                radiusY: fr,
             },
             &thumb_brush,
         );
@@ -325,29 +279,30 @@ pub fn draw_settings_view(
         rect: hex_btn,
         action: HitAction::OpenCustomHexPrompt,
     });
-    let hex_hover = state.hover_action == Some(HitAction::OpenCustomHexPrompt);
-    renderer.draw_glass_card(
-        hex_btn,
-        9.0,
-        if state.hex_input_active || hex_hover {
-            tokens.nav_pill_active_top
-        } else {
-            tokens.card_top
-        },
-        if state.hex_input_active || hex_hover {
-            tokens.nav_pill_active_bottom
-        } else {
-            tokens.card_bottom
-        },
-        if state.hex_error {
-            tokens.danger
-        } else if state.hex_input_active {
-            tokens.accent_stroke
-        } else {
-            tokens.card_rim_top
-        },
-        tokens.card_rim_bottom,
-    )?;
+    let hex_hover = state.hover_t(HitAction::OpenCustomHexPrompt);
+    if state.hex_error || state.hex_input_active {
+        renderer.draw_glass_card(
+            hex_btn,
+            9.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            if state.hex_error {
+                tokens.danger
+            } else {
+                tokens.accent_stroke
+            },
+            tokens.card_rim_bottom,
+        )?;
+    } else if hex_hover > 0.01 {
+        renderer.draw_rounded_card(
+            hex_btn,
+            9.0,
+            lerp_color(tokens.surface_sunken, tokens.card_hover_top, hex_hover * 0.5),
+            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, hex_hover)),
+        )?;
+    } else {
+        renderer.draw_sunken_field(hex_btn, 9.0, tokens)?;
+    }
 
     let hex_label = if state.hex_input_active {
         format!("Type hex: #{} (Enter to apply)", state.hex_buffer)

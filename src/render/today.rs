@@ -1,4 +1,4 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::sys::today::read_local_calendar;
 use crate::theme::{rgba, ThemeTokens};
@@ -81,13 +81,15 @@ pub fn draw_today_tab(
     let unit_f = state.live.today.temp_unit_f;
 
     let temp_hit = RectF::new(wx, dw_card.y + 12.0, ww - 28.0, 34.0);
-    let temp_hover = state.hover_action == Some(HitAction::ToggleTempUnit);
+    let temp_hover = state.hover_t(HitAction::ToggleTempUnit);
     state.hit_regions.push(HitRegion {
         rect: temp_hit,
         action: HitAction::ToggleTempUnit,
     });
-    if temp_hover {
-        renderer.draw_rounded_card(temp_hit, 8.0, tokens.nav_pill_hover, None)?;
+    if temp_hover > 0.01 {
+        let mut bg = tokens.nav_pill_hover;
+        bg.a *= temp_hover;
+        renderer.draw_rounded_card(temp_hit, 8.0, bg, None)?;
     }
 
     icons::draw_weather(
@@ -293,6 +295,23 @@ pub fn draw_today_tab(
         tokens.card_rim_bottom,
     )?;
 
+    if state.focus_running || finished_recent {
+        renderer.push_clip(foc_card);
+        let mut inner = tokens.accent;
+        inner.a = if finished_recent { 0.22 } else { 0.13 };
+        let mut outer = tokens.accent;
+        outer.a = 0.0;
+        renderer.draw_radial_glow(
+            foc_card.x + 56.0,
+            foc_card.y + foc_card.h * 0.52,
+            110.0,
+            58.0,
+            inner,
+            outer,
+        )?;
+        renderer.pop_clip();
+    }
+
     let foc_title = if finished_recent {
         "Session Complete!"
     } else if state.focus_running {
@@ -322,21 +341,8 @@ pub fn draw_today_tab(
         cx += chip_w + chip_gap;
         let action = HitAction::SetFocusPreset(secs);
         let active = state.focus_duration_secs == secs;
-        let hovered = state.hover_action == Some(action);
         state.hit_regions.push(HitRegion { rect: chip, action });
-
-        if active {
-            renderer.draw_glass_card(
-                chip,
-                7.0,
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )?;
-        } else if hovered {
-            renderer.draw_rounded_card(chip, 7.0, tokens.nav_pill_hover, None)?;
-        }
+        renderer.draw_interactive_card(state, chip, 7.0, active, action, tokens)?;
         renderer.draw_text(
             label,
             &renderer.font_small,
@@ -364,19 +370,22 @@ pub fn draw_today_tab(
     let start_rect = RectF::new(foc_card.x + foc_card.w - 144.0, foc_card.y + 36.0, 74.0, 28.0);
     let reset_rect = RectF::new(foc_card.x + foc_card.w - 64.0, foc_card.y + 36.0, 52.0, 28.0);
 
-    let start_hover = state.hover_action == Some(HitAction::ToggleFocusTimer);
+    let start_hover = state.hover_t(HitAction::ToggleFocusTimer);
+    let start_press = state.press_t(HitAction::ToggleFocusTimer);
+    let sp = start_press * 1.1;
     state.hit_regions.push(HitRegion {
         rect: start_rect,
         action: HitAction::ToggleFocusTimer,
     });
     renderer.draw_rounded_card(
-        start_rect,
+        RectF::new(
+            start_rect.x + sp,
+            start_rect.y + sp,
+            start_rect.w - sp * 2.0,
+            start_rect.h - sp * 2.0,
+        ),
         9.0,
-        if start_hover {
-            tokens.text_primary
-        } else {
-            tokens.accent
-        },
+        lerp_color(tokens.accent, tokens.text_primary, start_hover),
         None,
     )?;
     renderer.draw_text(
@@ -393,26 +402,17 @@ pub fn draw_today_tab(
         TextAlign::Center,
     )?;
 
-    let reset_hover = state.hover_action == Some(HitAction::ResetFocusTimer);
     state.hit_regions.push(HitRegion {
         rect: reset_rect,
         action: HitAction::ResetFocusTimer,
     });
-    renderer.draw_glass_card(
+    renderer.draw_interactive_card(
+        state,
         reset_rect,
         9.0,
-        if reset_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if reset_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
+        false,
+        HitAction::ResetFocusTimer,
+        tokens,
     )?;
     renderer.draw_text(
         "Reset",
@@ -426,7 +426,7 @@ pub fn draw_today_tab(
     let total_f = (state.focus_duration_secs as f32).max(1.0);
     let frac = (1.0 - (state.focus_remaining_secs / total_f)).clamp(0.0, 1.0);
     let bar_track = RectF::new(foc_card.x + 14.0, foc_card.y + foc_card.h - 14.0, foc_card.w - 28.0, 4.0);
-    renderer.draw_rounded_card(bar_track, 2.0, tokens.nav_pill_hover, None)?;
+    renderer.draw_sunken_field(bar_track, 2.0, tokens)?;
     if frac > 0.01 {
         renderer.draw_rounded_card(
             RectF::new(bar_track.x, bar_track.y, (bar_track.w * frac).max(6.0), bar_track.h),
@@ -491,33 +491,30 @@ pub fn draw_today_tab(
 
     // Add To-Do Input Bar
     let input_rect = RectF::new(todo_card.x + 12.0, todo_card.y + 38.0, todo_card.w - 24.0, 32.0);
-    let input_hover = state.hover_action == Some(HitAction::FocusTodoInput);
+    let input_hover = state.hover_t(HitAction::FocusTodoInput);
     state.hit_regions.push(HitRegion {
         rect: input_rect,
         action: HitAction::FocusTodoInput,
     });
-    renderer.draw_glass_card(
-        input_rect,
-        9.0,
-        if state.todo_input_active {
-            tokens.nav_pill_active_top
-        } else if input_hover {
-            tokens.card_hover_top
-        } else {
-            rgba(255, 255, 255, 0.03)
-        },
-        if state.todo_input_active {
-            tokens.nav_pill_active_bottom
-        } else {
-            rgba(0, 0, 0, 0.16)
-        },
-        if state.todo_input_active {
-            tokens.accent_stroke
-        } else {
-            tokens.card_rim_bottom
-        },
-        tokens.card_rim_bottom,
-    )?;
+    if state.todo_input_active {
+        renderer.draw_glass_card(
+            input_rect,
+            9.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            tokens.accent_stroke,
+            tokens.card_rim_bottom,
+        )?;
+    } else if input_hover > 0.01 {
+        renderer.draw_rounded_card(
+            input_rect,
+            9.0,
+            lerp_color(tokens.surface_sunken, tokens.card_hover_top, input_hover * 0.45),
+            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, input_hover)),
+        )?;
+    } else {
+        renderer.draw_sunken_field(input_rect, 9.0, tokens)?;
+    }
 
     let input_label = if state.todo_input_active {
         if state.todo_buffer.is_empty() {

@@ -10,8 +10,8 @@ pub mod stats;
 pub mod today;
 pub mod wallpaper;
 
-use crate::config::Posture;
-use crate::state::{AppState, RectF};
+use crate::config::{Posture, RgbColor};
+use crate::state::{AppState, HitAction, RectF};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
 use std::cell::RefCell;
@@ -24,20 +24,24 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1LinearGradientBrush, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_1_0, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
@@ -89,13 +93,18 @@ pub struct GlassRenderer {
 
     set_wca: Option<SetWindowCompositionAttributeFn>,
     cached_solid: ID2D1SolidColorBrush,
+    pub round_stroke: ID2D1StrokeStyle,
+    noise_bmp: Option<ID2D1Bitmap>,
     last_gradient_color: u32,
     last_bounds: (i32, i32, i32, i32),
     last_px_size: (u32, u32),
+    last_dpi_scale: f32,
     topmost_applied: bool,
 
     cached_art_key: String,
     cached_art_bmp: Option<ID2D1Bitmap>,
+    pub cached_art_glow: Option<D2D1_COLOR_F>,
+    cached_art_avg: Option<RgbColor>,
     cached_clip_bmps: RefCell<HashMap<u64, ID2D1Bitmap>>,
 }
 
@@ -137,13 +146,26 @@ impl GlassRenderer {
                 },
                 None,
             )?;
+            let round_stroke = d2d_factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                },
+                None,
+            )?;
+            let noise_bmp = create_glass_grain_bitmap(&rt);
 
             let font_title = create_text_format(
                 &dwrite_factory,
                 w!("Segoe UI Variable Display"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 14.5,
-                false,
+                true,
             )
             .or_else(|_| {
                 create_text_format(
@@ -151,7 +173,7 @@ impl GlassRenderer {
                     w!("Segoe UI"),
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     14.5,
-                    false,
+                    true,
                 )
             })?;
 
@@ -285,12 +307,17 @@ impl GlassRenderer {
                 font_mono,
                 set_wca,
                 cached_solid,
+                round_stroke,
+                noise_bmp,
                 last_gradient_color: 0,
                 last_bounds: (0, 0, 0, 0),
                 last_px_size: (initial_w.max(4), initial_h.max(4)),
+                last_dpi_scale: 1.0,
                 topmost_applied: false,
                 cached_art_key: String::new(),
                 cached_art_bmp: None,
+                cached_art_glow: None,
+                cached_art_avg: None,
                 cached_clip_bmps: RefCell::new(HashMap::new()),
             })
         }
@@ -367,8 +394,12 @@ impl GlassRenderer {
         monitor_rect: RECT,
         dpi_scale: f32,
     ) -> Result<()> {
+        self.last_dpi_scale = dpi_scale;
         self.sync_frosted_glass(hwnd, state.config.glass_frost);
         self.sync_album_art(&state.live.media);
+        if state.media_avg_accent != self.cached_art_avg {
+            state.media_avg_accent = self.cached_art_avg;
+        }
 
         let (dst_x, dst_y, px_w, px_h) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
         let bounds = (dst_x, dst_y, px_w, px_h);
@@ -404,7 +435,7 @@ impl GlassRenderer {
         };
         let body_rect = RectF::new(0.0, top_offset, state.anim_w, state.anim_h);
 
-        let tokens = ThemeTokens::from_config(&state.config);
+        let tokens = ThemeTokens::with_accent(&state.config, state.current_accent());
         state.hit_regions.clear();
         state.frost_slider_rect = None;
         state.volume_slider_rect = None;
@@ -431,13 +462,56 @@ impl GlassRenderer {
             };
             self.rt.SetTransform(&scale_mtx);
 
-            self.draw_shell_glass_sheen(&tokens, cw, ch, body_rect)?;
+            self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)?;
 
-            if state.expand_progress < 0.28 {
+            self.push_clip(RectF::new(0.0, 0.0, cw, ch));
+            let exp = state.expand_progress;
+            if exp <= 0.01 {
                 shell::draw_compact_notch(self, state, &tokens, body_rect)?;
-            } else {
+            } else if exp >= 0.99 {
                 shell::draw_expanded_shell(self, state, &tokens, body_rect)?;
+            } else {
+                let comp_alpha = (1.0 - (exp / 0.24)).clamp(0.0, 1.0);
+                if comp_alpha > 0.01 {
+                    let s = 1.0 - exp * 0.06;
+                    self.set_local_transform(
+                        0.0,
+                        0.0,
+                        s,
+                        body_rect.x + body_rect.w * 0.5,
+                        body_rect.y + body_rect.h * 0.5,
+                    );
+                    let comp_tokens = tokens.with_alpha(comp_alpha);
+                    let hit_start = state.hit_regions.len();
+                    shell::draw_compact_notch(self, state, &comp_tokens, body_rect)?;
+                    if state.expanded {
+                        state.hit_regions.truncate(hit_start);
+                    }
+                    self.reset_local_transform();
+                }
+
+                let raw_exp = ((exp - 0.14) / 0.80).clamp(0.0, 1.0);
+                let ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
+                if ease > 0.01 {
+                    let s = 0.94 + 0.06 * ease;
+                    let dy = -6.0 * (1.0 - ease);
+                    self.set_local_transform(
+                        0.0,
+                        dy,
+                        s,
+                        body_rect.x + body_rect.w * 0.5,
+                        body_rect.y + 20.0,
+                    );
+                    let exp_tokens = tokens.with_alpha(ease);
+                    let hit_start = state.hit_regions.len();
+                    shell::draw_expanded_shell(self, state, &exp_tokens, body_rect)?;
+                    if !state.expanded {
+                        state.hit_regions.truncate(hit_start);
+                    }
+                    self.reset_local_transform();
+                }
             }
+            self.pop_clip();
 
             self.rt.EndDraw(None, None)?;
             let _ = ValidateRect(hwnd, None);
@@ -447,8 +521,39 @@ impl GlassRenderer {
         Ok(())
     }
 
+    pub fn set_local_transform(&self, dx: f32, dy: f32, scale: f32, cx: f32, cy: f32) {
+        let d = self.last_dpi_scale;
+        let mtx = windows::Foundation::Numerics::Matrix3x2 {
+            M11: scale * d,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale * d,
+            M31: (cx * (1.0 - scale) + dx) * d,
+            M32: (cy * (1.0 - scale) + dy) * d,
+        };
+        unsafe {
+            self.rt.SetTransform(&mtx);
+        }
+    }
+
+    pub fn reset_local_transform(&self) {
+        let d = self.last_dpi_scale;
+        let mtx = windows::Foundation::Numerics::Matrix3x2 {
+            M11: d,
+            M12: 0.0,
+            M21: 0.0,
+            M22: d,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        unsafe {
+            self.rt.SetTransform(&mtx);
+        }
+    }
+
     fn draw_shell_glass_sheen(
         &self,
+        state: &AppState,
         tokens: &ThemeTokens,
         cw: f32,
         ch: f32,
@@ -464,12 +569,75 @@ impl GlassRenderer {
             )?;
             self.rt.FillRectangle(&to_d2d_rect(full), &sheen_brush);
 
-            // Crisp 1px top-lit specular glass rim around the shell
+            // Subtle top-curved liquid-glass reflection band across upper ~38%
+            let hl_h = (body.h * 0.38).clamp(6.0, 140.0);
+            let hl_brush = self.vertical_gradient_brush(
+                body.y,
+                body.y + hl_h,
+                tokens.shell_highlight_top,
+                tokens.shell_highlight_bottom,
+            )?;
+            self.rt.FillRectangle(
+                &to_d2d_rect(RectF::new(0.0, body.y, cw, hl_h)),
+                &hl_brush,
+            );
+
+            // Ambient media color bleed (or compact hover bloom)
+            let compact_hover = if state.expand_progress < 0.25 {
+                state.hover_t(HitAction::ExpandPill)
+            } else {
+                0.0
+            };
+            if state.live.media.active {
+                let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
+                let mut inner = glow_base;
+                inner.a = if state.expand_progress < 0.35 { 0.22 } else { 0.11 };
+                let mut outer = glow_base;
+                outer.a = 0.0;
+                let gx = if state.expand_progress < 0.35 {
+                    body.x + 26.0
+                } else {
+                    body.x + 96.0
+                };
+                let gy = body.y + body.h * 0.5;
+                let rx = (cw * 0.45).max(80.0);
+                let ry = (ch * 0.85).max(40.0);
+                self.draw_radial_glow(gx, gy, rx, ry, inner, outer)?;
+            } else if compact_hover > 0.01 {
+                let mut inner = tokens.accent;
+                inner.a = 0.18 * compact_hover;
+                let mut outer = tokens.accent;
+                outer.a = 0.0;
+                self.draw_radial_glow(
+                    body.x + body.w * 0.5,
+                    body.y + body.h * 0.5,
+                    body.w * 0.52,
+                    body.h * 1.1,
+                    inner,
+                    outer,
+                )?;
+            }
+
+            // Ultra-fine frosted micro-grain texture (prevents gradient banding)
+            if let Some(ref grain) = self.noise_bmp {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_WRAP,
+                    extendModeY: D2D1_EXTEND_MODE_WRAP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                if let Ok(grain_brush) = self.rt.CreateBitmapBrush(grain, Some(&props), None) {
+                    self.rt.FillRectangle(&to_d2d_rect(full), &grain_brush);
+                }
+            }
+
+            // Outer & inner optical glass rims
+            let rim_top = lerp_color(tokens.rim_top, tokens.accent_stroke, compact_hover * 0.55);
+            let rim_outer = lerp_color(tokens.rim_outer, tokens.accent_soft_bottom, compact_hover * 0.45);
             let rim = self.vertical_gradient_brush(
                 body.y,
                 body.y + body.h,
-                tokens.rim_top,
-                tokens.rim_outer,
+                rim_top,
+                rim_outer,
             )?;
             let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
             let rr = D2D1_ROUNDED_RECT {
@@ -478,11 +646,113 @@ impl GlassRenderer {
                 radiusY: 8.0,
             };
             self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+
+            // Inner hairline highlight along the visible glass edge
+            if ch > 22.0 {
+                let inner_rim = self.vertical_gradient_brush(
+                    body.y,
+                    body.y + body.h * 0.6,
+                    tokens.rim_inner,
+                    tokens.shell_highlight_bottom,
+                )?;
+                let inner_rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(RectF::new(1.5, 1.5, cw - 3.0, ch - 3.0)),
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                self.rt.DrawRoundedRectangle(&inner_rr, &inner_rim, 1.0, None);
+            }
         }
         Ok(())
     }
 
-    /// Draws a glassmorphism card/button with a vertical translucent fill and top-lit 1px rim.
+    pub fn draw_radial_glow(
+        &self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        inner: D2D1_COLOR_F,
+        outer: D2D1_COLOR_F,
+    ) -> Result<()> {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: inner,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: outer,
+                },
+            ];
+            let collection = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F { x: cx, y: cy },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: rx.max(1.0),
+                radiusY: ry.max(1.0),
+            };
+            let brush: ID2D1RadialGradientBrush =
+                self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
+            self.rt.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: rx.max(1.0),
+                    radiusY: ry.max(1.0),
+                },
+                &brush,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn draw_sunken_field(&self, rect: RectF, radius: f32, tokens: &ThemeTokens) -> Result<()> {
+        self.draw_rounded_card(rect, radius, tokens.surface_sunken, Some(tokens.surface_sunken_rim))
+    }
+
+    /// Draws an interactive glass card with smooth hover & click-press micro-animation.
+    pub fn draw_interactive_card(
+        &self,
+        state: &AppState,
+        rect: RectF,
+        radius: f32,
+        active: bool,
+        action: HitAction,
+        tokens: &ThemeTokens,
+    ) -> Result<()> {
+        let h = state.hover_t(action);
+        let p = state.press_t(action);
+        let inset = p * 1.1;
+        let r = RectF::new(
+            rect.x + inset,
+            rect.y + inset,
+            (rect.w - inset * 2.0).max(2.0),
+            (rect.h - inset * 2.0).max(2.0),
+        );
+        let (ft, fb, rt, rb) = if active {
+            (
+                lerp_color(tokens.accent_soft_top, tokens.accent_stroke, h * 0.28),
+                tokens.accent_soft_bottom,
+                lerp_color(tokens.accent_stroke, tokens.accent, h * 0.35),
+                tokens.card_rim_bottom,
+            )
+        } else {
+            (
+                lerp_color(tokens.card_top, tokens.card_hover_top, h),
+                lerp_color(tokens.card_bottom, tokens.card_hover_bottom, h),
+                lerp_color(tokens.card_rim_top, tokens.accent_stroke, h * 0.32),
+                tokens.card_rim_bottom,
+            )
+        };
+        self.draw_glass_card(r, (radius - inset * 0.5).max(2.0), ft, fb, rt, rb)
+    }
+
+    /// Draws a glassmorphism card/button with a vertical translucent fill, top-lit rim, and subtle top catchlight.
     pub fn draw_glass_card(
         &self,
         rect: RectF,
@@ -514,14 +784,80 @@ impl GlassRenderer {
                 radiusY: (radius - 0.5).max(1.0),
             };
             self.rt.DrawRoundedRectangle(&inset, &stroke, 1.0, None);
+
+            // Subtle horizontal catchlight along the top bevel
+            if rect.w > radius * 2.0 + 12.0 && rect.h > 14.0 {
+                let hl_left = D2D1_COLOR_F {
+                    r: rim_top.r,
+                    g: rim_top.g,
+                    b: rim_top.b,
+                    a: 0.0,
+                };
+                let mut hl_mid = rim_top;
+                hl_mid.a *= 0.85;
+                let x0 = rect.x + radius * 0.75;
+                let x1 = rect.x + rect.w - radius * 0.75;
+                if let Ok(hl_brush) = self.horizontal_fade_brush(x0, x1, hl_left, hl_mid) {
+                    self.rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: x0,
+                            y: rect.y + 1.0,
+                        },
+                        D2D_POINT_2F {
+                            x: x1,
+                            y: rect.y + 1.0,
+                        },
+                        &hl_brush,
+                        0.75,
+                        None,
+                    );
+                }
+            }
         }
         Ok(())
     }
 
+    pub fn horizontal_fade_brush(
+        &self,
+        x0: f32,
+        x1: f32,
+        edge: D2D1_COLOR_F,
+        center: D2D1_COLOR_F,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: edge,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: center,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: edge,
+                },
+            ];
+            let collection = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: x0, y: 0.0 },
+                endPoint: D2D_POINT_2F { x: x1, y: 0.0 },
+            };
+            self.rt.CreateLinearGradientBrush(&props, None, &collection)
+        }
+    }
+
     pub fn sync_album_art(&mut self, media: &MediaState) {
         if !media.active {
-            if self.cached_art_bmp.is_some() {
+            if self.cached_art_bmp.is_some() || self.cached_art_avg.is_some() {
                 self.cached_art_bmp = None;
+                self.cached_art_glow = None;
+                self.cached_art_avg = None;
                 self.cached_art_key.clear();
             }
             return;
@@ -530,6 +866,8 @@ impl GlassRenderer {
             return;
         }
         self.cached_art_key = media.art_key.clone();
+        self.cached_art_glow = media.art.as_ref().and_then(extract_ambient_color);
+        self.cached_art_avg = media.art.as_ref().and_then(extract_average_accent);
         self.cached_art_bmp = media.art.as_ref().and_then(|thumb| unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -811,8 +1149,147 @@ unsafe fn create_text_format(
     )?;
     if no_wrap {
         let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if let Ok(trim_sign) = factory.CreateEllipsisTrimmingSign(&fmt) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&trimming, &trim_sign);
+        }
     }
     Ok(fmt)
+}
+
+unsafe fn create_glass_grain_bitmap(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+    const SIZE: u32 = 64;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut seed: u32 = 0x9E37_79B9;
+    for chunk in pixels.chunks_exact_mut(4) {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = ((seed >> 24) & 0xFF) as u8;
+        // Ultra-subtle monochrome white speckle (alpha 0..=6 out of 255)
+        let alpha = if n > 140 { ((n - 140) / 22).min(5) } else { 0 };
+        chunk[0] = alpha; // B (premultiplied)
+        chunk[1] = alpha; // G
+        chunk[2] = alpha; // R
+        chunk[3] = alpha; // A
+    }
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    rt.CreateBitmap(
+        D2D_SIZE_U {
+            width: SIZE,
+            height: SIZE,
+        },
+        Some(pixels.as_ptr().cast()),
+        SIZE * 4,
+        &props,
+    )
+    .ok()
+}
+
+fn extract_ambient_color(thumb: &DecodedThumb) -> Option<D2D1_COLOR_F> {
+    if thumb.bgra.len() < 4 {
+        return None;
+    }
+    let total_px = thumb.bgra.len() / 4;
+    let step = (total_px / 96).max(1);
+    let mut best_score = 0.0f32;
+    let mut best = None;
+
+    for i in (0..total_px).step_by(step) {
+        let off = i * 4;
+        let a = thumb.bgra[off + 3] as f32 / 255.0;
+        if a < 0.5 {
+            continue;
+        }
+        let b = (thumb.bgra[off] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let g = (thumb.bgra[off + 1] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let r = (thumb.bgra[off + 2] as f32 / 255.0 / a).clamp(0.0, 1.0);
+
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let sat = if max > 0.02 { (max - min) / max } else { 0.0 };
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if lum < 0.08 || lum > 0.90 {
+            continue;
+        }
+        let score = sat * sat * (0.4 + lum * 0.6);
+        if score > best_score {
+            best_score = score;
+            // Lift dark saturated colors slightly so they glow warmly on obsidian glass
+            let boost = if max < 0.65 { 0.72 / max.max(0.15) } else { 1.0 };
+            best = Some(D2D1_COLOR_F {
+                r: (r * boost).clamp(0.0, 1.0),
+                g: (g * boost).clamp(0.0, 1.0),
+                b: (b * boost).clamp(0.0, 1.0),
+                a: 1.0,
+            });
+        }
+    }
+    best
+}
+
+fn extract_average_accent(thumb: &DecodedThumb) -> Option<RgbColor> {
+    if thumb.bgra.len() < 4 {
+        return None;
+    }
+    let total_px = thumb.bgra.len() / 4;
+    let step = (total_px / 256).max(1);
+    let mut sum_r = 0.0f32;
+    let mut sum_g = 0.0f32;
+    let mut sum_b = 0.0f32;
+    let mut count = 0u32;
+
+    for i in (0..total_px).step_by(step) {
+        let off = i * 4;
+        let a = thumb.bgra[off + 3] as f32 / 255.0;
+        if a < 0.4 {
+            continue;
+        }
+        let b = (thumb.bgra[off] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let g = (thumb.bgra[off + 1] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        let r = (thumb.bgra[off + 2] as f32 / 255.0 / a).clamp(0.0, 1.0);
+        sum_r += r;
+        sum_g += g;
+        sum_b += b;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+
+    let mut r = sum_r / count as f32;
+    let mut g = sum_g / count as f32;
+    let mut b = sum_b / count as f32;
+
+    // Keep very dark average album covers legible on dark liquid glass while preserving hue
+    let max = r.max(g).max(b);
+    if max < 0.45 {
+        if max > 0.03 {
+            let scale = 0.62 / max;
+            r = (r * scale).clamp(0.0, 1.0);
+            g = (g * scale).clamp(0.0, 1.0);
+            b = (b * scale).clamp(0.0, 1.0);
+        } else {
+            r = 0.52;
+            g = 0.56;
+            b = 0.64;
+        }
+    }
+
+    Some(RgbColor::new(
+        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+    ))
 }
 
 pub fn draw_gear_icon(
@@ -829,7 +1306,7 @@ pub fn draw_gear_icon(
             radiusX: radius * 0.62,
             radiusY: radius * 0.62,
         };
-        renderer.rt.DrawEllipse(&ellipse, &brush, 1.5, None);
+        renderer.rt.DrawEllipse(&ellipse, &brush, 1.5, Some(&renderer.round_stroke));
 
         let inner = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
             point: D2D_POINT_2F { x: cx, y: cy },
@@ -849,7 +1326,7 @@ pub fn draw_gear_icon(
                 x: cx + c * (radius * 1.02),
                 y: cy + s * (radius * 1.02),
             };
-            renderer.rt.DrawLine(p0, p1, &brush, 1.6, None);
+            renderer.rt.DrawLine(p0, p1, &brush, 1.6, Some(&renderer.round_stroke));
         }
     }
     Ok(())
@@ -876,8 +1353,19 @@ pub fn draw_chevron_up(
             x: cx + size,
             y: cy + size * 0.45,
         };
-        renderer.rt.DrawLine(left, mid, &brush, 1.6, None);
-        renderer.rt.DrawLine(mid, right, &brush, 1.6, None);
+        renderer.rt.DrawLine(left, mid, &brush, 1.6, Some(&renderer.round_stroke));
+        renderer.rt.DrawLine(mid, right, &brush, 1.6, Some(&renderer.round_stroke));
     }
     Ok(())
+}
+
+#[inline]
+pub fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
 }

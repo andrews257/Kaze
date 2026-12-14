@@ -1,4 +1,4 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::sys::shelf::format_size;
 use crate::theme::{rgba, ThemeTokens};
@@ -54,7 +54,7 @@ pub fn draw_shelf_tab(
     )?;
 
     if drag_all_w > 0.0 {
-        let hover = state.hover_action == Some(HitAction::DragAllShelf);
+        let hover = state.hover_t(HitAction::DragAllShelf);
         state.hit_regions.push(HitRegion {
             rect: drag_all_rect,
             action: HitAction::DragAllShelf,
@@ -62,16 +62,8 @@ pub fn draw_shelf_tab(
         renderer.draw_glass_card(
             drag_all_rect,
             9.0,
-            if hover {
-                tokens.accent
-            } else {
-                tokens.accent_soft_top
-            },
-            if hover {
-                tokens.accent
-            } else {
-                tokens.accent_soft_bottom
-            },
+            lerp_color(tokens.accent_soft_top, tokens.accent, hover),
+            lerp_color(tokens.accent_soft_bottom, tokens.accent, hover),
             tokens.accent_stroke,
             tokens.card_rim_bottom,
         )?;
@@ -79,35 +71,22 @@ pub fn draw_shelf_tab(
             "Drag All",
             &renderer.font_small,
             drag_all_rect,
-            if hover {
-                tokens.accent_text_on
-            } else {
-                tokens.accent
-            },
+            lerp_color(tokens.accent, tokens.accent_text_on, hover),
             TextAlign::Center,
         )?;
     }
 
-    let add_hover = state.hover_action == Some(HitAction::AddShelfFiles);
     state.hit_regions.push(HitRegion {
         rect: add_rect,
         action: HitAction::AddShelfFiles,
     });
-    renderer.draw_glass_card(
+    renderer.draw_interactive_card(
+        state,
         add_rect,
         9.0,
-        if add_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if add_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
+        false,
+        HitAction::AddShelfFiles,
+        tokens,
     )?;
     renderer.draw_text(
         "+ Add",
@@ -117,7 +96,11 @@ pub fn draw_shelf_tab(
         TextAlign::Center,
     )?;
 
-    let clr_hover = !items.is_empty() && state.hover_action == Some(HitAction::ClearShelf);
+    let clr_hover = if !items.is_empty() {
+        state.hover_t(HitAction::ClearShelf)
+    } else {
+        0.0
+    };
     if !items.is_empty() {
         state.hit_regions.push(HitRegion {
             rect: clear_rect,
@@ -127,21 +110,9 @@ pub fn draw_shelf_tab(
     renderer.draw_glass_card(
         clear_rect,
         9.0,
-        if clr_hover {
-            rgba(242, 95, 92, 0.22)
-        } else {
-            tokens.card_top
-        },
-        if clr_hover {
-            rgba(242, 95, 92, 0.08)
-        } else {
-            tokens.card_bottom
-        },
-        if clr_hover {
-            tokens.danger
-        } else {
-            tokens.card_rim_top
-        },
+        lerp_color(tokens.card_top, rgba(242, 95, 92, 0.22), clr_hover),
+        lerp_color(tokens.card_bottom, rgba(242, 95, 92, 0.08), clr_hover),
+        lerp_color(tokens.card_rim_top, tokens.danger, clr_hover),
         tokens.card_rim_bottom,
     )?;
     renderer.draw_text(
@@ -150,10 +121,8 @@ pub fn draw_shelf_tab(
         clear_rect,
         if items.is_empty() {
             tokens.text_muted
-        } else if clr_hover {
-            tokens.danger
         } else {
-            tokens.text_secondary
+            lerp_color(tokens.text_secondary, tokens.danger, clr_hover)
         },
         TextAlign::Center,
     )?;
@@ -171,24 +140,17 @@ pub fn draw_shelf_tab(
         state.shelf_max_scroll = 0.0;
         state.shelf_scroll_target = 0.0;
         state.shelf_scroll_anim = 0.0;
+        let pulse = if state.shelf_drag_hover {
+            0.55 + 0.45 * (state.pulse_phase.sin() * 0.5 + 0.5)
+        } else {
+            0.0
+        };
         renderer.draw_glass_card(
             zone_rect,
             13.0,
-            if state.shelf_drag_hover {
-                tokens.accent_soft_top
-            } else {
-                tokens.card_top
-            },
-            if state.shelf_drag_hover {
-                tokens.accent_soft_bottom
-            } else {
-                tokens.card_bottom
-            },
-            if state.shelf_drag_hover {
-                tokens.accent_stroke
-            } else {
-                tokens.card_rim_top
-            },
+            lerp_color(tokens.card_top, tokens.accent_soft_top, pulse),
+            lerp_color(tokens.card_bottom, tokens.accent_soft_bottom, pulse),
+            lerp_color(tokens.card_rim_top, tokens.accent_stroke, pulse),
             tokens.card_rim_bottom,
         )?;
         renderer.draw_text(
@@ -217,12 +179,13 @@ pub fn draw_shelf_tab(
     }
 
     if state.shelf_drag_hover {
+        let pulse = 0.55 + 0.45 * (state.pulse_phase.sin() * 0.5 + 0.5);
         renderer.draw_glass_card(
             zone_rect,
             13.0,
-            tokens.accent_soft_top,
-            tokens.accent_soft_bottom,
-            tokens.accent_stroke,
+            lerp_color(tokens.card_top, tokens.accent_soft_top, pulse),
+            lerp_color(tokens.card_bottom, tokens.accent_soft_bottom, pulse),
+            lerp_color(tokens.card_rim_top, tokens.accent_stroke, pulse),
             tokens.card_rim_bottom,
         )?;
     }
@@ -278,27 +241,7 @@ pub fn draw_shelf_tab(
 
         let hovered = state.hover_action == Some(drag_action);
         let rm_hover = state.hover_action == Some(rm_action);
-
-        renderer.draw_glass_card(
-            tile,
-            12.0,
-            if hovered {
-                tokens.card_hover_top
-            } else {
-                tokens.card_top
-            },
-            if hovered {
-                tokens.card_hover_bottom
-            } else {
-                tokens.card_bottom
-            },
-            if hovered {
-                tokens.accent_stroke
-            } else {
-                tokens.card_rim_top
-            },
-            tokens.card_rim_bottom,
-        )?;
+        renderer.draw_interactive_card(state, tile, 12.0, false, drag_action, tokens)?;
 
         let icon_rect = RectF::new(tile.x + (tile.w - 34.0) * 0.5, tile.y + 10.0, 34.0, 34.0);
         let drawn = state.live.shelf[idx]

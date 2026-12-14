@@ -4,9 +4,72 @@ use crate::sys::power::PowerAction;
 use crate::sys::stats::StatsSort;
 use crate::sys::worker::LiveSnapshot;
 use crate::theme::metrics;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Damped harmonic spring for natural, smooth UI motion across any refresh rate.
+#[derive(Debug, Clone, Copy)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+}
+
+impl Spring {
+    pub const fn new(value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+        }
+    }
+
+    pub fn set(&mut self, value: f32) {
+        self.value = value;
+        self.velocity = 0.0;
+    }
+
+    pub fn is_moving(&self, target: f32, eps: f32) -> bool {
+        (target - self.value).abs() > eps || self.velocity.abs() > eps * 8.0
+    }
+
+    /// Advances the spring toward `target` using sub-stepped semi-implicit Euler integration.
+    pub fn step(
+        &mut self,
+        target: f32,
+        dt: f32,
+        stiffness: f32,
+        damping: f32,
+        eps: f32,
+    ) -> bool {
+        if !self.is_moving(target, eps) {
+            self.value = target;
+            self.velocity = 0.0;
+            return false;
+        }
+        let steps = ((dt / 0.006).ceil() as u32).clamp(1, 16);
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            let accel = stiffness * (target - self.value) - damping * self.velocity;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+        if !self.is_moving(target, eps) {
+            self.value = target;
+            self.velocity = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+pub fn action_key(action: HitAction) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    action.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Controls,
     Today,
@@ -43,6 +106,7 @@ impl TabId {
         }
     }
 
+    #[allow(dead_code)]
     pub fn summary(self) -> &'static str {
         match self {
             Self::Controls => "System toggles, volume/brightness slider, and live media playback.",
@@ -56,6 +120,7 @@ impl TabId {
         }
     }
 
+    #[allow(dead_code)]
     pub fn section_number(self) -> u8 {
         match self {
             Self::Controls => 2,
@@ -69,10 +134,23 @@ impl TabId {
         }
     }
 
+    pub fn index(self) -> usize {
+        match self {
+            Self::Controls => 0,
+            Self::Today => 1,
+            Self::Stats => 2,
+            Self::Clipboard => 3,
+            Self::Apps => 4,
+            Self::Shelf => 5,
+            Self::Wallpaper => 6,
+            Self::Power => 7,
+        }
+    }
+
     /// Tailored expanded dimensions (width, height) in logical DIPs per tab.
     /// Every tab respects MIN_EXPANDED_WIDTH so the tab strip never wraps or squishes.
     pub fn expanded_size(self) -> (f32, f32) {
-        let w = metrics::MIN_EXPANDED_WIDTH;
+        let _ = metrics::MIN_EXPANDED_WIDTH;
         match self {
             Self::Controls => (684.0, 376.0),
             Self::Today => (730.0, 368.0),
@@ -125,7 +203,7 @@ impl RectF {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitAction {
     ExpandPill,
     SelectTab(TabId),
@@ -257,11 +335,38 @@ pub struct AppState {
     pub fullscreen_active: bool,
     pub peeking: bool,
 
-    // Smooth animation values
+    // Smooth spring-driven animation values
     pub anim_w: f32,
     pub anim_h: f32,
     pub hide_progress: f32,
     pub expand_progress: f32,
+    pub spring_w: Spring,
+    pub spring_h: Spring,
+    pub spring_hide: Spring,
+    pub spring_expand: Spring,
+    pub spring_subview: Spring,
+    pub spring_settings: Spring,
+    pub spring_media: Spring,
+    pub spring_tab: Spring,
+    pub spring_power_confirm: Spring,
+
+    // Sliding tab pill & tab-switch transition state
+    pub prev_tab: Option<TabId>,
+    pub tab_dir: f32,
+    pub tab_pill_target: Option<(f32, f32)>,
+    pub tab_pill_x: Spring,
+    pub tab_pill_w: Spring,
+    pub tab_pill_init: bool,
+
+    // Reactive audio bars, dynamic album-art accent & ambient pulse
+    pub wave_bars: [f32; 5],
+    pub pulse_phase: f32,
+    pub media_avg_accent: Option<RgbColor>,
+    pub accent_rgb: [f32; 3],
+
+    // Per-control hover & click-press micro-animations
+    pub hover_anim: HashMap<u64, f32>,
+    pub press_anim: Option<(u64, f32)>,
 
     pub mouse_pos: Option<(f32, f32)>,
     pub hover_action: Option<HitAction>,
@@ -332,6 +437,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
+        let init_accent = [
+            config.accent.r as f32,
+            config.accent.g as f32,
+            config.accent.b as f32,
+        ];
         Self {
             config,
             expanded: false,
@@ -352,6 +462,27 @@ impl AppState {
             anim_h: metrics::COMPACT_HEIGHT,
             hide_progress: 0.0,
             expand_progress: 0.0,
+            spring_w: Spring::new(metrics::COMPACT_WIDTH),
+            spring_h: Spring::new(metrics::COMPACT_HEIGHT),
+            spring_hide: Spring::new(0.0),
+            spring_expand: Spring::new(0.0),
+            spring_subview: Spring::new(0.0),
+            spring_settings: Spring::new(0.0),
+            spring_media: Spring::new(0.0),
+            spring_tab: Spring::new(1.0),
+            spring_power_confirm: Spring::new(0.0),
+            prev_tab: None,
+            tab_dir: 1.0,
+            tab_pill_target: None,
+            tab_pill_x: Spring::new(0.0),
+            tab_pill_w: Spring::new(0.0),
+            tab_pill_init: false,
+            wave_bars: [0.18; 5],
+            pulse_phase: 0.0,
+            media_avg_accent: None,
+            accent_rgb: init_accent,
+            hover_anim: HashMap::with_capacity(16),
+            press_anim: None,
             mouse_pos: None,
             hover_action: None,
             hit_regions: Vec::with_capacity(64),
@@ -436,22 +567,117 @@ impl AppState {
         }
     }
 
+    pub fn select_tab(&mut self, tab: TabId) {
+        if self.active_tab != tab || self.settings_open {
+            self.tab_dir = if tab.index() >= self.active_tab.index() {
+                1.0
+            } else {
+                -1.0
+            };
+            self.prev_tab = Some(self.active_tab);
+            self.active_tab = tab;
+            self.spring_tab.set(0.0);
+        }
+        self.settings_open = false;
+        self.controls_view = ControlsSubView::Main;
+        self.subview_anim = 0.0;
+        self.subview_target = 0.0;
+        self.spring_subview.set(0.0);
+        self.picker_scroll_target = 0.0;
+        self.picker_scroll_anim = 0.0;
+        self.pending_power = None;
+        self.clip_search_active = false;
+        self.todo_input_active = false;
+        self.apps_search_active = false;
+        self.hex_input_active = false;
+        self.dirty = true;
+    }
+
+    pub fn hover_t(&self, action: HitAction) -> f32 {
+        let key = action_key(action);
+        self.hover_anim.get(&key).copied().unwrap_or(0.0)
+    }
+
+    pub fn press_t(&self, action: HitAction) -> f32 {
+        let key = action_key(action);
+        match self.press_anim {
+            Some((k, v)) if k == key => v,
+            _ => 0.0,
+        }
+    }
+
+    pub fn trigger_press(&mut self, action: HitAction) {
+        self.press_anim = Some((action_key(action), 1.0));
+        self.dirty = true;
+    }
+
+    pub fn reset_anim_clock(&mut self) {
+        self.last_tick = Instant::now();
+    }
+
+    pub fn target_accent_rgb(&self) -> RgbColor {
+        if self.live.media.active && self.live.media.playing {
+            if let Some(avg) = self.media_avg_accent {
+                return avg;
+            }
+        }
+        self.config.accent
+    }
+
+    pub fn current_accent(&self) -> RgbColor {
+        RgbColor::new(
+            self.accent_rgb[0].round().clamp(0.0, 255.0) as u8,
+            self.accent_rgb[1].round().clamp(0.0, 255.0) as u8,
+            self.accent_rgb[2].round().clamp(0.0, 255.0) as u8,
+        )
+    }
+
     pub fn is_animating(&self) -> bool {
         let (tw, th) = self.target_size();
         let target_hide = if self.should_hide() { 1.0 } else { 0.0 };
         let target_exp = if self.expanded { 1.0 } else { 0.0 };
+        let target_settings = if self.settings_open { 1.0 } else { 0.0 };
+        let target_media = if self.live.media.active { 1.0 } else { 0.0 };
+        let target_power = if self.pending_power.is_some() { 1.0 } else { 0.0 };
 
-        (self.anim_w - tw).abs() > 0.4
-            || (self.anim_h - th).abs() > 0.4
-            || (self.hide_progress - target_hide).abs() > 0.006
-            || (self.expand_progress - target_exp).abs() > 0.006
-            || (self.subview_anim - self.subview_target).abs() > 0.006
-            || (self.picker_scroll_anim - self.picker_scroll_target).abs() > 0.35
-            || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.35
-            || (self.todo_scroll_anim - self.todo_scroll_target).abs() > 0.35
-            || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.35
-            || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.35
-            || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.35
+        let hover_key = self.hover_action.map(action_key);
+        let hover_moving = self.hover_anim.iter().any(|(&k, &v)| {
+            let target = if hover_key == Some(k) { 1.0 } else { 0.0 };
+            (v - target).abs() > 0.005
+        });
+
+        let pill_moving = self.tab_pill_init
+            && self.tab_pill_target.map_or(false, |(tx, tw)| {
+                self.tab_pill_x.is_moving(tx, 0.25) || self.tab_pill_w.is_moving(tw, 0.25)
+            });
+
+        let target_acc = self.target_accent_rgb();
+        let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
+            || (self.accent_rgb[1] - target_acc.g as f32).abs() > 0.5
+            || (self.accent_rgb[2] - target_acc.b as f32).abs() > 0.5;
+
+        self.spring_w.is_moving(tw, 0.35)
+            || self.spring_h.is_moving(th, 0.35)
+            || self.spring_hide.is_moving(target_hide, 0.004)
+            || self.spring_expand.is_moving(target_exp, 0.004)
+            || self.spring_subview.is_moving(self.subview_target, 0.004)
+            || self.spring_settings.is_moving(target_settings, 0.004)
+            || self.spring_media.is_moving(target_media, 0.004)
+            || self.spring_tab.is_moving(1.0, 0.004)
+            || self.spring_power_confirm.is_moving(target_power, 0.004)
+            || pill_moving
+            || hover_moving
+            || self.press_anim.is_some()
+            || accent_moving
+            || self.shelf_drag_hover
+            || self.clip_copied_flash.is_some()
+            || self.focus_finished_flash.is_some()
+            || (self.picker_scroll_anim - self.picker_scroll_target).abs() > 0.25
+            || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.25
+            || (self.todo_scroll_anim - self.todo_scroll_target).abs() > 0.25
+            || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.25
+            || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.25
+            || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
     }
 
     /// Advances the Focus Timer using wall-clock `Instant` without requiring a 100Hz timer.
@@ -484,102 +710,171 @@ impl AppState {
 
     pub fn step_animations(&mut self) -> bool {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.08);
+        let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.033);
         self.last_tick = now;
 
         let (tw, th) = self.target_size();
         let target_hide = if self.should_hide() { 1.0 } else { 0.0 };
         let target_exp = if self.expanded { 1.0 } else { 0.0 };
+        let target_settings = if self.settings_open { 1.0 } else { 0.0 };
+        let target_media = if self.live.media.active { 1.0 } else { 0.0 };
+        let target_power = if self.pending_power.is_some() { 1.0 } else { 0.0 };
 
-        let k_size = 1.0 - (-26.0 * dt).exp();
-        let k_slide = 1.0 - (-21.0 * dt).exp();
-        let k_subview = 1.0 - (-22.0 * dt).exp();
-        let k_scroll = 1.0 - (-24.0 * dt).exp();
+        let mut any_moved = false;
 
-        let prev_w = self.anim_w;
-        let prev_h = self.anim_h;
-        let prev_hide = self.hide_progress;
-        let prev_exp = self.expand_progress;
-        let prev_sub = self.subview_anim;
-        let prev_scroll = self.picker_scroll_anim;
-        let prev_clip_scroll = self.clip_scroll_anim;
-        let prev_todo_scroll = self.todo_scroll_anim;
-        let prev_apps_scroll = self.apps_scroll_anim;
-        let prev_wp_scroll = self.wp_scroll_anim;
-        let prev_shelf_scroll = self.shelf_scroll_anim;
+        // Snappy organic spring physics for shell geometry & transitions
+        any_moved |= self.spring_w.step(tw, dt, 380.0, 34.0, 0.35);
+        any_moved |= self.spring_h.step(th, dt, 380.0, 34.0, 0.35);
+        any_moved |= self.spring_hide.step(target_hide, dt, 320.0, 34.0, 0.004);
+        any_moved |= self.spring_expand.step(target_exp, dt, 360.0, 38.0, 0.004);
+        any_moved |= self
+            .spring_subview
+            .step(self.subview_target, dt, 380.0, 38.0, 0.004);
+        any_moved |= self
+            .spring_settings
+            .step(target_settings, dt, 380.0, 38.0, 0.004);
+        any_moved |= self
+            .spring_media
+            .step(target_media, dt, 300.0, 33.0, 0.004);
+        any_moved |= self.spring_tab.step(1.0, dt, 560.0, 46.0, 0.004);
+        any_moved |= self
+            .spring_power_confirm
+            .step(target_power, dt, 380.0, 36.0, 0.004);
+        if self.tab_pill_init {
+            if let Some((px, pw)) = self.tab_pill_target {
+                any_moved |= self.tab_pill_x.step(px, dt, 480.0, 40.0, 0.25);
+                any_moved |= self.tab_pill_w.step(pw, dt, 480.0, 40.0, 0.25);
+            }
+        }
 
-        self.anim_w += (tw - self.anim_w) * k_size;
-        self.anim_h += (th - self.anim_h) * k_size;
-        self.hide_progress += (target_hide - self.hide_progress) * k_slide;
-        self.expand_progress += (target_exp - self.expand_progress) * k_size;
-        self.subview_anim += (self.subview_target - self.subview_anim) * k_subview;
-        self.picker_scroll_anim += (self.picker_scroll_target - self.picker_scroll_anim) * k_scroll;
-        self.clip_scroll_anim += (self.clip_scroll_target - self.clip_scroll_anim) * k_scroll;
-        self.todo_scroll_anim += (self.todo_scroll_target - self.todo_scroll_anim) * k_scroll;
-        self.apps_scroll_anim += (self.apps_scroll_target - self.apps_scroll_anim) * k_scroll;
-        self.wp_scroll_anim += (self.wp_scroll_target - self.wp_scroll_anim) * k_scroll;
-        self.shelf_scroll_anim += (self.shelf_scroll_target - self.shelf_scroll_anim) * k_scroll;
+        if !self.spring_tab.is_moving(1.0, 0.004) {
+            self.prev_tab = None;
+        }
 
-        if (self.anim_w - tw).abs() <= 0.4 {
-            self.anim_w = tw;
+        self.anim_w = self.spring_w.value.max(24.0);
+        self.anim_h = self.spring_h.value.max(8.0);
+        self.hide_progress = self.spring_hide.value.clamp(0.0, 1.0);
+        self.expand_progress = self.spring_expand.value.clamp(0.0, 1.0);
+        self.subview_anim = self.spring_subview.value.clamp(0.0, 1.0);
+
+        // Smooth momentum scrolling
+        let k_scroll = 1.0 - (-22.0 * dt).exp();
+        let scroll_step = |anim: &mut f32, target: f32| -> bool {
+            let prev = *anim;
+            *anim += (target - *anim) * k_scroll;
+            if (*anim - target).abs() <= 0.25 {
+                *anim = target;
+            }
+            (*anim - prev).abs() > 0.01
+        };
+        any_moved |= scroll_step(&mut self.picker_scroll_anim, self.picker_scroll_target);
+        any_moved |= scroll_step(&mut self.clip_scroll_anim, self.clip_scroll_target);
+        any_moved |= scroll_step(&mut self.todo_scroll_anim, self.todo_scroll_target);
+        any_moved |= scroll_step(&mut self.apps_scroll_anim, self.apps_scroll_target);
+        any_moved |= scroll_step(&mut self.wp_scroll_anim, self.wp_scroll_target);
+        any_moved |= scroll_step(&mut self.shelf_scroll_anim, self.shelf_scroll_target);
+
+        // Smooth per-control hover glow
+        let active_hover_key = self.hover_action.map(action_key);
+        if let Some(hk) = active_hover_key {
+            self.hover_anim.entry(hk).or_insert(0.0);
         }
-        if (self.anim_h - th).abs() <= 0.4 {
-            self.anim_h = th;
+        let mut to_remove = Vec::new();
+        for (&k, v) in self.hover_anim.iter_mut() {
+            let target = if active_hover_key == Some(k) { 1.0 } else { 0.0 };
+            let rate = if target > *v { 18.0 } else { 11.0 };
+            let prev = *v;
+            *v += (target - *v) * (1.0 - (-rate * dt).exp());
+            if (*v - target).abs() <= 0.005 {
+                *v = target;
+            }
+            if (*v - prev).abs() > 0.001 {
+                any_moved = true;
+            }
+            if *v <= 0.005 && target == 0.0 {
+                to_remove.push(k);
+            }
         }
-        if (self.hide_progress - target_hide).abs() <= 0.005 {
-            self.hide_progress = target_hide;
+        for k in to_remove {
+            self.hover_anim.remove(&k);
         }
-        if (self.expand_progress - target_exp).abs() <= 0.005 {
-            self.expand_progress = target_exp;
-        }
-        if (self.subview_anim - self.subview_target).abs() <= 0.005 {
-            self.subview_anim = self.subview_target;
-        }
-        if (self.picker_scroll_anim - self.picker_scroll_target).abs() <= 0.35 {
-            self.picker_scroll_anim = self.picker_scroll_target;
-        }
-        if (self.clip_scroll_anim - self.clip_scroll_target).abs() <= 0.35 {
-            self.clip_scroll_anim = self.clip_scroll_target;
-        }
-        if (self.todo_scroll_anim - self.todo_scroll_target).abs() <= 0.35 {
-            self.todo_scroll_anim = self.todo_scroll_target;
-        }
-        if (self.apps_scroll_anim - self.apps_scroll_target).abs() <= 0.35 {
-            self.apps_scroll_anim = self.apps_scroll_target;
-        }
-        if (self.wp_scroll_anim - self.wp_scroll_target).abs() <= 0.35 {
-            self.wp_scroll_anim = self.wp_scroll_target;
-        }
-        if (self.shelf_scroll_anim - self.shelf_scroll_target).abs() <= 0.35 {
-            self.shelf_scroll_anim = self.shelf_scroll_target;
+
+        // Tactile click press decay
+        if let Some((k, mut p)) = self.press_anim {
+            p -= dt * 7.5;
+            if p <= 0.0 {
+                self.press_anim = None;
+            } else {
+                self.press_anim = Some((k, p));
+            }
+            any_moved = true;
         }
 
         if let Some((_, t)) = self.clip_copied_flash {
-            if t.elapsed().as_secs_f32() > 1.2 {
+            if t.elapsed().as_secs_f32() > 1.25 {
                 self.clip_copied_flash = None;
                 self.dirty = true;
+            } else {
+                any_moved = true;
+            }
+        }
+        if let Some(t) = self.focus_finished_flash {
+            if t.elapsed().as_secs_f32() > 2.5 {
+                self.focus_finished_flash = None;
+                self.dirty = true;
+            } else {
+                any_moved = true;
             }
         }
 
         let _ = self.step_focus_timer();
 
+        // Smooth audio visualizer bars + ambient drag-hover pulse
         if self.live.media.playing {
-            self.wave_phase = (self.wave_phase + dt * 5.2) % std::f32::consts::TAU;
+            self.wave_phase = (self.wave_phase + dt * 5.6) % std::f32::consts::TAU;
+            let peak = self.live.audio.peak;
+            let k_bar = 1.0 - (-18.0 * dt).exp();
+            for i in 0..5 {
+                let offset = i as f32 * 1.15;
+                let center_bias = 1.0 - ((i as f32 - 2.0).abs() * 0.18);
+                let wave = (self.wave_phase + offset).sin() * 0.5 + 0.5;
+                let sub = (self.wave_phase * 1.7 - offset * 0.8).cos() * 0.5 + 0.5;
+                let target = (0.22 + (wave * 0.48 + sub * 0.30) * (0.45 + peak * 0.75) * center_bias)
+                    .clamp(0.14, 1.0);
+                self.wave_bars[i] += (target - self.wave_bars[i]) * k_bar;
+            }
+            any_moved = true;
+        } else {
+            let k_bar = 1.0 - (-12.0 * dt).exp();
+            for b in &mut self.wave_bars {
+                let prev = *b;
+                *b += (0.16 - *b) * k_bar;
+                if (*b - prev).abs() > 0.002 {
+                    any_moved = true;
+                }
+            }
         }
 
-        let moved = (self.anim_w - prev_w).abs() > 0.01
-            || (self.anim_h - prev_h).abs() > 0.01
-            || (self.hide_progress - prev_hide).abs() > 0.001
-            || (self.expand_progress - prev_exp).abs() > 0.001
-            || (self.subview_anim - prev_sub).abs() > 0.001
-            || (self.picker_scroll_anim - prev_scroll).abs() > 0.02
-            || (self.clip_scroll_anim - prev_clip_scroll).abs() > 0.02
-            || (self.todo_scroll_anim - prev_todo_scroll).abs() > 0.02
-            || (self.apps_scroll_anim - prev_apps_scroll).abs() > 0.02
-            || (self.wp_scroll_anim - prev_wp_scroll).abs() > 0.02
-            || (self.shelf_scroll_anim - prev_shelf_scroll).abs() > 0.02;
+        if self.shelf_drag_hover || self.focus_finished_flash.is_some() {
+            self.pulse_phase = (self.pulse_phase + dt * 4.5) % std::f32::consts::TAU;
+            any_moved = true;
+        }
 
-        moved || self.dirty
+        // Smooth accent color transition between selected accent & playing thumbnail average color
+        let target_acc = self.target_accent_rgb();
+        let target_arr = [target_acc.r as f32, target_acc.g as f32, target_acc.b as f32];
+        let k_acc = 1.0 - (-8.0 * dt).exp();
+        for i in 0..3 {
+            let diff = target_arr[i] - self.accent_rgb[i];
+            if diff.abs() > 0.35 {
+                self.accent_rgb[i] += diff * k_acc;
+                any_moved = true;
+            } else {
+                self.accent_rgb[i] = target_arr[i];
+            }
+        }
+
+        any_moved || self.dirty
     }
 
     pub fn update_hover(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -593,6 +888,9 @@ impl AppState {
         });
         if next != self.hover_action {
             self.hover_action = next;
+            if let Some(action) = next {
+                self.hover_anim.entry(action_key(action)).or_insert(0.0);
+            }
             self.dirty = true;
             true
         } else {

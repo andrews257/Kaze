@@ -1,4 +1,4 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::sys::power::PowerAction;
 use crate::theme::{rgba, ThemeTokens};
@@ -25,7 +25,15 @@ pub fn draw_power_tab(
         );
         let hit_action = HitAction::RequestPower(*action);
         let selected = state.pending_power == Some(*action);
-        let hovered = state.hover_action == Some(hit_action);
+        let h_t = state.hover_t(hit_action);
+        let p_t = state.press_t(hit_action);
+        let inset = p_t * 1.2;
+        let draw_card = RectF::new(
+            card.x + inset,
+            card.y + inset,
+            card.w - inset * 2.0,
+            card.h - inset * 2.0,
+        );
 
         state.hit_regions.push(HitRegion {
             rect: card,
@@ -48,22 +56,15 @@ pub fn draw_power_tab(
                     tokens.card_rim_bottom,
                 )
             }
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
         } else {
             (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
+                lerp_color(tokens.card_top, tokens.card_hover_top, h_t),
+                lerp_color(tokens.card_bottom, tokens.card_hover_bottom, h_t),
+                lerp_color(tokens.card_rim_top, tokens.accent_stroke, h_t * 0.3),
                 tokens.card_rim_bottom,
             )
         };
-        renderer.draw_glass_card(card, 13.0, ft, fb, rt, rb)?;
+        renderer.draw_glass_card(draw_card, 13.0, ft, fb, rt, rb)?;
 
         let badge = RectF::new(card.x + (card.w - 36.0) * 0.5, card.y + 13.0, 36.0, 36.0);
         let badge_fill = if selected {
@@ -125,41 +126,45 @@ pub fn draw_power_tab(
     let bar = RectF::new(content.x, bar_y, content.w, bar_h);
 
     if let Some(pending) = state.pending_power {
+        let confirm_t = state.spring_power_confirm.value.clamp(0.0, 1.0);
+        let ease = confirm_t * confirm_t * (3.0 - 2.0 * confirm_t);
+        let anim_bar = bar.offset(0.0, (1.0 - ease) * 8.0);
+        let bt = tokens.with_alpha(ease.max(0.05));
         let destructive = pending.is_destructive();
         renderer.draw_glass_card(
-            bar,
+            anim_bar,
             12.0,
             if destructive {
-                rgba(242, 95, 92, 0.16)
+                rgba(242, 95, 92, 0.16 * ease)
             } else {
-                tokens.accent_soft_top
+                bt.accent_soft_top
             },
             if destructive {
-                rgba(242, 95, 92, 0.06)
+                rgba(242, 95, 92, 0.06 * ease)
             } else {
-                tokens.accent_soft_bottom
+                bt.accent_soft_bottom
             },
             if destructive {
-                tokens.danger
+                bt.danger
             } else {
-                tokens.accent_stroke
+                bt.accent_stroke
             },
-            tokens.card_rim_bottom,
+            bt.card_rim_bottom,
         )?;
 
         let confirm_w = 112.0;
         let cancel_w = 78.0;
         let btn_h = 30.0;
-        let btn_y = bar.y + (bar.h - btn_h) * 0.5;
-        let confirm_rect = RectF::new(bar.x + bar.w - confirm_w - 10.0, btn_y, confirm_w, btn_h);
+        let btn_y = anim_bar.y + (anim_bar.h - btn_h) * 0.5;
+        let confirm_rect = RectF::new(anim_bar.x + anim_bar.w - confirm_w - 10.0, btn_y, confirm_w, btn_h);
         let cancel_rect = RectF::new(confirm_rect.x - cancel_w - 8.0, btn_y, cancel_w, btn_h);
 
-        let text_w = (cancel_rect.x - (bar.x + 14.0) - 10.0).max(120.0);
+        let text_w = (cancel_rect.x - (anim_bar.x + 14.0) - 10.0).max(120.0);
         renderer.draw_text(
             pending.confirm_prompt(),
             &renderer.font_small,
-            RectF::new(bar.x + 14.0, bar.y, text_w, bar.h),
-            tokens.text_primary,
+            RectF::new(anim_bar.x + 14.0, anim_bar.y, text_w, anim_bar.h),
+            bt.text_primary,
             TextAlign::LeftCenter,
         )?;
 
@@ -167,28 +172,12 @@ pub fn draw_power_tab(
             rect: cancel_rect,
             action: HitAction::CancelPower,
         });
-        let cancel_hover = state.hover_action == Some(HitAction::CancelPower);
-        renderer.draw_glass_card(
-            cancel_rect,
-            9.0,
-            if cancel_hover {
-                tokens.card_hover_top
-            } else {
-                tokens.card_top
-            },
-            if cancel_hover {
-                tokens.card_hover_bottom
-            } else {
-                tokens.card_bottom
-            },
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )?;
+        renderer.draw_interactive_card(state, cancel_rect, 9.0, false, HitAction::CancelPower, &bt)?;
         renderer.draw_text(
             "Cancel",
             &renderer.font_small,
             cancel_rect,
-            tokens.text_secondary,
+            bt.text_secondary,
             TextAlign::Center,
         )?;
 
@@ -196,24 +185,18 @@ pub fn draw_power_tab(
             rect: confirm_rect,
             action: HitAction::ConfirmPower,
         });
-        let confirm_hover = state.hover_action == Some(HitAction::ConfirmPower);
+        let confirm_hover = state.hover_t(HitAction::ConfirmPower);
         let confirm_fill = if destructive {
-            if confirm_hover {
-                rgba(255, 112, 108, 0.98)
-            } else {
-                tokens.danger
-            }
-        } else if confirm_hover {
-            tokens.text_primary
+            lerp_color(bt.danger, rgba(255, 112, 108, 0.98 * ease), confirm_hover)
         } else {
-            tokens.accent
+            lerp_color(bt.accent, bt.text_primary, confirm_hover)
         };
         renderer.draw_rounded_card(confirm_rect, 9.0, confirm_fill, None)?;
         renderer.draw_text(
             pending.confirm_button(),
             &renderer.font_small,
             confirm_rect,
-            tokens.accent_text_on,
+            bt.accent_text_on,
             TextAlign::Center,
         )?;
     } else {

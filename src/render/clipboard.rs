@@ -1,4 +1,4 @@
-use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::sys::clipboard::{ClipboardFilter, ClipboardKind};
 use crate::theme::{rgba, ThemeTokens};
@@ -21,36 +21,31 @@ pub fn draw_clipboard_tab(
     let search_w = (content.w - filters_total - clear_w - 20.0).max(160.0);
 
     let search_rect = RectF::new(content.x, content.y, search_w, bar_h);
-    let search_hover = state.hover_action == Some(HitAction::FocusClipSearch);
+    let search_hover = state.hover_t(HitAction::FocusClipSearch);
     state.hit_regions.push(HitRegion {
         rect: search_rect,
         action: HitAction::FocusClipSearch,
     });
 
-    renderer.draw_glass_card(
-        search_rect,
-        10.0,
-        if state.clip_search_active {
-            tokens.nav_pill_active_top
-        } else if search_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if state.clip_search_active {
-            tokens.nav_pill_active_bottom
-        } else if search_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        if state.clip_search_active {
-            tokens.accent_stroke
-        } else {
-            tokens.card_rim_top
-        },
-        tokens.card_rim_bottom,
-    )?;
+    if state.clip_search_active {
+        renderer.draw_glass_card(
+            search_rect,
+            10.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            tokens.accent_stroke,
+            tokens.card_rim_bottom,
+        )?;
+    } else if search_hover > 0.01 {
+        renderer.draw_rounded_card(
+            search_rect,
+            10.0,
+            lerp_color(tokens.surface_sunken, tokens.card_hover_top, search_hover * 0.45),
+            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, search_hover)),
+        )?;
+    } else {
+        renderer.draw_sunken_field(search_rect, 10.0, tokens)?;
+    }
 
     icons::draw_search(
         renderer,
@@ -121,35 +116,7 @@ pub fn draw_clipboard_tab(
         let active = state.clip_filter == filter;
         let hovered = state.hover_action == Some(action);
         state.hit_regions.push(HitRegion { rect: pill, action });
-
-        if active {
-            renderer.draw_glass_card(
-                pill,
-                9.0,
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )?;
-        } else if hovered {
-            renderer.draw_glass_card(
-                pill,
-                9.0,
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )?;
-        } else {
-            renderer.draw_glass_card(
-                pill,
-                9.0,
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )?;
-        }
+        renderer.draw_interactive_card(state, pill, 9.0, active, action, tokens)?;
         renderer.draw_text(
             filter.label(),
             &renderer.font_small,
@@ -167,7 +134,7 @@ pub fn draw_clipboard_tab(
 
     // Clear Unpinned Button
     let clear_rect = RectF::new(content.x + content.w - clear_w, content.y, clear_w, bar_h);
-    let clear_hover = state.hover_action == Some(HitAction::ClearUnpinnedClips);
+    let clear_hover = state.hover_t(HitAction::ClearUnpinnedClips);
     state.hit_regions.push(HitRegion {
         rect: clear_rect,
         action: HitAction::ClearUnpinnedClips,
@@ -175,32 +142,16 @@ pub fn draw_clipboard_tab(
     renderer.draw_glass_card(
         clear_rect,
         9.0,
-        if clear_hover {
-            rgba(242, 95, 92, 0.22)
-        } else {
-            tokens.card_top
-        },
-        if clear_hover {
-            rgba(242, 95, 92, 0.08)
-        } else {
-            tokens.card_bottom
-        },
-        if clear_hover {
-            tokens.danger
-        } else {
-            tokens.card_rim_top
-        },
+        lerp_color(tokens.card_top, rgba(242, 95, 92, 0.22), clear_hover),
+        lerp_color(tokens.card_bottom, rgba(242, 95, 92, 0.08), clear_hover),
+        lerp_color(tokens.card_rim_top, tokens.danger, clear_hover),
         tokens.card_rim_bottom,
     )?;
     renderer.draw_text(
         "Clear",
         &renderer.font_small,
         clear_rect,
-        if clear_hover {
-            tokens.danger
-        } else {
-            tokens.text_secondary
-        },
+        lerp_color(tokens.text_secondary, tokens.danger, clear_hover),
         TextAlign::Center,
     )?;
 
@@ -305,37 +256,34 @@ pub fn draw_clipboard_tab(
             });
         }
 
-        let copied_recently = state
+        let copy_flash = state
             .clip_copied_flash
-            .map(|(cid, t)| cid == id && t.elapsed().as_secs_f32() < 1.2)
-            .unwrap_or(false);
-        let row_hover = state.hover_action == Some(HitAction::CopyClip(id))
-            || state.hover_action == Some(HitAction::TogglePinClip(id))
-            || state.hover_action == Some(HitAction::DeleteClip(id));
+            .and_then(|(cid, t)| {
+                if cid == id {
+                    let e = t.elapsed().as_secs_f32();
+                    if e < 1.25 {
+                        Some((1.0 - (e / 1.25)).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0.0);
+        let row_hover = state
+            .hover_t(HitAction::CopyClip(id))
+            .max(state.hover_t(HitAction::TogglePinClip(id)))
+            .max(state.hover_t(HitAction::DeleteClip(id)));
 
-        let (ft, fb, rt, rb) = if copied_recently {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if row_hover {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(row, 11.0, ft, fb, rt, rb)?;
+        let base_ft = lerp_color(tokens.card_top, tokens.card_hover_top, row_hover);
+        let base_fb = lerp_color(tokens.card_bottom, tokens.card_hover_bottom, row_hover);
+        let base_rt = lerp_color(tokens.card_rim_top, tokens.accent_stroke, row_hover * 0.25);
+
+        let ft = lerp_color(base_ft, tokens.accent_soft_top, copy_flash);
+        let fb = lerp_color(base_fb, tokens.accent_soft_bottom, copy_flash);
+        let rt = lerp_color(base_rt, tokens.accent_stroke, copy_flash);
+        renderer.draw_glass_card(row, 11.0, ft, fb, rt, tokens.card_rim_bottom)?;
 
         // Left Badge / Image Thumbnail
         let thumb_rect = RectF::new(row.x + 10.0, row.y + 8.0, 38.0, 38.0);
@@ -388,7 +336,7 @@ pub fn draw_clipboard_tab(
             TextAlign::LeftCenter,
         )?;
 
-        let meta = if copied_recently {
+        let meta = if copy_flash > 0.05 {
             "Copied to clipboard!".to_string()
         } else {
             let kind_str = match entry.kind {
@@ -406,7 +354,7 @@ pub fn draw_clipboard_tab(
             &meta,
             &renderer.font_small,
             RectF::new(text_x, row.y + 28.0, text_w, 16.0),
-            if copied_recently || entry.pinned {
+            if copy_flash > 0.05 || entry.pinned {
                 tokens.accent
             } else {
                 tokens.text_muted
@@ -415,15 +363,17 @@ pub fn draw_clipboard_tab(
         )?;
 
         // Pin & Delete action buttons
-        let pin_hover = state.hover_action == Some(HitAction::TogglePinClip(id));
-        if entry.pinned || pin_hover {
+        let pin_hover = state.hover_t(HitAction::TogglePinClip(id));
+        if entry.pinned || pin_hover > 0.01 {
+            let mut hover_fill = tokens.nav_pill_hover;
+            hover_fill.a *= pin_hover;
             renderer.draw_rounded_card(
                 pin_rect,
                 7.0,
                 if entry.pinned {
                     tokens.accent_soft_top
                 } else {
-                    tokens.nav_pill_hover
+                    hover_fill
                 },
                 None,
             )?;
@@ -435,27 +385,21 @@ pub fn draw_clipboard_tab(
             entry.pinned,
             if entry.pinned {
                 tokens.accent
-            } else if pin_hover {
-                tokens.text_primary
             } else {
-                tokens.text_muted
+                lerp_color(tokens.text_muted, tokens.text_primary, pin_hover)
             },
         )?;
 
-        let del_hover = state.hover_action == Some(HitAction::DeleteClip(id));
-        if del_hover {
-            renderer.draw_rounded_card(del_rect, 7.0, rgba(242, 95, 92, 0.20), None)?;
+        let del_hover = state.hover_t(HitAction::DeleteClip(id));
+        if del_hover > 0.01 {
+            renderer.draw_rounded_card(del_rect, 7.0, rgba(242, 95, 92, 0.22 * del_hover), None)?;
         }
         icons::draw_close_x(
             renderer,
             del_rect.x + del_rect.w * 0.5,
             del_rect.y + del_rect.h * 0.5,
             3.8,
-            if del_hover {
-                tokens.danger
-            } else {
-                tokens.text_muted
-            },
+            lerp_color(tokens.text_muted, tokens.danger, del_hover),
         )?;
     }
 

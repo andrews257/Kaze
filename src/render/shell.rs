@@ -1,13 +1,14 @@
 use crate::render::{
-    apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, power, settings, shelf,
-    stats, today, wallpaper, GlassRenderer, TextAlign,
+    apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, lerp_color, power,
+    settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
 use crate::state::{AppState, HitAction, HitRegion, RectF, TabId};
 use crate::theme::{metrics, ThemeTokens};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::core::Result;
 
-/// Renders the compact notch: blank thin frosted glass when idle, or sleek Now Playing pill when media is active.
+/// Renders the compact notch: sleek frosted glass with hover bloom when idle,
+/// or smooth Now Playing pill with reactive 5-bar equalizer when media is active.
 pub fn draw_compact_notch(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -20,98 +21,149 @@ pub fn draw_compact_notch(
     });
 
     if !state.live.media.active {
-        if state.hover_action == Some(HitAction::ExpandPill) {
+        let hover_t = state.hover_t(HitAction::ExpandPill);
+        if hover_t > 0.01 {
             let hover_fill = D2D1_COLOR_F {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.08,
+                a: 0.09 * hover_t,
             };
+            let pad_x = 4.0 - hover_t * 2.0;
             renderer.draw_rounded_card(
-                RectF::new(body.x + 2.0, body.y + 1.0, body.w - 4.0, body.h - 3.0),
+                RectF::new(
+                    body.x + pad_x,
+                    body.y + 1.5,
+                    (body.w - pad_x * 2.0).max(8.0),
+                    (body.h - 3.0).max(4.0),
+                ),
                 6.0,
                 hover_fill,
                 None,
             )?;
         }
+
+        // Subtle centered micro-handle / status indicator inside idle notch
+        let bar_w = 24.0 + hover_t * 14.0;
+        let bar_h = 2.4;
+        let bar_rect = RectF::new(
+            body.x + (body.w - bar_w) * 0.5,
+            body.y + (body.h - bar_h) * 0.5,
+            bar_w,
+            bar_h,
+        );
+        let base_bar = if state.focus_running || !state.live.shelf.is_empty() {
+            let mut c = tokens.accent;
+            c.a = 0.55 + hover_t * 0.35;
+            c
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.14 + hover_t * 0.24,
+            }
+        };
+        renderer.draw_rounded_card(bar_rect, 1.2, base_bar, None)?;
         return Ok(());
     }
 
-    // Active media compact pill (only shown when width has morphed enough to fit cleanly)
-    if body.w < 210.0 {
+    // Smoothly fade in compact media content as the notch widens
+    let media_alpha = ((body.w - 190.0) / 80.0).clamp(0.0, 1.0);
+    if media_alpha <= 0.01 {
         return Ok(());
     }
+    let mt = tokens.with_alpha(media_alpha);
+    let ambient = renderer.cached_art_glow.unwrap_or(mt.accent);
+    let mut ambient_tint = ambient;
+    ambient_tint.a *= media_alpha;
 
-    let art_rect = RectF::new(body.x + 8.0, body.y + (body.h - 24.0) * 0.5, 24.0, 24.0);
-    if !renderer.draw_album_art(art_rect, 6.0)? {
-        renderer.draw_rounded_card(art_rect, 6.0, tokens.nav_pill_hover, None)?;
+    let art_rect = RectF::new(body.x + 8.0, body.y + (body.h - 26.0) * 0.5, 26.0, 26.0);
+    if !renderer.draw_album_art(art_rect, 6.5)? {
+        renderer.draw_rounded_card(art_rect, 6.5, mt.nav_pill_hover, None)?;
         icons::draw_music_note(
             renderer,
             art_rect.x + art_rect.w * 0.5,
             art_rect.y + art_rect.h * 0.5,
-            tokens.accent,
+            ambient_tint,
         )?;
     }
+    // Delicate specular rim on album art
+    renderer.draw_rounded_card(
+        art_rect,
+        6.5,
+        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+        Some(mt.card_rim_top),
+    )?;
 
-    // Mini Play/Pause toggle button on the right
-    let pp_rect = RectF::new(body.x + body.w - 52.0, body.y + (body.h - 22.0) * 0.5, 22.0, 22.0);
+    // Mini Play/Pause toggle button on the right with smooth hover/press feedback
+    let pp_rect = RectF::new(body.x + body.w - 60.0, body.y + (body.h - 24.0) * 0.5, 24.0, 24.0);
     state.hit_regions.push(HitRegion {
         rect: pp_rect,
         action: HitAction::MediaPlayPause,
     });
-    let pp_hover = state.hover_action == Some(HitAction::MediaPlayPause);
-    if pp_hover {
-        renderer.draw_rounded_card(pp_rect, 11.0, tokens.nav_pill_active_top, None)?;
+    let pp_hover = state.hover_t(HitAction::MediaPlayPause);
+    let pp_press = state.press_t(HitAction::MediaPlayPause);
+    if pp_hover > 0.01 || pp_press > 0.01 {
+        let mut bg = mt.nav_pill_active_top;
+        bg.a *= pp_hover.max(pp_press);
+        let inset = pp_press * 1.2;
+        renderer.draw_rounded_card(
+            RectF::new(
+                pp_rect.x + inset,
+                pp_rect.y + inset,
+                pp_rect.w - inset * 2.0,
+                pp_rect.h - inset * 2.0,
+            ),
+            12.0,
+            bg,
+            Some(mt.card_rim_top),
+        )?;
     }
     if state.live.media.playing {
         icons::draw_pause(
             renderer,
             pp_rect.x + pp_rect.w * 0.5,
             pp_rect.y + pp_rect.h * 0.5,
-            4.0,
-            tokens.text_primary,
+            4.2,
+            mt.text_primary,
         )?;
     } else {
         icons::draw_play(
             renderer,
             pp_rect.x + pp_rect.w * 0.5 + 0.8,
             pp_rect.y + pp_rect.h * 0.5,
-            4.2,
-            tokens.text_primary,
+            4.3,
+            mt.text_primary,
         )?;
     }
 
-    // Track title
-    let title_x = art_rect.x + art_rect.w + 8.0;
+    // Track title (auto-trimmed cleanly with ellipsis)
+    let title_x = art_rect.x + art_rect.w + 9.0;
     let title_w = (pp_rect.x - 6.0 - title_x).max(40.0);
     renderer.draw_text(
         &state.live.media.title,
         &renderer.font_label,
         RectF::new(title_x, body.y, title_w, body.h),
-        tokens.text_primary,
+        mt.text_primary,
         TextAlign::LeftCenter,
     )?;
 
-    // Subtle live audio bars on far right (static dots when paused, reactive when playing)
-    let bars_x = body.x + body.w - 24.0;
+    // Smooth 5-bar reactive equalizer tinted with ambient track color
+    let bars_x = body.x + body.w - 30.0;
     let cy = body.y + body.h * 0.5;
-    let peak = state.live.audio.peak;
-    for i in 0..3 {
-        let phase_h = if state.live.media.playing {
-            let w = ((state.wave_phase + i as f32 * 1.3).sin() * 0.5 + 0.5) * 6.0;
-            4.0 + w + peak * 7.0
+    for i in 0..5 {
+        let level = state.wave_bars[i];
+        let bh = (3.0 + level * 14.0).clamp(3.0, 17.0);
+        let color = if state.live.media.playing {
+            let accent_mix = if i == 1 || i == 2 || i == 3 { 0.88 } else { 0.42 };
+            lerp_color(mt.text_secondary, ambient_tint, accent_mix)
         } else {
-            3.5
-        };
-        let bh = phase_h.clamp(3.0, 14.0);
-        let color = if i == 1 && state.live.media.playing {
-            tokens.accent
-        } else {
-            tokens.text_secondary
+            mt.text_muted
         };
         renderer.draw_rounded_card(
-            RectF::new(bars_x + i as f32 * 4.5, cy - bh * 0.5, 2.4, bh),
-            1.2,
+            RectF::new(bars_x + i as f32 * 4.3, cy - bh * 0.5, 2.3, bh),
+            1.15,
             color,
             None,
         )?;
@@ -120,19 +172,24 @@ pub fn draw_compact_notch(
     Ok(())
 }
 
-/// Renders the expanded top navigation bar and either Settings or the active Section tab.
+/// Renders the expanded unified navigation dock with gliding tab capsule and smooth transitions.
 pub fn draw_expanded_shell(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     body: RectF,
 ) -> Result<()> {
-    let nav_y = body.y + 8.0;
-    let nav_h = 28.0;
+    let dock_y = body.y + 8.0;
+    let dock_h = 31.0;
     let left_pad = 12.0;
 
-    let collapse_rect = RectF::new(body.x + body.w - 38.0, nav_y, 26.0, nav_h);
-    let gear_rect = RectF::new(body.x + body.w - 68.0, nav_y, 26.0, nav_h);
+    // Right utility capsule (Settings + Collapse)
+    let util_w = 60.0;
+    let util_rect = RectF::new(body.x + body.w - left_pad - util_w, dock_y, util_w, dock_h);
+    renderer.draw_rounded_card(util_rect, 10.5, tokens.nav_dock_bg, Some(tokens.nav_dock_rim))?;
+
+    let gear_rect = RectF::new(util_rect.x + 2.5, dock_y + 2.5, 26.0, dock_h - 5.0);
+    let collapse_rect = RectF::new(util_rect.x + 31.5, dock_y + 2.5, 26.0, dock_h - 5.0);
 
     state.hit_regions.push(HitRegion {
         rect: gear_rect,
@@ -143,44 +200,66 @@ pub fn draw_expanded_shell(
         action: HitAction::Collapse,
     });
 
-    if state.settings_open {
-        renderer.draw_glass_card(
-            gear_rect,
-            8.0,
+    let settings_t = state.spring_settings.value.clamp(0.0, 1.0);
+    let gear_hover = state.hover_t(HitAction::ToggleSettings);
+    let gear_press = state.press_t(HitAction::ToggleSettings);
+    if settings_t > 0.01 || gear_hover > 0.01 {
+        let inset = gear_press * 1.0;
+        let gr = RectF::new(
+            gear_rect.x + inset,
+            gear_rect.y + inset,
+            gear_rect.w - inset * 2.0,
+            gear_rect.h - inset * 2.0,
+        );
+        let ft = lerp_color(
+            lerp_color(
+                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                tokens.card_hover_top,
+                gear_hover,
+            ),
             tokens.accent_soft_top,
+            settings_t,
+        );
+        let fb = lerp_color(
+            lerp_color(
+                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                tokens.card_hover_bottom,
+                gear_hover,
+            ),
             tokens.accent_soft_bottom,
-            tokens.accent_stroke,
-            tokens.card_rim_bottom,
-        )?;
-    } else if state.hover_action == Some(HitAction::ToggleSettings) {
-        renderer.draw_glass_card(
-            gear_rect,
-            8.0,
-            tokens.card_hover_top,
-            tokens.card_hover_bottom,
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )?;
+            settings_t,
+        );
+        let rt = lerp_color(tokens.card_rim_top, tokens.accent_stroke, settings_t);
+        renderer.draw_glass_card(gr, 8.0, ft, fb, rt, tokens.card_rim_bottom)?;
     }
     draw_gear_icon(
         renderer,
         gear_rect.x + gear_rect.w * 0.5,
         gear_rect.y + gear_rect.h * 0.5,
-        6.2,
-        if state.settings_open {
-            tokens.accent
-        } else {
-            tokens.text_secondary
-        },
+        6.0,
+        lerp_color(
+            lerp_color(tokens.text_secondary, tokens.text_primary, gear_hover),
+            tokens.accent,
+            settings_t,
+        ),
     )?;
 
-    if state.hover_action == Some(HitAction::Collapse) {
+    let col_hover = state.hover_t(HitAction::Collapse);
+    let col_press = state.press_t(HitAction::Collapse);
+    if col_hover > 0.01 {
+        let inset = col_press * 1.0;
+        let cr = RectF::new(
+            collapse_rect.x + inset,
+            collapse_rect.y + inset,
+            collapse_rect.w - inset * 2.0,
+            collapse_rect.h - inset * 2.0,
+        );
         renderer.draw_glass_card(
-            collapse_rect,
+            cr,
             8.0,
-            tokens.card_hover_top,
-            tokens.card_hover_bottom,
-            tokens.card_rim_top,
+            lerp_color(D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, tokens.card_hover_top, col_hover),
+            lerp_color(D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, tokens.card_hover_bottom, col_hover),
+            lerp_color(D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, tokens.card_rim_top, col_hover),
             tokens.card_rim_bottom,
         )?;
     }
@@ -188,13 +267,24 @@ pub fn draw_expanded_shell(
         renderer,
         collapse_rect.x + collapse_rect.w * 0.5,
         collapse_rect.y + collapse_rect.h * 0.5,
-        4.2,
-        tokens.text_secondary,
+        4.1,
+        lerp_color(tokens.text_secondary, tokens.text_primary, col_hover),
     )?;
 
-    // Single-line horizontal glass tab pills
-    let available_w = (gear_rect.x - 10.0) - (body.x + left_pad);
-    let gap = 4.0;
+    // Unified horizontal glass tab dock
+    let dock_rect = RectF::new(
+        body.x + left_pad,
+        dock_y,
+        (util_rect.x - 8.0) - (body.x + left_pad),
+        dock_h,
+    );
+    renderer.draw_rounded_card(dock_rect, 10.5, tokens.nav_dock_bg, Some(tokens.nav_dock_rim))?;
+
+    let inner_pad = 3.0;
+    let nav_y = dock_rect.y + 2.5;
+    let nav_h = dock_h - 5.0;
+    let available_w = (dock_rect.w - inner_pad * 2.0).max(120.0);
+    let gap = 3.0;
     let ideal_widths: Vec<f32> = TabId::ALL
         .iter()
         .map(|t| (t.label().len() as f32 * 6.3 + 20.0).max(46.0))
@@ -207,39 +297,74 @@ pub fn draw_expanded_shell(
         1.0
     };
 
-    let mut cur_x = body.x + left_pad;
+    let mut tab_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); 8];
+    let mut cur_x = dock_rect.x + inner_pad;
     for (idx, tab) in TabId::ALL.iter().enumerate() {
-        let tab_w = (ideal_widths[idx] * scale).max(42.0);
+        let tab_w = (ideal_widths[idx] * scale).max(40.0);
         let tab_rect = RectF::new(cur_x, nav_y, tab_w, nav_h);
+        tab_rects[idx] = tab_rect;
         cur_x += tab_w + gap;
-
-        let is_active = !state.settings_open && state.active_tab == *tab;
-        let is_hover = state.hover_action == Some(HitAction::SelectTab(*tab));
 
         state.hit_regions.push(HitRegion {
             rect: tab_rect,
             action: HitAction::SelectTab(*tab),
         });
 
-        if is_active {
-            renderer.draw_glass_card(
-                tab_rect,
-                9.0,
-                tokens.nav_pill_active_top,
-                tokens.nav_pill_active_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )?;
-        } else if is_hover {
-            renderer.draw_rounded_card(tab_rect, 9.0, tokens.nav_pill_hover, None)?;
+        if *tab == state.active_tab {
+            state.tab_pill_target = Some((tab_rect.x, tab_rect.w));
+            if !state.tab_pill_init {
+                state.tab_pill_x.set(tab_rect.x);
+                state.tab_pill_w.set(tab_rect.w);
+                state.tab_pill_init = true;
+            }
         }
 
+        let is_active = !state.settings_open && state.active_tab == *tab;
+        let hover_t = state.hover_t(HitAction::SelectTab(*tab));
+        if !is_active && hover_t > 0.01 {
+            let mut hc = tokens.nav_pill_hover;
+            hc.a *= hover_t;
+            renderer.draw_rounded_card(tab_rect, 8.0, hc, None)?;
+        }
+    }
+
+    // Draw the gliding active tab pill + subtle glowing accent underline inside the dock
+    let pill_alpha = (1.0 - settings_t).clamp(0.0, 1.0);
+    if state.tab_pill_init && pill_alpha > 0.01 {
+        let pt = tokens.with_alpha(pill_alpha);
+        let pill_rect = RectF::new(
+            state.tab_pill_x.value,
+            nav_y,
+            state.tab_pill_w.value.max(30.0),
+            nav_h,
+        );
+        renderer.draw_glass_card(
+            pill_rect,
+            8.0,
+            pt.nav_pill_active_top,
+            pt.nav_pill_active_bottom,
+            pt.card_rim_top,
+            pt.card_rim_bottom,
+        )?;
+        let ind_w = (pill_rect.w * 0.38).clamp(12.0, 22.0);
+        let ind_rect = RectF::new(
+            pill_rect.x + (pill_rect.w - ind_w) * 0.5,
+            pill_rect.y + pill_rect.h - 2.2,
+            ind_w,
+            1.8,
+        );
+        renderer.draw_rounded_card(ind_rect, 0.9, pt.accent, None)?;
+    }
+
+    // Tab labels
+    for (idx, tab) in TabId::ALL.iter().enumerate() {
+        let tab_rect = tab_rects[idx];
+        let is_active = !state.settings_open && state.active_tab == *tab;
+        let hover_t = state.hover_t(HitAction::SelectTab(*tab));
         let text_color = if is_active {
             tokens.text_primary
-        } else if is_hover {
-            tokens.text_secondary
         } else {
-            tokens.text_muted
+            lerp_color(tokens.text_muted, tokens.text_secondary, hover_t)
         };
         renderer.draw_text(
             tab.label(),
@@ -250,23 +375,28 @@ pub fn draw_expanded_shell(
         )?;
     }
 
-    // Subtle hairline separator under tab bar
+    // Faded specular hairline separator under the navigation dock
     unsafe {
-        let sep_brush = renderer.solid_brush(tokens.card_rim_bottom)?;
-        let y = body.y + metrics::NAV_BAR_HEIGHT;
-        renderer.rt.DrawLine(
-            D2D_POINT_2F {
-                x: body.x + 14.0,
-                y,
-            },
-            D2D_POINT_2F {
-                x: body.x + body.w - 14.0,
-                y,
-            },
-            &sep_brush,
-            1.0,
-            None,
-        );
+        let edge = D2D1_COLOR_F {
+            r: tokens.card_rim_top.r,
+            g: tokens.card_rim_top.g,
+            b: tokens.card_rim_top.b,
+            a: 0.0,
+        };
+        let mut mid = tokens.card_rim_top;
+        mid.a *= 0.65;
+        let x0 = body.x + 14.0;
+        let x1 = body.x + body.w - 14.0;
+        if let Ok(sep_brush) = renderer.horizontal_fade_brush(x0, x1, edge, mid) {
+            let y = body.y + metrics::NAV_BAR_HEIGHT;
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: x0, y },
+                D2D_POINT_2F { x: x1, y },
+                &sep_brush,
+                1.0,
+                None,
+            );
+        }
     }
 
     let content = RectF::new(
@@ -276,107 +406,71 @@ pub fn draw_expanded_shell(
         body.h - metrics::NAV_BAR_HEIGHT - 22.0,
     );
 
-    if state.settings_open {
-        settings::draw_settings_view(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Controls {
-        controls::draw_controls_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Power {
-        power::draw_power_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Stats {
-        stats::draw_stats_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Clipboard {
-        clipboard::draw_clipboard_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Today {
-        today::draw_today_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Apps {
-        apps::draw_apps_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Wallpaper {
-        wallpaper::draw_wallpaper_tab(renderer, state, tokens, content)?;
-    } else if state.active_tab == TabId::Shelf {
-        shelf::draw_shelf_tab(renderer, state, tokens, content)?;
+    renderer.push_clip(content);
+    let t = state.spring_tab.value.clamp(0.0, 1.0);
+    let ease = t * t * (3.0 - 2.0 * t);
+
+    if ease >= 0.995 {
+        if state.settings_open {
+            settings::draw_settings_view(renderer, state, tokens, content)?;
+        } else {
+            draw_tab_content(renderer, state, tokens, content, state.active_tab, true)?;
+        }
     } else {
-        draw_section_preview_card(renderer, state, tokens, content)?;
+        let alpha = (0.14 + 0.86 * ease).clamp(0.0, 1.0);
+        let in_tokens = tokens.with_alpha(alpha);
+        let dx = if state.settings_open {
+            0.0
+        } else {
+            state.tab_dir * 16.0 * (1.0 - ease)
+        };
+        let dy = if state.settings_open {
+            (1.0 - ease) * 8.0
+        } else {
+            0.0
+        };
+        let scale = 0.982 + 0.018 * ease;
+
+        renderer.set_local_transform(
+            dx,
+            dy,
+            scale,
+            content.x + content.w * 0.5,
+            content.y + content.h * 0.5,
+        );
+        if state.settings_open {
+            settings::draw_settings_view(renderer, state, &in_tokens, content)?;
+        } else {
+            draw_tab_content(renderer, state, &in_tokens, content, state.active_tab, true)?;
+        }
+        renderer.reset_local_transform();
     }
+    renderer.pop_clip();
 
     Ok(())
 }
 
-/// Glassmorphism preview card for sections not yet implemented.
-fn draw_section_preview_card(
+fn draw_tab_content(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     content: RectF,
+    tab: TabId,
+    interactive: bool,
 ) -> Result<()> {
-    let tab = state.active_tab;
-    renderer.draw_glass_card(
-        content,
-        13.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
-    let pad_x = content.x + 18.0;
-    let inner_w = (content.w - 36.0).max(80.0);
-
-    renderer.draw_text(
-        &format!("{} — Section {}", tab.label(), tab.section_number()),
-        &renderer.font_title,
-        RectF::new(pad_x, content.y + 14.0, inner_w, 22.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-
-    if content.h > 84.0 {
-        renderer.draw_text(
-            tab.summary(),
-            &renderer.font_body,
-            RectF::new(pad_x, content.y + 42.0, inner_w, 40.0),
-            tokens.text_secondary,
-            TextAlign::LeftTop,
-        )?;
+    let hit_start = state.hit_regions.len();
+    match tab {
+        TabId::Controls => controls::draw_controls_tab(renderer, state, tokens, content)?,
+        TabId::Power => power::draw_power_tab(renderer, state, tokens, content)?,
+        TabId::Stats => stats::draw_stats_tab(renderer, state, tokens, content)?,
+        TabId::Clipboard => clipboard::draw_clipboard_tab(renderer, state, tokens, content)?,
+        TabId::Today => today::draw_today_tab(renderer, state, tokens, content)?,
+        TabId::Apps => apps::draw_apps_tab(renderer, state, tokens, content)?,
+        TabId::Wallpaper => wallpaper::draw_wallpaper_tab(renderer, state, tokens, content)?,
+        TabId::Shelf => shelf::draw_shelf_tab(renderer, state, tokens, content)?,
     }
-
-    if content.h > 118.0 {
-        let btn = RectF::new(pad_x, content.y + content.h - 42.0, 178.0, 28.0);
-        let hovered = state.hover_action == Some(HitAction::ToggleSettings);
-        state.hit_regions.push(HitRegion {
-            rect: btn,
-            action: HitAction::ToggleSettings,
-        });
-        if hovered {
-            renderer.draw_glass_card(
-                btn,
-                9.0,
-                tokens.accent,
-                tokens.accent,
-                tokens.card_rim_top,
-                tokens.accent_stroke,
-            )?;
-        } else {
-            renderer.draw_glass_card(
-                btn,
-                9.0,
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )?;
-        }
-        renderer.draw_text(
-            "Customize glass & accent",
-            &renderer.font_small,
-            btn,
-            if hovered {
-                tokens.accent_text_on
-            } else {
-                tokens.accent
-            },
-            TextAlign::Center,
-        )?;
+    if !interactive {
+        state.hit_regions.truncate(hit_start);
     }
-
     Ok(())
 }
