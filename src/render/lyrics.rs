@@ -1,7 +1,7 @@
 use crate::render::{controls::format_mm_ss, icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::theme::ThemeTokens;
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F};
 use windows::core::Result;
 
 /// Renders the dedicated Apple Music–style Lyrics view with beat-reactive accent glow,
@@ -35,20 +35,23 @@ fn draw_lyrics_stage(
 ) -> Result<()> {
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
-    let secondary = lerp_color(ambient, tokens.accent, 0.52);
+    let palette = renderer.cached_art_palette.unwrap_or([
+        ambient,
+        lerp_color(ambient, tokens.accent, 0.35),
+        lerp_color(ambient, tokens.accent, 0.65),
+        tokens.accent,
+    ]);
 
-    let bass = (state.wave_bars[0] * 0.56 + state.wave_bars[1] * 0.44).clamp(0.0, 1.0);
-    let kick = state.beat_kick.clamp(0.0, 1.0);
     let pulse = if state.live.media.playing {
-        (bass * 0.48 + kick * 0.72).clamp(0.0, 1.25)
+        state.liquid_pulse.clamp(0.0, 1.0)
     } else {
-        0.10
+        0.08
     };
 
     let rim_top = lerp_color(
         tokens.card_rim_top,
         ambient,
-        (0.16 + kick * 0.36) * view_alpha,
+        (0.10 + pulse * 0.24) * view_alpha,
     );
     renderer.draw_glass_card(
         stage,
@@ -59,66 +62,118 @@ fn draw_lyrics_stage(
         tokens.card_rim_bottom,
     )?;
 
-    // Medium-bold layered radial blooms pulsing with bass and beat kick
+    // Liquid thumbnail-color gradient mesh + 4 slow-drifting color pools with subtle pulse
     let glow_rect = RectF::new(stage.x + 1.0, stage.y + 1.0, stage.w - 2.0, stage.h - 2.0);
     let stage_cx = stage.x + stage.w * 0.5;
+    let stage_cy = stage.y + stage.h * 0.5;
     let active_cy = stage.y + stage.h * 0.33;
 
-    let (drift_x, drift_y) = if state.live.media.playing {
+    let (s1, c1) = state.liquid_phase.sin_cos();
+    let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
+
+    let grad_alpha = (0.11 + pulse * 0.11) * view_alpha;
+    let mut s0_col = palette[0];
+    let mut s1_col = palette[1];
+    let mut s2_col = palette[3];
+    let mut s3_col = palette[2];
+    for c in [&mut s0_col, &mut s1_col, &mut s2_col, &mut s3_col] {
+        c.a = grad_alpha;
+    }
+    let grad_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: s0_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.36,
+            color: s1_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.70,
+            color: s2_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: s3_col,
+        },
+    ];
+    let gx_off = c1 * stage.w * 0.14;
+    let gy_off = s1 * stage.h * 0.16;
+    renderer.draw_rounded_multi_gradient(
+        glow_rect,
+        19.0,
+        D2D_POINT_2F {
+            x: stage.x + gx_off,
+            y: stage.y + gy_off,
+        },
+        D2D_POINT_2F {
+            x: stage.x + stage.w - gx_off,
+            y: stage.y + stage.h - gy_off,
+        },
+        &grad_stops,
+    )?;
+
+    let pool_alpha = (0.095 + pulse * 0.135) * view_alpha;
+    let pool_rx = stage.w * (0.43 + pulse * 0.12);
+    let pool_ry = stage.h * (0.65 + pulse * 0.16);
+    let pools = [
         (
-            (state.wave_phase * 0.55).sin() * 28.0,
-            (state.wave_phase * 0.42).cos() * 10.0,
-        )
-    } else {
-        (0.0, 0.0)
-    };
+            palette[0],
+            stage.x + stage.w * (0.24 + 0.10 * c1),
+            stage.y + stage.h * (0.28 + 0.12 * s1),
+        ),
+        (
+            palette[1],
+            stage.x + stage.w * (0.76 - 0.10 * s1),
+            stage.y + stage.h * (0.26 + 0.12 * c1),
+        ),
+        (
+            palette[2],
+            stage.x + stage.w * (0.28 + 0.11 * s2),
+            stage.y + stage.h * (0.76 - 0.10 * c1),
+        ),
+        (
+            palette[3],
+            stage.x + stage.w * (0.74 - 0.11 * c2),
+            stage.y + stage.h * (0.74 - 0.11 * s1),
+        ),
+    ];
 
-    // Layer 1: Primary center bass aura
-    let mut g1_in = ambient;
-    g1_in.a = (0.17 + pulse * 0.22).clamp(0.10, 0.45) * view_alpha;
-    let mut g1_out = ambient;
-    g1_out.a = 0.0;
-    renderer.draw_rounded_radial_glow(
-        glow_rect,
-        19.0,
-        stage_cx + drift_x,
-        active_cy + 12.0 + drift_y,
-        stage.w * (0.44 + pulse * 0.16),
-        stage.h * (0.58 + pulse * 0.22),
-        g1_in,
-        g1_out,
-    )?;
+    for (base_col, px, py) in pools {
+        let mut inner = base_col;
+        inner.a = pool_alpha;
+        let mut outer = base_col;
+        outer.a = 0.0;
+        renderer.draw_rounded_radial_glow(
+            glow_rect,
+            19.0,
+            px,
+            py,
+            pool_rx,
+            pool_ry,
+            inner,
+            outer,
+        )?;
+    }
 
-    // Layer 2: Counter-drifting harmonic bloom
-    let mut g2_in = secondary;
-    g2_in.a = (0.10 + bass * 0.14 + kick * 0.08).clamp(0.06, 0.30) * view_alpha;
-    let mut g2_out = secondary;
-    g2_out.a = 0.0;
-    renderer.draw_rounded_radial_glow(
-        glow_rect,
-        19.0,
-        stage_cx - drift_x * 1.45,
-        active_cy + 44.0 - drift_y,
-        stage.w * (0.35 + bass * 0.14),
-        stage.h * (0.46 + kick * 0.16),
-        g2_in,
-        g2_out,
-    )?;
-
-    // Layer 3: Focused spotlight halo behind the active lyric row
-    let mut g3_in = lerp_color(ambient, tokens.text_primary, 0.18);
-    g3_in.a = (0.09 + kick * 0.14).clamp(0.05, 0.25) * view_alpha;
-    let mut g3_out = g3_in;
-    g3_out.a = 0.0;
+    // Subtle soft ambient lift around the active lyric line
+    let mut spot_in = lerp_color(
+        lerp_color(palette[0], palette[1], 0.5 + 0.5 * s1),
+        tokens.text_primary,
+        0.14,
+    );
+    spot_in.a = (0.045 + pulse * 0.095) * view_alpha;
+    let mut spot_out = spot_in;
+    spot_out.a = 0.0;
     renderer.draw_rounded_radial_glow(
         glow_rect,
         19.0,
         stage_cx,
-        active_cy,
-        stage.w * (0.34 + kick * 0.09),
-        36.0 + kick * 14.0,
-        g3_in,
-        g3_out,
+        (active_cy + stage_cy) * 0.5 - 12.0,
+        stage.w * (0.40 + pulse * 0.08),
+        stage.h * (0.32 + pulse * 0.08),
+        spot_in,
+        spot_out,
     )?;
 
     // Scrolling lyrics viewport: 1 previous line (-1), highlighted active line (0), 3 upcoming lines (+1..+3)
@@ -133,6 +188,86 @@ fn draw_lyrics_stage(
     let scroll = state.lyric_scroll_pos;
     let lines = &state.live.lyrics.lines;
     let text_w = (clip_rect.w - 40.0).max(160.0);
+
+    if !state.live.media.active {
+        let mut head_col = tokens.text_secondary;
+        head_col.a *= view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "Nothing playing",
+            &renderer.font_lyric_active,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy - 24.0, text_w, 30.0),
+            head_col,
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            "Play music to view live synced lyrics",
+            &renderer.font_small,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy + 10.0, text_w, 18.0),
+            sub_col,
+            TextAlign::Center,
+        )?;
+        renderer.pop_clip();
+        return Ok(());
+    }
+
+    if state.is_lyrics_loading() {
+        // Gentle breathing wave while waiting for track duration / LRCLIB response
+        draw_instrumental_wave(
+            renderer,
+            state,
+            tokens,
+            ambient,
+            stage_cx,
+            stage_cy - 24.0,
+            132.0,
+            0.78 * view_alpha,
+        )?;
+        let mut head_col = tokens.text_primary;
+        head_col.a *= 0.88 * view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "Loading lyrics...",
+            &renderer.font_lyric_active,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy + 4.0, text_w, 30.0),
+            head_col,
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            "Checking synced lyrics for this track",
+            &renderer.font_small,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy + 36.0, text_w, 18.0),
+            sub_col,
+            TextAlign::Center,
+        )?;
+        renderer.pop_clip();
+        return Ok(());
+    }
+
+    if !state.has_synced_lyrics() {
+        let mut head_col = tokens.text_primary;
+        head_col.a *= 0.88 * view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "No synced lyrics for this song",
+            &renderer.font_lyric_active,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy - 22.0, text_w, 32.0),
+            head_col,
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            "Use the controls below to skip or switch tabs",
+            &renderer.font_small,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy + 14.0, text_w, 18.0),
+            sub_col,
+            TextAlign::Center,
+        )?;
+        renderer.pop_clip();
+        return Ok(());
+    }
 
     // Intro instrumental wave before timestamp 0 (glides smoothly up as line 0 enters)
     if scroll < 0.55 {
@@ -174,9 +309,9 @@ fn draw_lyrics_stage(
                 row_alpha,
             )?;
         } else {
-            let scale = 0.79 + 0.21 * focus_ease + focus_ease * kick * 0.016;
+            let scale = 0.79 + 0.21 * focus_ease;
             let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, focus_ease);
-            let mut color = lerp_color(base_text, ambient, focus_ease * (0.05 + kick * 0.08));
+            let mut color = lerp_color(base_text, ambient, focus_ease * (0.04 + pulse * 0.06));
             color.a = row_alpha.clamp(0.0, 1.0);
 
             let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 26.0, text_w, 52.0);
@@ -465,49 +600,55 @@ fn draw_bottom_bar(
         tokens.accent,
     )?;
 
-    let plus_rect = RectF::new(toggle_rect.x - 28.0, content_cy - 10.0, 20.0, 20.0);
-    let offset_w = 40.0;
-    let offset_rect = RectF::new(plus_rect.x - offset_w - 4.0, content_cy - 10.0, offset_w, 20.0);
-    let minus_rect = RectF::new(offset_rect.x - 24.0, content_cy - 10.0, 20.0, 20.0);
+    let has_lyrics = state.has_synced_lyrics();
+    let time_right_limit = if has_lyrics {
+        let plus_rect = RectF::new(toggle_rect.x - 28.0, content_cy - 10.0, 20.0, 20.0);
+        let offset_w = 40.0;
+        let offset_rect = RectF::new(plus_rect.x - offset_w - 4.0, content_cy - 10.0, offset_w, 20.0);
+        let minus_rect = RectF::new(offset_rect.x - 24.0, content_cy - 10.0, 20.0, 20.0);
 
-    for (rect, is_plus, act) in [
-        (minus_rect, false, HitAction::NudgeLyrics(-1)),
-        (plus_rect, true, HitAction::NudgeLyrics(1)),
-    ] {
-        state.hit_regions.push(HitRegion { rect, action: act });
-        renderer.draw_interactive_card(state, rect, 10.0, false, act, tokens)?;
-        let h = state.hover_t(act);
-        icons::draw_plus_minus(
-            renderer,
-            rect.x + rect.w * 0.5,
-            rect.y + rect.h * 0.5,
-            is_plus,
-            lerp_color(tokens.text_secondary, tokens.text_primary, h),
-        )?;
-    }
+        for (rect, is_plus, act) in [
+            (minus_rect, false, HitAction::NudgeLyrics(-1)),
+            (plus_rect, true, HitAction::NudgeLyrics(1)),
+        ] {
+            state.hit_regions.push(HitRegion { rect, action: act });
+            renderer.draw_interactive_card(state, rect, 10.0, false, act, tokens)?;
+            let h = state.hover_t(act);
+            icons::draw_plus_minus(
+                renderer,
+                rect.x + rect.w * 0.5,
+                rect.y + rect.h * 0.5,
+                is_plus,
+                lerp_color(tokens.text_secondary, tokens.text_primary, h),
+            )?;
+        }
 
-    let offset_label = if state.lyric_offset_secs.abs() > 0.05 {
-        format!("{:+.1}s", state.lyric_offset_secs)
-    } else {
-        "Sync".to_string()
-    };
-    renderer.draw_text(
-        &offset_label,
-        &renderer.font_micro,
-        offset_rect,
-        if state.lyric_offset_secs.abs() > 0.05 {
-            tokens.accent
+        let offset_label = if state.lyric_offset_secs.abs() > 0.05 {
+            format!("{:+.1}s", state.lyric_offset_secs)
         } else {
-            tokens.text_muted
-        },
-        TextAlign::Center,
-    )?;
+            "Sync".to_string()
+        };
+        renderer.draw_text(
+            &offset_label,
+            &renderer.font_micro,
+            offset_rect,
+            if state.lyric_offset_secs.abs() > 0.05 {
+                tokens.accent
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::Center,
+        )?;
+        minus_rect.x - 10.0
+    } else {
+        toggle_rect.x - 10.0
+    };
 
-    // Compact position / duration readout between Next and `-` if space permits
+    // Compact position / duration readout between Next and `-`/Lyrics toggle if space permits
     let dur = state.live.media.duration_secs;
     let pos = state.current_playback_pos().min(dur.max(0.0));
     let time_x = next_rect.x + next_rect.w + 12.0;
-    let time_w = (minus_rect.x - 10.0 - time_x).max(0.0);
+    let time_w = (time_right_limit - time_x).max(0.0);
     if time_w >= 64.0 {
         let time_str = if dur > 0.5 {
             format!("{} / {}", format_mm_ss(pos), format_mm_ss(dur))

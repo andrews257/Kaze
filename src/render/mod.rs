@@ -109,6 +109,7 @@ pub struct GlassRenderer {
     cached_art_key: String,
     cached_art_bmp: Option<ID2D1Bitmap>,
     pub cached_art_glow: Option<D2D1_COLOR_F>,
+    pub cached_art_palette: Option<[D2D1_COLOR_F; 4]>,
     cached_art_avg: Option<RgbColor>,
     cached_clip_bmps: RefCell<HashMap<u64, ID2D1Bitmap>>,
 }
@@ -366,6 +367,7 @@ impl GlassRenderer {
                 cached_art_key: String::new(),
                 cached_art_bmp: None,
                 cached_art_glow: None,
+                cached_art_palette: None,
                 cached_art_avg: None,
                 cached_clip_bmps: RefCell::new(HashMap::new()),
             })
@@ -682,9 +684,8 @@ impl GlassRenderer {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                 let on_lyrics_tab =
                     state.expanded && !state.settings_open && state.active_tab == TabId::Lyrics;
-                let bass = (state.wave_bars[0] * 0.55 + state.wave_bars[1] * 0.45).clamp(0.0, 1.0);
                 let beat_boost = if on_lyrics_tab && state.live.media.playing {
-                    state.beat_kick * 0.14 + bass * 0.07
+                    state.liquid_pulse * 0.11
                 } else {
                     0.0
                 };
@@ -692,7 +693,7 @@ impl GlassRenderer {
                 inner.a = if state.expand_progress < 0.35 {
                     0.22
                 } else if on_lyrics_tab {
-                    (0.14 + beat_boost).clamp(0.12, 0.32)
+                    (0.11 + beat_boost).clamp(0.10, 0.24)
                 } else {
                     0.11
                 };
@@ -705,14 +706,14 @@ impl GlassRenderer {
                 } else {
                     body.x + 96.0
                 };
-                let gy = body.y + body.h * if on_lyrics_tab { 0.44 } else { 0.5 };
+                let gy = body.y + body.h * if on_lyrics_tab { 0.45 } else { 0.5 };
                 let rx = if on_lyrics_tab {
-                    (cw * (0.48 + state.beat_kick * 0.10)).max(120.0)
+                    (cw * (0.46 + state.liquid_pulse * 0.08)).max(120.0)
                 } else {
                     (cw * 0.45).max(80.0)
                 };
                 let ry = if on_lyrics_tab {
-                    (ch * (0.72 + bass * 0.12)).max(80.0)
+                    (ch * (0.72 + state.liquid_pulse * 0.10)).max(80.0)
                 } else {
                     (ch * 0.85).max(40.0)
                 };
@@ -855,6 +856,40 @@ impl GlassRenderer {
             };
             let brush: ID2D1RadialGradientBrush =
                 self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(rect),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr)?;
+            self.rt.FillGeometry(&geom, &brush, None);
+        }
+        Ok(())
+    }
+
+    /// Fills a rounded rectangle with a multi-stop linear gradient between `p0` and `p1`.
+    pub fn draw_rounded_multi_gradient(
+        &self,
+        rect: RectF,
+        radius: f32,
+        p0: D2D_POINT_2F,
+        p1: D2D_POINT_2F,
+        stops: &[D2D1_GRADIENT_STOP],
+    ) -> Result<()> {
+        if stops.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let collection = self.rt.CreateGradientStopCollection(
+                stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: p0,
+                endPoint: p1,
+            };
+            let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_d2d_rect(rect),
                 radiusX: radius,
@@ -1055,9 +1090,13 @@ impl GlassRenderer {
 
     pub fn sync_album_art(&mut self, media: &MediaState) {
         if !media.active {
-            if self.cached_art_bmp.is_some() || self.cached_art_avg.is_some() {
+            if self.cached_art_bmp.is_some()
+                || self.cached_art_avg.is_some()
+                || self.cached_art_palette.is_some()
+            {
                 self.cached_art_bmp = None;
                 self.cached_art_glow = None;
+                self.cached_art_palette = None;
                 self.cached_art_avg = None;
                 self.cached_art_key.clear();
             }
@@ -1068,6 +1107,7 @@ impl GlassRenderer {
         }
         self.cached_art_key = media.art_key.clone();
         self.cached_art_glow = media.art.as_ref().and_then(extract_ambient_color);
+        self.cached_art_palette = media.art.as_ref().and_then(extract_art_palette);
         self.cached_art_avg = media.art.as_ref().and_then(extract_average_accent);
         self.cached_art_bmp = media.art.as_ref().and_then(|thumb| unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
@@ -1512,6 +1552,104 @@ fn extract_average_accent(thumb: &DecodedThumb) -> Option<RgbColor> {
         (g * 255.0).round().clamp(0.0, 255.0) as u8,
         (b * 255.0).round().clamp(0.0, 255.0) as u8,
     ))
+}
+
+/// Extracts 4 representative thumbnail colors (from the 4 image quadrants) for liquid gradients.
+fn extract_art_palette(thumb: &DecodedThumb) -> Option<[D2D1_COLOR_F; 4]> {
+    let w = thumb.width as usize;
+    let h = thumb.height as usize;
+    if w < 2 || h < 2 || thumb.bgra.len() < w * h * 4 {
+        return None;
+    }
+
+    let x_mid = w / 2;
+    let y_mid = h / 2;
+    let step_x = (x_mid / 16).max(1);
+    let step_y = (y_mid / 16).max(1);
+
+    let quadrants = [
+        (0, x_mid, 0, y_mid),
+        (x_mid, w, 0, y_mid),
+        (0, x_mid, y_mid, h),
+        (x_mid, w, y_mid, h),
+    ];
+
+    let fallback = extract_ambient_color(thumb).unwrap_or(D2D1_COLOR_F {
+        r: 0.45,
+        g: 0.52,
+        b: 0.68,
+        a: 1.0,
+    });
+    let mut palette = [fallback; 4];
+
+    for (qi, &(x0, x1, y0, y1)) in quadrants.iter().enumerate() {
+        let mut wr = 0.0f32;
+        let mut wg = 0.0f32;
+        let mut wb = 0.0f32;
+        let mut wsum = 0.0f32;
+        let mut best_score = 0.0f32;
+        let mut best_rgb = (fallback.r, fallback.g, fallback.b);
+
+        for y in (y0..y1).step_by(step_y) {
+            for x in (x0..x1).step_by(step_x) {
+                let off = (y * w + x) * 4;
+                let a = thumb.bgra[off + 3] as f32 / 255.0;
+                if a < 0.45 {
+                    continue;
+                }
+                let b = (thumb.bgra[off] as f32 / 255.0 / a).clamp(0.0, 1.0);
+                let g = (thumb.bgra[off + 1] as f32 / 255.0 / a).clamp(0.0, 1.0);
+                let r = (thumb.bgra[off + 2] as f32 / 255.0 / a).clamp(0.0, 1.0);
+
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                let sat = if max > 0.02 { (max - min) / max } else { 0.0 };
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                if lum < 0.05 || lum > 0.94 {
+                    continue;
+                }
+
+                let weight = 0.25 + sat * sat * 1.4;
+                wr += r * weight;
+                wg += g * weight;
+                wb += b * weight;
+                wsum += weight;
+
+                let score = sat * sat * (0.45 + lum * 0.55);
+                if score > best_score {
+                    best_score = score;
+                    best_rgb = (r, g, b);
+                }
+            }
+        }
+
+        if wsum > 0.01 {
+            let avg_r = wr / wsum;
+            let avg_g = wg / wsum;
+            let avg_b = wb / wsum;
+            let mut r = avg_r * 0.68 + best_rgb.0 * 0.32;
+            let mut g = avg_g * 0.68 + best_rgb.1 * 0.32;
+            let mut b = avg_b * 0.68 + best_rgb.2 * 0.32;
+
+            // Keep very dark quadrant colors rich enough to glow softly on dark glass
+            let max = r.max(g).max(b);
+            if max < 0.48 && max > 0.04 {
+                let scale = 0.58 / max;
+                r = (r * scale).clamp(0.0, 1.0);
+                g = (g * scale).clamp(0.0, 1.0);
+                b = (b * scale).clamp(0.0, 1.0);
+            }
+
+            palette[qi] = D2D1_COLOR_F {
+                r: r.clamp(0.0, 1.0),
+                g: g.clamp(0.0, 1.0),
+                b: b.clamp(0.0, 1.0),
+                a: 1.0,
+            };
+        }
+    }
+
+    Some(palette)
 }
 
 pub fn draw_gear_icon(

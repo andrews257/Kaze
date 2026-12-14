@@ -304,9 +304,6 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.lyric_scroll_pos = -1.0;
                     rt.state.lyric_display_width = 160.0;
                     rt.state.spring_lyric.set(0.0);
-                    if rt.state.active_tab == TabId::Lyrics && !rt.state.lyrics_tab_visible() {
-                        rt.state.select_tab(TabId::Controls);
-                    }
                 } else if rt.state.live.media.playing != prev_media_playing
                     || (rt.state.live.media.position_secs - rt.state.current_playback_pos()).abs()
                         > 0.55
@@ -969,15 +966,19 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 }
 
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
+    let auto_lyrics = !settings
+        && !rt.state.shelf_drag_hover
+        && rt.state.lyrics_mode
+        && rt.state.has_synced_lyrics();
     rt.state.expanded = true;
     rt.state.settings_open = settings;
-    if !settings && !rt.state.shelf_drag_hover && rt.state.lyrics_tab_visible() {
+    if auto_lyrics {
         rt.state.active_tab = TabId::Lyrics;
         rt.state.prev_tab = None;
         rt.state.spring_tab.set(1.0);
         rt.state.tab_pill_init = false;
         rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
-    } else if rt.state.active_tab == TabId::Lyrics && !rt.state.lyrics_tab_visible() {
+    } else if rt.state.active_tab == TabId::Lyrics && !rt.state.has_synced_lyrics() {
         rt.state.active_tab = TabId::Controls;
         rt.state.prev_tab = None;
         rt.state.spring_tab.set(1.0);
@@ -993,6 +994,13 @@ unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
 
 unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.expanded = false;
+    if rt.state.active_tab == TabId::Lyrics
+        && !(rt.state.lyrics_mode && rt.state.has_synced_lyrics())
+    {
+        rt.state.active_tab = TabId::Controls;
+        rt.state.prev_tab = None;
+        rt.state.tab_pill_init = false;
+    }
     rt.state.settings_open = false;
     rt.state.controls_view = ControlsSubView::Main;
     rt.state.subview_anim = 0.0;

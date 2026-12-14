@@ -373,6 +373,8 @@ pub struct AppState {
     pub spectrum: Arc<AudioSpectrum>,
     pub wave_bars: [f32; 5],
     pub beat_kick: f32,
+    pub liquid_phase: f32,
+    pub liquid_pulse: f32,
     pub pulse_phase: f32,
     pub media_avg_accent: Option<RgbColor>,
     pub accent_rgb: [f32; 3],
@@ -505,6 +507,8 @@ impl AppState {
             spectrum: AudioSpectrum::new_idle(),
             wave_bars: [0.18; 5],
             beat_kick: 0.0,
+            liquid_phase: 0.0,
+            liquid_pulse: 0.0,
             pulse_phase: 0.0,
             media_avg_accent: None,
             accent_rgb: init_accent,
@@ -575,8 +579,14 @@ impl AppState {
             && self.live.lyrics.track_key == self.live.media.art_key
     }
 
+    pub fn is_lyrics_loading(&self) -> bool {
+        self.live.media.active
+            && (self.live.lyrics.loading || self.live.lyrics.track_key != self.live.media.art_key)
+    }
+
     pub fn lyrics_tab_visible(&self) -> bool {
-        self.lyrics_mode && self.has_synced_lyrics()
+        (self.lyrics_mode && self.has_synced_lyrics())
+            || (self.expanded && self.active_tab == TabId::Lyrics)
     }
 
     pub fn visible_tabs(&self) -> Vec<TabId> {
@@ -883,10 +893,6 @@ impl AppState {
             }
             self.lyric_scroll_pos = -1.0;
         }
-        if self.active_tab == TabId::Lyrics && !self.lyrics_tab_visible() {
-            self.select_tab(TabId::Controls);
-            any_moved = true;
-        }
         if self.tab_pill_init {
             if let Some((px, pw)) = self.tab_pill_target {
                 any_moved |= self.tab_pill_x.step(px, dt, 480.0, 40.0, 0.25);
@@ -979,6 +985,7 @@ impl AppState {
         // Beat-synced 5-band equalizer from WASAPI loopback + fallback + ambient pulse
         if self.live.media.playing {
             self.wave_phase = (self.wave_phase + dt * 5.6) % std::f32::consts::TAU;
+            self.liquid_phase = (self.liquid_phase + dt * 0.45) % std::f32::consts::TAU;
             let spec = self.spectrum.snapshot();
             if spec.active {
                 let k_kick_up = 1.0 - (-48.0 * dt).exp();
@@ -1017,9 +1024,18 @@ impl AppState {
                     self.wave_bars[i] += (target - self.wave_bars[i]) * k_bar;
                 }
             }
+            let bass = (self.wave_bars[0] * 0.55 + self.wave_bars[1] * 0.45).clamp(0.0, 1.0);
+            let pulse_target = (bass * 0.48 + self.beat_kick * 0.52).clamp(0.0, 1.0);
+            let k_lp = if pulse_target > self.liquid_pulse {
+                1.0 - (-14.0 * dt).exp()
+            } else {
+                1.0 - (-4.8 * dt).exp()
+            };
+            self.liquid_pulse += (pulse_target - self.liquid_pulse) * k_lp;
             any_moved = true;
         } else {
             self.beat_kick += (0.0 - self.beat_kick) * (1.0 - (-12.0 * dt).exp());
+            self.liquid_pulse += (0.0 - self.liquid_pulse) * (1.0 - (-3.5 * dt).exp());
             let k_bar = 1.0 - (-12.0 * dt).exp();
             for b in &mut self.wave_bars {
                 let prev = *b;
@@ -1154,9 +1170,32 @@ mod tests {
         st.media_pos_anchor = 11.0;
         assert_eq!(st.active_lyric_target_pos(), 1.0);
 
+        st.expanded = true;
         st.active_tab = TabId::Lyrics;
-        st.lyrics_mode = false;
+
+        // Track changes to a song whose lyrics are still loading: stays on Lyrics tab
+        st.live.media.art_key = "track-2".into();
+        st.live.lyrics.loading = true;
+        assert!(st.is_lyrics_loading());
+        assert!(st.lyrics_tab_visible());
         st.step_animations();
-        assert_eq!(st.active_tab, TabId::Controls);
+        assert_eq!(st.active_tab, TabId::Lyrics);
+
+        // New track finishes loading with no synced lyrics: still stays on Lyrics tab
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-2".into(),
+            loading: false,
+            lines: Vec::new(),
+        };
+        assert!(!st.is_lyrics_loading());
+        assert!(!st.has_synced_lyrics());
+        assert!(st.lyrics_tab_visible());
+        st.step_animations();
+        assert_eq!(st.active_tab, TabId::Lyrics);
+
+        // User switches away to Controls: Lyrics tab is removed from the menu
+        st.select_tab(TabId::Controls);
+        assert!(!st.lyrics_tab_visible());
+        assert!(!st.visible_tabs().contains(&TabId::Lyrics));
     }
 }
