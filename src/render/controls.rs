@@ -1838,7 +1838,7 @@ fn draw_picker_empty(
     Ok(())
 }
 
-fn format_mm_ss(secs: f64) -> String {
+pub(crate) fn format_mm_ss(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
     let m = total / 60;
     let s = total % 60;

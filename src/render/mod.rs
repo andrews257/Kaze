@@ -2,6 +2,7 @@ pub mod apps;
 pub mod clipboard;
 pub mod controls;
 pub mod icons;
+pub mod lyrics;
 pub mod power;
 pub mod settings;
 pub mod shell;
@@ -11,7 +12,7 @@ pub mod today;
 pub mod wallpaper;
 
 use crate::config::{Posture, RgbColor};
-use crate::state::{AppState, HitAction, RectF};
+use crate::state::{AppState, HitAction, RectF, TabId};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
 use std::cell::RefCell;
@@ -88,6 +89,7 @@ pub struct GlassRenderer {
 
     pub font_title: IDWriteTextFormat,
     pub font_big: IDWriteTextFormat,
+    pub font_lyric_active: IDWriteTextFormat,
     pub font_body: IDWriteTextFormat,
     pub font_label: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
@@ -201,6 +203,23 @@ impl GlassRenderer {
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     22.0,
                     true,
+                )
+            })?;
+
+            let font_lyric_active = create_text_format(
+                &dwrite_factory,
+                w!("Segoe UI Variable Display"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                18.5,
+                false,
+            )
+            .or_else(|_| {
+                create_text_format(
+                    &dwrite_factory,
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    18.5,
+                    false,
                 )
             })?;
 
@@ -329,6 +348,7 @@ impl GlassRenderer {
                 rt,
                 font_title,
                 font_big,
+                font_lyric_active,
                 font_body,
                 font_label,
                 font_small,
@@ -591,6 +611,36 @@ impl GlassRenderer {
         }
     }
 
+    pub fn push_scale_at(
+        &self,
+        scale: f32,
+        cx: f32,
+        cy: f32,
+    ) -> windows::Foundation::Numerics::Matrix3x2 {
+        let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+        unsafe {
+            self.rt.GetTransform(&mut prev);
+            let tx = cx * (1.0 - scale);
+            let ty = cy * (1.0 - scale);
+            let next = windows::Foundation::Numerics::Matrix3x2 {
+                M11: scale * prev.M11,
+                M12: scale * prev.M12,
+                M21: scale * prev.M21,
+                M22: scale * prev.M22,
+                M31: tx * prev.M11 + ty * prev.M21 + prev.M31,
+                M32: tx * prev.M12 + ty * prev.M22 + prev.M32,
+            };
+            self.rt.SetTransform(&next);
+        }
+        prev
+    }
+
+    pub fn restore_transform(&self, prev: windows::Foundation::Numerics::Matrix3x2) {
+        unsafe {
+            self.rt.SetTransform(&prev);
+        }
+    }
+
     fn draw_shell_glass_sheen(
         &self,
         state: &AppState,
@@ -630,18 +680,42 @@ impl GlassRenderer {
             };
             if state.live.media.active {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
+                let on_lyrics_tab =
+                    state.expanded && !state.settings_open && state.active_tab == TabId::Lyrics;
+                let bass = (state.wave_bars[0] * 0.55 + state.wave_bars[1] * 0.45).clamp(0.0, 1.0);
+                let beat_boost = if on_lyrics_tab && state.live.media.playing {
+                    state.beat_kick * 0.14 + bass * 0.07
+                } else {
+                    0.0
+                };
                 let mut inner = glow_base;
-                inner.a = if state.expand_progress < 0.35 { 0.22 } else { 0.11 };
+                inner.a = if state.expand_progress < 0.35 {
+                    0.22
+                } else if on_lyrics_tab {
+                    (0.14 + beat_boost).clamp(0.12, 0.32)
+                } else {
+                    0.11
+                };
                 let mut outer = glow_base;
                 outer.a = 0.0;
                 let gx = if state.expand_progress < 0.35 {
                     body.x + 26.0
+                } else if on_lyrics_tab {
+                    body.x + body.w * 0.5
                 } else {
                     body.x + 96.0
                 };
-                let gy = body.y + body.h * 0.5;
-                let rx = (cw * 0.45).max(80.0);
-                let ry = (ch * 0.85).max(40.0);
+                let gy = body.y + body.h * if on_lyrics_tab { 0.44 } else { 0.5 };
+                let rx = if on_lyrics_tab {
+                    (cw * (0.48 + state.beat_kick * 0.10)).max(120.0)
+                } else {
+                    (cw * 0.45).max(80.0)
+                };
+                let ry = if on_lyrics_tab {
+                    (ch * (0.72 + bass * 0.12)).max(80.0)
+                } else {
+                    (ch * 0.85).max(40.0)
+                };
                 self.draw_radial_glow(gx, gy, rx, ry, inner, outer)?;
             } else if compact_hover > 0.01 {
                 let mut inner = tokens.accent;

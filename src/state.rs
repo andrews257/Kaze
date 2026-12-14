@@ -1,11 +1,13 @@
 use crate::config::{AppConfig, Posture, RgbColor, VisibilityMode};
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::power::PowerAction;
+use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::stats::StatsSort;
 use crate::sys::worker::LiveSnapshot;
 use crate::theme::metrics;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Damped harmonic spring for natural, smooth UI motion across any refresh rate.
@@ -72,6 +74,7 @@ pub fn action_key(action: HitAction) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Controls,
+    Lyrics,
     Today,
     Stats,
     Clipboard,
@@ -82,8 +85,9 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 8] = [
+    pub const ALL: [TabId; 9] = [
         TabId::Controls,
+        TabId::Lyrics,
         TabId::Today,
         TabId::Stats,
         TabId::Clipboard,
@@ -96,6 +100,7 @@ impl TabId {
     pub fn label(self) -> &'static str {
         match self {
             Self::Controls => "Controls",
+            Self::Lyrics => "Lyrics",
             Self::Today => "Today",
             Self::Stats => "Stats",
             Self::Clipboard => "Clipboard",
@@ -110,6 +115,7 @@ impl TabId {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Controls => "System toggles, volume/brightness slider, and live media playback.",
+            Self::Lyrics => "Live synced lyrics with beat-reactive ambient glow.",
             Self::Today => "Date, weather, weekly calendar, focus timer, and quick to-dos.",
             Self::Stats => "Live CPU, GPU, RAM gauges, top apps, and on-demand speed test.",
             Self::Clipboard => "Searchable disk-backed clipboard history for text, links, and images.",
@@ -131,19 +137,21 @@ impl TabId {
             Self::Apps => 7,
             Self::Wallpaper => 8,
             Self::Shelf => 9,
+            Self::Lyrics => 10,
         }
     }
 
     pub fn index(self) -> usize {
         match self {
             Self::Controls => 0,
-            Self::Today => 1,
-            Self::Stats => 2,
-            Self::Clipboard => 3,
-            Self::Apps => 4,
-            Self::Shelf => 5,
-            Self::Wallpaper => 6,
-            Self::Power => 7,
+            Self::Lyrics => 1,
+            Self::Today => 2,
+            Self::Stats => 3,
+            Self::Clipboard => 4,
+            Self::Apps => 5,
+            Self::Shelf => 6,
+            Self::Wallpaper => 7,
+            Self::Power => 8,
         }
     }
 
@@ -153,6 +161,7 @@ impl TabId {
         let _ = metrics::MIN_EXPANDED_WIDTH;
         match self {
             Self::Controls => (720.0, 298.0),
+            Self::Lyrics => (730.0, 392.0),
             Self::Today => (730.0, 368.0),
             Self::Stats => (730.0, 366.0),
             Self::Clipboard => (730.0, 396.0),
@@ -361,7 +370,9 @@ pub struct AppState {
     pub tab_pill_init: bool,
 
     // Reactive audio bars, dynamic album-art accent & ambient pulse
+    pub spectrum: Arc<AudioSpectrum>,
     pub wave_bars: [f32; 5],
+    pub beat_kick: f32,
     pub pulse_phase: f32,
     pub media_avg_accent: Option<RgbColor>,
     pub accent_rgb: [f32; 3],
@@ -439,6 +450,7 @@ pub struct AppState {
     pub media_last_raw_pos: f64,
     pub active_lyric_idx: Option<usize>,
     pub spring_lyric: Spring,
+    pub lyric_scroll_pos: f32,
     pub lyric_display_width: f32,
     pub lyric_offset_secs: f64,
     pub lyric_offsets: HashMap<String, f64>,
@@ -490,7 +502,9 @@ impl AppState {
             tab_pill_x: Spring::new(0.0),
             tab_pill_w: Spring::new(0.0),
             tab_pill_init: false,
+            spectrum: AudioSpectrum::new_idle(),
             wave_bars: [0.18; 5],
+            beat_kick: 0.0,
             pulse_phase: 0.0,
             media_avg_accent: None,
             accent_rgb: init_accent,
@@ -545,6 +559,7 @@ impl AppState {
             media_last_raw_pos: 0.0,
             active_lyric_idx: None,
             spring_lyric: Spring::new(1.0),
+            lyric_scroll_pos: -1.0,
             lyric_display_width: 160.0,
             lyric_offset_secs: 0.0,
             lyric_offsets: HashMap::new(),
@@ -558,6 +573,29 @@ impl AppState {
         self.live.media.active
             && !self.live.lyrics.lines.is_empty()
             && self.live.lyrics.track_key == self.live.media.art_key
+    }
+
+    pub fn lyrics_tab_visible(&self) -> bool {
+        self.lyrics_mode && self.has_synced_lyrics()
+    }
+
+    pub fn visible_tabs(&self) -> Vec<TabId> {
+        let show_lyrics = self.lyrics_tab_visible();
+        TabId::ALL
+            .iter()
+            .copied()
+            .filter(|t| *t != TabId::Lyrics || show_lyrics)
+            .collect()
+    }
+
+    pub fn active_lyric_target_pos(&self) -> f32 {
+        if !self.has_synced_lyrics() {
+            return -1.0;
+        }
+        match self.active_lyric_text().0 {
+            Some(idx) if idx < self.live.lyrics.lines.len() => idx as f32,
+            _ => -1.0,
+        }
     }
 
     pub fn current_playback_pos(&self) -> f64 {
@@ -727,6 +765,9 @@ impl AppState {
             || (self.accent_rgb[1] - target_acc.g as f32).abs() > 0.5
             || (self.accent_rgb[2] - target_acc.b as f32).abs() > 0.5;
 
+        let lyric_scrolling = self.lyrics_tab_visible()
+            && (self.lyric_scroll_pos - self.active_lyric_target_pos()).abs() > 0.004;
+
         self.spring_w.is_moving(tw, 0.35)
             || self.spring_h.is_moving(th, 0.35)
             || self.spring_hide.is_moving(target_hide, 0.004)
@@ -736,6 +777,7 @@ impl AppState {
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
             || self.spring_lyric.is_moving(1.0, 0.004)
+            || lyric_scrolling
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
             || hover_moving
@@ -821,8 +863,29 @@ impl AppState {
                 self.spring_lyric.set(0.0);
                 any_moved = true;
             }
-        } else if self.active_lyric_idx.is_some() {
-            self.active_lyric_idx = None;
+            let target_scroll = self.active_lyric_target_pos();
+            let diff = target_scroll - self.lyric_scroll_pos;
+            if diff.abs() > 4.5 {
+                self.lyric_scroll_pos = target_scroll - diff.signum() * 2.5;
+            }
+            let k_lyr = 1.0 - (-10.5 * dt).exp();
+            let next_scroll =
+                self.lyric_scroll_pos + (target_scroll - self.lyric_scroll_pos) * k_lyr;
+            if (target_scroll - next_scroll).abs() <= 0.003 {
+                self.lyric_scroll_pos = target_scroll;
+            } else {
+                self.lyric_scroll_pos = next_scroll;
+                any_moved = true;
+            }
+        } else {
+            if self.active_lyric_idx.is_some() {
+                self.active_lyric_idx = None;
+            }
+            self.lyric_scroll_pos = -1.0;
+        }
+        if self.active_tab == TabId::Lyrics && !self.lyrics_tab_visible() {
+            self.select_tab(TabId::Controls);
+            any_moved = true;
         }
         if self.tab_pill_init {
             if let Some((px, pw)) = self.tab_pill_target {
@@ -913,22 +976,50 @@ impl AppState {
 
         let _ = self.step_focus_timer();
 
-        // Smooth audio visualizer bars + ambient drag-hover pulse
+        // Beat-synced 5-band equalizer from WASAPI loopback + fallback + ambient pulse
         if self.live.media.playing {
             self.wave_phase = (self.wave_phase + dt * 5.6) % std::f32::consts::TAU;
-            let peak = self.live.audio.peak;
-            let k_bar = 1.0 - (-18.0 * dt).exp();
-            for i in 0..5 {
-                let offset = i as f32 * 1.15;
-                let center_bias = 1.0 - ((i as f32 - 2.0).abs() * 0.18);
-                let wave = (self.wave_phase + offset).sin() * 0.5 + 0.5;
-                let sub = (self.wave_phase * 1.7 - offset * 0.8).cos() * 0.5 + 0.5;
-                let target = (0.22 + (wave * 0.48 + sub * 0.30) * (0.45 + peak * 0.75) * center_bias)
-                    .clamp(0.14, 1.0);
-                self.wave_bars[i] += (target - self.wave_bars[i]) * k_bar;
+            let spec = self.spectrum.snapshot();
+            if spec.active {
+                let k_kick_up = 1.0 - (-48.0 * dt).exp();
+                let k_kick_dn = 1.0 - (-14.0 * dt).exp();
+                let k_k = if spec.kick > self.beat_kick {
+                    k_kick_up
+                } else {
+                    k_kick_dn
+                };
+                self.beat_kick += (spec.kick - self.beat_kick) * k_k;
+
+                let k_up = 1.0 - (-42.0 * dt).exp();
+                let k_dn = 1.0 - (-15.0 * dt).exp();
+                for i in 0..5 {
+                    let punch = if i <= 1 {
+                        spec.kick * 0.24
+                    } else {
+                        spec.kick * 0.06
+                    };
+                    let target = (0.10 + spec.bands[i] * 0.85 + punch).clamp(0.10, 1.0);
+                    let k = if target > self.wave_bars[i] { k_up } else { k_dn };
+                    self.wave_bars[i] += (target - self.wave_bars[i]) * k;
+                }
+            } else {
+                let peak = self.live.audio.peak;
+                self.beat_kick += (0.0 - self.beat_kick) * (1.0 - (-12.0 * dt).exp());
+                let k_bar = 1.0 - (-18.0 * dt).exp();
+                for i in 0..5 {
+                    let offset = i as f32 * 1.15;
+                    let center_bias = 1.0 - ((i as f32 - 2.0).abs() * 0.18);
+                    let wave = (self.wave_phase + offset).sin() * 0.5 + 0.5;
+                    let sub = (self.wave_phase * 2.0 - offset * 0.8).cos() * 0.5 + 0.5;
+                    let target = (0.20
+                        + (wave * 0.48 + sub * 0.30) * (0.42 + peak * 0.75) * center_bias)
+                        .clamp(0.14, 1.0);
+                    self.wave_bars[i] += (target - self.wave_bars[i]) * k_bar;
+                }
             }
             any_moved = true;
         } else {
+            self.beat_kick += (0.0 - self.beat_kick) * (1.0 - (-12.0 * dt).exp());
             let k_bar = 1.0 - (-12.0 * dt).exp();
             for b in &mut self.wave_bars {
                 let prev = *b;
@@ -1010,7 +1101,9 @@ pub fn default_lyric_offset_for_app(app_id: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::default_lyric_offset_for_app;
+    use super::{default_lyric_offset_for_app, AppState, TabId};
+    use crate::config::AppConfig;
+    use crate::sys::lyrics::{LyricLine, TrackLyrics};
 
     #[test]
     fn resolves_per_app_lyric_defaults() {
@@ -1019,5 +1112,51 @@ mod tests {
         assert_eq!(default_lyric_offset_for_app("Chrome"), -0.25);
         assert_eq!(default_lyric_offset_for_app("YouTube Music"), -0.25);
         assert_eq!(default_lyric_offset_for_app("Spotify"), 0.0);
+    }
+
+    #[test]
+    fn lyrics_tab_visibility_tracks_active_lyrics_mode() {
+        let mut st = AppState::new(AppConfig::default());
+        assert!(!st.lyrics_tab_visible());
+        assert!(!st.visible_tabs().contains(&TabId::Lyrics));
+
+        st.live.media.active = true;
+        st.live.media.art_key = "track-1".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-1".into(),
+            loading: false,
+            lines: vec![
+                LyricLine {
+                    time_secs: 5.0,
+                    text: "Line one".into(),
+                },
+                LyricLine {
+                    time_secs: 10.0,
+                    text: "Line two".into(),
+                },
+            ],
+        };
+        assert!(!st.lyrics_tab_visible());
+        assert!(!st.visible_tabs().contains(&TabId::Lyrics));
+
+        st.lyrics_mode = true;
+        assert!(st.lyrics_tab_visible());
+        let tabs = st.visible_tabs();
+        assert_eq!(tabs[0], TabId::Controls);
+        assert_eq!(tabs[1], TabId::Lyrics);
+
+        st.media_pos_anchor = 1.0;
+        assert_eq!(st.active_lyric_target_pos(), -1.0);
+
+        st.media_pos_anchor = 6.0;
+        assert_eq!(st.active_lyric_target_pos(), 0.0);
+
+        st.media_pos_anchor = 11.0;
+        assert_eq!(st.active_lyric_target_pos(), 1.0);
+
+        st.active_tab = TabId::Lyrics;
+        st.lyrics_mode = false;
+        st.step_animations();
+        assert_eq!(st.active_tab, TabId::Controls);
     }
 }

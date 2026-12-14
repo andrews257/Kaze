@@ -1,5 +1,5 @@
 use crate::render::{
-    apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, lerp_color, power,
+    apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, lerp_color, lyrics, power,
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
 use crate::state::{AppState, HitAction, HitRegion, RectF, TabId};
@@ -199,7 +199,6 @@ pub fn draw_compact_notch(
             let span_w = (max_bars.saturating_sub(1)) as f32 * pitch + bar_w;
             let start_x = text_rect.x + (text_rect.w - span_w) * 0.5;
             let cy = text_rect.y + text_rect.h * 0.5 + (1.0 - ease) * 4.0;
-            let peak = state.live.audio.peak;
             let alpha = (0.20 + 0.80 * ease).clamp(0.0, 1.0);
 
             for i in 0..max_bars {
@@ -208,19 +207,24 @@ pub fn draw_compact_notch(
                 } else {
                     0.5
                 };
-                let arch = (std::f32::consts::PI * u).sin().clamp(0.0, 1.0).powf(0.75);
-                let envelope = 0.25 + 0.75 * arch;
+                let dist = (u - 0.5).abs() * 2.0;
+                let arch = (std::f32::consts::PI * u).sin().clamp(0.0, 1.0).powf(0.70);
+                let envelope = 0.24 + 0.76 * arch;
                 let level = if state.live.media.playing {
-                    let w1 = 0.5 + 0.5 * (state.wave_phase - i as f32 * 0.52).sin();
-                    let w2 = 0.5 + 0.5 * (state.wave_phase * 2.0 + i as f32 * 0.85).cos();
-                    let eq = state.wave_bars[i % 5];
-                    ((0.18 + (0.56 * w1 + 0.26 * w2 + 0.18 * eq) * (0.55 + peak * 0.55)) * envelope)
-                        .clamp(0.14, 1.0)
+                    let band_f = dist * 4.0;
+                    let b_lo = (band_f.floor() as usize).min(4);
+                    let b_hi = (b_lo + 1).min(4);
+                    let frac = band_f - b_lo as f32;
+                    let band_val =
+                        state.wave_bars[b_lo] * (1.0 - frac) + state.wave_bars[b_hi] * frac;
+                    let ripple = 0.5 + 0.5 * (state.wave_phase - dist * 4.6).sin();
+                    let kick_boost = state.beat_kick * (1.0 - dist * 0.72) * 0.45;
+                    ((band_val * (0.76 + 0.28 * ripple) + kick_boost) * envelope).clamp(0.10, 1.0)
                 } else {
-                    (0.22 * envelope).clamp(0.14, 1.0)
+                    (0.18 * envelope).clamp(0.10, 1.0)
                 };
-                let bh = (3.0 + level * 15.0 * (0.65 + 0.35 * ease)).clamp(3.0, 18.0);
-                let mut color = lerp_color(mt.text_secondary, ambient_tint, 0.30 + 0.65 * level);
+                let bh = (2.5 + level * 16.5 * (0.65 + 0.35 * ease)).clamp(2.5, 19.0);
+                let mut color = lerp_color(mt.text_secondary, ambient_tint, 0.28 + 0.72 * level);
                 color.a *= alpha;
                 renderer.draw_rounded_card(
                     RectF::new(start_x + i as f32 * pitch, cy - bh * 0.5, bar_w, bh),
@@ -419,29 +423,31 @@ pub fn draw_expanded_shell(
     );
     renderer.draw_rounded_card(dock_rect, 10.5, tokens.nav_dock_bg, Some(tokens.nav_dock_rim))?;
 
+    let visible_tabs = state.visible_tabs();
     let inner_pad = 3.0;
     let nav_y = dock_rect.y + 2.5;
     let nav_h = dock_h - 5.0;
     let available_w = (dock_rect.w - inner_pad * 2.0).max(120.0);
     let gap = 3.0;
-    let ideal_widths: Vec<f32> = TabId::ALL
+    let ideal_widths: Vec<f32> = visible_tabs
         .iter()
         .map(|t| (t.label().len() as f32 * 6.3 + 20.0).max(46.0))
         .collect();
-    let total_ideal: f32 = ideal_widths.iter().sum::<f32>() + gap * (TabId::ALL.len() as f32 - 1.0);
+    let total_ideal: f32 =
+        ideal_widths.iter().sum::<f32>() + gap * (visible_tabs.len().saturating_sub(1) as f32);
     let scale = if total_ideal > available_w && total_ideal > 0.0 {
-        (available_w - gap * (TabId::ALL.len() as f32 - 1.0))
+        (available_w - gap * (visible_tabs.len().saturating_sub(1) as f32))
             / ideal_widths.iter().sum::<f32>()
     } else {
         1.0
     };
 
-    let mut tab_rects = [RectF::new(0.0, 0.0, 0.0, 0.0); 8];
+    let mut tab_rects = Vec::with_capacity(visible_tabs.len());
     let mut cur_x = dock_rect.x + inner_pad;
-    for (idx, tab) in TabId::ALL.iter().enumerate() {
+    for (idx, tab) in visible_tabs.iter().enumerate() {
         let tab_w = (ideal_widths[idx] * scale).max(40.0);
         let tab_rect = RectF::new(cur_x, nav_y, tab_w, nav_h);
-        tab_rects[idx] = tab_rect;
+        tab_rects.push(tab_rect);
         cur_x += tab_w + gap;
 
         state.hit_regions.push(HitRegion {
@@ -496,7 +502,7 @@ pub fn draw_expanded_shell(
     }
 
     // Tab labels
-    for (idx, tab) in TabId::ALL.iter().enumerate() {
+    for (idx, tab) in visible_tabs.iter().enumerate() {
         let tab_rect = tab_rects[idx];
         let is_active = !state.settings_open && state.active_tab == *tab;
         let hover_t = state.hover_t(HitAction::SelectTab(*tab));
@@ -600,6 +606,7 @@ fn draw_tab_content(
     let hit_start = state.hit_regions.len();
     match tab {
         TabId::Controls => controls::draw_controls_tab(renderer, state, tokens, content)?,
+        TabId::Lyrics => lyrics::draw_lyrics_tab(renderer, state, tokens, content)?,
         TabId::Power => power::draw_power_tab(renderer, state, tokens, content)?,
         TabId::Stats => stats::draw_stats_tab(renderer, state, tokens, content)?,
         TabId::Clipboard => clipboard::draw_clipboard_tab(renderer, state, tokens, content)?,

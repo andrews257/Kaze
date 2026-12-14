@@ -16,6 +16,7 @@ use crate::sys::shelf::{
     start_ole_drag_out, AthenaDropTarget, WM_SHELF_DRAG_LEAVE, WM_SHELF_DRAG_OVER,
     WM_SHELF_DROPPED,
 };
+use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::tray::{
     TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE,
     CMD_VIS_SMART, WM_TRAY_ICON,
@@ -192,6 +193,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CREATE => {
             let cfg = AppConfig::load();
             let mut state = AppState::new(cfg);
+            state.spectrum = AudioSpectrum::spawn();
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let dpi_scale = dpi / 96.0;
 
@@ -299,8 +301,12 @@ unsafe extern "system" fn wnd_proc(
                         .copied()
                         .unwrap_or(0.0);
                     rt.state.active_lyric_idx = None;
+                    rt.state.lyric_scroll_pos = -1.0;
                     rt.state.lyric_display_width = 160.0;
                     rt.state.spring_lyric.set(0.0);
+                    if rt.state.active_tab == TabId::Lyrics && !rt.state.lyrics_tab_visible() {
+                        rt.state.select_tab(TabId::Controls);
+                    }
                 } else if rt.state.live.media.playing != prev_media_playing
                     || (rt.state.live.media.position_secs - rt.state.current_playback_pos()).abs()
                         > 0.55
@@ -308,6 +314,9 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.media_pos_anchor = rt.state.live.media.position_secs;
                     rt.state.media_pos_time = Instant::now();
                     rt.state.media_last_raw_pos = rt.state.live.media.position_secs;
+                }
+                if !prev_has_lyrics && rt.state.has_synced_lyrics() {
+                    rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
                 }
                 rt.state.dirty = true;
 
@@ -819,6 +828,9 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
     rt.worker
         .active_ui
         .store(rt.state.expanded || rt.state.peeking, Ordering::Relaxed);
+    rt.state
+        .spectrum
+        .set_capture_enabled(rt.window_visible && rt.state.live.media.playing);
     rt.worker.stats_active.store(
         rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Stats,
         Ordering::Relaxed,
@@ -959,6 +971,18 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
     rt.state.expanded = true;
     rt.state.settings_open = settings;
+    if !settings && !rt.state.shelf_drag_hover && rt.state.lyrics_tab_visible() {
+        rt.state.active_tab = TabId::Lyrics;
+        rt.state.prev_tab = None;
+        rt.state.spring_tab.set(1.0);
+        rt.state.tab_pill_init = false;
+        rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
+    } else if rt.state.active_tab == TabId::Lyrics && !rt.state.lyrics_tab_visible() {
+        rt.state.active_tab = TabId::Controls;
+        rt.state.prev_tab = None;
+        rt.state.spring_tab.set(1.0);
+        rt.state.tab_pill_init = false;
+    }
     rt.state.peeking = false;
     rt.state.dirty = true;
     ensure_visible(rt);
@@ -1255,6 +1279,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.lyrics_mode = !rt.state.lyrics_mode;
             rt.state.active_lyric_idx = None;
             rt.state.spring_lyric.set(0.0);
+            if rt.state.lyrics_mode {
+                rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
+            } else if rt.state.active_tab == TabId::Lyrics {
+                rt.state.select_tab(TabId::Controls);
+            }
             rt.state.dirty = true;
             if !rt.state.should_hide() {
                 ensure_visible(rt);
