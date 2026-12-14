@@ -152,7 +152,7 @@ impl TabId {
     pub fn expanded_size(self) -> (f32, f32) {
         let _ = metrics::MIN_EXPANDED_WIDTH;
         match self {
-            Self::Controls => (684.0, 376.0),
+            Self::Controls => (720.0, 298.0),
             Self::Today => (730.0, 368.0),
             Self::Stats => (730.0, 366.0),
             Self::Clipboard => (730.0, 396.0),
@@ -241,6 +241,8 @@ pub enum HitAction {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
+    ToggleLyrics,
+    NudgeLyrics(i8),
 
     // Section 3: Power
     RequestPower(PowerAction),
@@ -430,6 +432,17 @@ pub struct AppState {
     pub hex_buffer: String,
     pub hex_error: bool,
 
+    // Synced compact-notch lyrics & live timeline interpolation
+    pub lyrics_mode: bool,
+    pub media_pos_anchor: f64,
+    pub media_pos_time: Instant,
+    pub media_last_raw_pos: f64,
+    pub active_lyric_idx: Option<usize>,
+    pub spring_lyric: Spring,
+    pub lyric_display_width: f32,
+    pub lyric_offset_secs: f64,
+    pub lyric_offsets: HashMap<String, f64>,
+
     pub last_tick: Instant,
     pub dirty: bool,
     pub peek_grace_until: Option<Instant>,
@@ -526,17 +539,75 @@ impl AppState {
             hex_input_active: false,
             hex_buffer: String::new(),
             hex_error: false,
+            lyrics_mode: false,
+            media_pos_anchor: 0.0,
+            media_pos_time: Instant::now(),
+            media_last_raw_pos: 0.0,
+            active_lyric_idx: None,
+            spring_lyric: Spring::new(1.0),
+            lyric_display_width: 160.0,
+            lyric_offset_secs: 0.0,
+            lyric_offsets: HashMap::new(),
             last_tick: Instant::now(),
             dirty: true,
             peek_grace_until: None,
         }
     }
 
+    pub fn has_synced_lyrics(&self) -> bool {
+        self.live.media.active
+            && !self.live.lyrics.lines.is_empty()
+            && self.live.lyrics.track_key == self.live.media.art_key
+    }
+
+    pub fn current_playback_pos(&self) -> f64 {
+        let mut pos = self.media_pos_anchor;
+        if self.live.media.playing {
+            pos += self.media_pos_time.elapsed().as_secs_f64();
+        }
+        if self.live.media.duration_secs > 0.5 {
+            pos = pos.min(self.live.media.duration_secs);
+        }
+        pos.max(0.0)
+    }
+
+    pub fn app_default_lyric_offset(&self) -> f64 {
+        default_lyric_offset_for_app(&self.live.media.app_id)
+    }
+
+    pub fn active_lyric_text(&self) -> (Option<usize>, &str) {
+        if !self.has_synced_lyrics() {
+            return (None, self.live.media.title.as_str());
+        }
+        let pos = self.current_playback_pos()
+            + self.app_default_lyric_offset()
+            + self.lyric_offset_secs
+            + 0.15;
+        let lines = &self.live.lyrics.lines;
+        let mut found = None;
+        for (i, line) in lines.iter().enumerate() {
+            if line.time_secs <= pos {
+                found = Some(i);
+            } else {
+                break;
+            }
+        }
+        match found {
+            Some(idx) => (Some(idx), lines[idx].text.as_str()),
+            None => (Some(usize::MAX), self.live.media.title.as_str()),
+        }
+    }
+
     pub fn compact_target_size(&self) -> (f32, f32) {
-        if self.live.media.active {
-            (metrics::COMPACT_MEDIA_WIDTH, metrics::COMPACT_MEDIA_HEIGHT)
-        } else {
+        if !self.live.media.active {
             (metrics::COMPACT_WIDTH, metrics::COMPACT_HEIGHT)
+        } else if self.lyrics_mode && self.has_synced_lyrics() {
+            let total_w = (192.0 + self.lyric_display_width).clamp(360.0, 640.0);
+            (total_w, metrics::COMPACT_MEDIA_HEIGHT)
+        } else if self.has_synced_lyrics() {
+            (372.0, metrics::COMPACT_MEDIA_HEIGHT)
+        } else {
+            (metrics::COMPACT_MEDIA_WIDTH, metrics::COMPACT_MEDIA_HEIGHT)
         }
     }
 
@@ -548,8 +619,8 @@ impl AppState {
         } else if self.active_tab == TabId::Controls {
             match self.controls_view {
                 ControlsSubView::Main => TabId::Controls.expanded_size(),
-                ControlsSubView::WifiPicker | ControlsSubView::BluetoothPicker => (684.0, 428.0),
-                ControlsSubView::AudioPicker => (684.0, 452.0),
+                ControlsSubView::WifiPicker | ControlsSubView::BluetoothPicker => (720.0, 428.0),
+                ControlsSubView::AudioPicker => (720.0, 452.0),
             }
         } else {
             self.active_tab.expanded_size()
@@ -664,6 +735,7 @@ impl AppState {
             || self.spring_settings.is_moving(target_settings, 0.004)
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
+            || self.spring_lyric.is_moving(1.0, 0.004)
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
             || hover_moving
@@ -737,9 +809,21 @@ impl AppState {
             .spring_media
             .step(target_media, dt, 300.0, 33.0, 0.004);
         any_moved |= self.spring_tab.step(1.0, dt, 560.0, 46.0, 0.004);
+        any_moved |= self.spring_lyric.step(1.0, dt, 500.0, 42.0, 0.004);
         any_moved |= self
             .spring_power_confirm
             .step(target_power, dt, 380.0, 36.0, 0.004);
+
+        if self.lyrics_mode && self.has_synced_lyrics() {
+            let (next_idx, _) = self.active_lyric_text();
+            if next_idx != self.active_lyric_idx {
+                self.active_lyric_idx = next_idx;
+                self.spring_lyric.set(0.0);
+                any_moved = true;
+            }
+        } else if self.active_lyric_idx.is_some() {
+            self.active_lyric_idx = None;
+        }
         if self.tab_pill_init {
             if let Some((px, pw)) = self.tab_pill_target {
                 any_moved |= self.tab_pill_x.step(px, dt, 480.0, 40.0, 0.25);
@@ -900,5 +984,40 @@ impl AppState {
 
     pub fn slider_ratio(rect: Option<RectF>, dip_x: f32) -> Option<f32> {
         rect.map(|r| ((dip_x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0))
+    }
+
+    pub fn vertical_slider_ratio(rect: Option<RectF>, dip_y: f32) -> Option<f32> {
+        rect.map(|r| (1.0 - (dip_y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0))
+    }
+}
+
+/// Default per-player lyric offset applied silently behind the user's relative nudge.
+pub fn default_lyric_offset_for_app(app_id: &str) -> f64 {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.contains("apple music") || lower.contains("applemusic") {
+        1.75
+    } else if matches!(
+        lower.as_str(),
+        "chrome" | "edge" | "opera" | "firefox" | "brave" | "vivaldi" | "arc"
+    ) || lower.contains("youtube")
+        || lower.contains("yt music")
+    {
+        -0.25
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_lyric_offset_for_app;
+
+    #[test]
+    fn resolves_per_app_lyric_defaults() {
+        assert_eq!(default_lyric_offset_for_app("Apple Music"), 1.75);
+        assert_eq!(default_lyric_offset_for_app("Opera"), -0.25);
+        assert_eq!(default_lyric_offset_for_app("Chrome"), -0.25);
+        assert_eq!(default_lyric_offset_for_app("YouTube Music"), -0.25);
+        assert_eq!(default_lyric_offset_for_app("Spotify"), 0.0);
     }
 }

@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 #[derive(Debug, Clone)]
 pub struct DecodedThumb {
@@ -85,9 +86,29 @@ impl MediaController {
         let (position_secs, duration_secs) = session
             .GetTimelineProperties()
             .map(|tl| {
+                let start = tl.StartTime().map(|t| (t.Duration as f64) / 10_000_000.0).unwrap_or(0.0);
                 let pos = tl.Position().map(|t| (t.Duration as f64) / 10_000_000.0).unwrap_or(0.0);
                 let end = tl.EndTime().map(|t| (t.Duration as f64) / 10_000_000.0).unwrap_or(0.0);
-                (pos.max(0.0), end.max(0.0))
+                let dur = (end - start).max(0.0);
+                let mut rel_pos = (pos - start).max(0.0);
+
+                if playing {
+                    if let Ok(updated) = tl.LastUpdatedTime() {
+                        if updated.UniversalTime > 0 {
+                            let ft = unsafe { GetSystemTimeAsFileTime() };
+                            let now_100ns =
+                                ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64);
+                            let age = (now_100ns - updated.UniversalTime) as f64 / 10_000_000.0;
+                            if (0.0..=1800.0).contains(&age) {
+                                rel_pos += age;
+                            }
+                        }
+                    }
+                }
+                if dur > 0.5 {
+                    rel_pos = rel_pos.min(dur);
+                }
+                (rel_pos, dur)
             })
             .unwrap_or((0.0, 0.0));
 

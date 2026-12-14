@@ -9,13 +9,15 @@ use crate::sys::controls::{
     set_brightness, set_keep_awake, toggle_bluetooth_device, toggle_dark_mode, toggle_night_light,
     toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
 };
+use crate::sys::lyrics::{fetch_synced_lyrics, LyricLine, TrackLyrics};
 use crate::sys::media::{MediaController, MediaState};
 use crate::sys::power::{execute_power_action, read_power_status, PowerAction, PowerStatusInfo};
 use crate::sys::shelf::{pick_shelf_files_dialog, ShelfItem, ShelfStore};
 use crate::sys::stats::{SpeedTestHandle, SpeedTestPhase, StatsCollector, StatsSnapshot, StatsSort};
 use crate::sys::today::{fetch_live_weather, TodaySnapshot, TodayStore, WeatherInfo};
 use crate::sys::wallpaper::{pick_folder_dialog, WallpaperCatalog, WallpaperItem};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -83,6 +85,7 @@ pub enum SystemCommand {
 #[derive(Debug, Clone, Default)]
 pub struct LiveSnapshot {
     pub media: MediaState,
+    pub lyrics: TrackLyrics,
     pub audio: AudioState,
     pub controls: ControlsSnapshot,
     pub power: PowerStatusInfo,
@@ -139,6 +142,13 @@ impl SystemWorker {
             let weather_slot: Arc<Mutex<Option<Result<WeatherInfo, String>>>> =
                 Arc::new(Mutex::new(None));
             let weather_inflight = Arc::new(AtomicBool::new(false));
+            let lyrics_slot: Arc<Mutex<Option<(u64, String, Vec<LyricLine>)>>> =
+                Arc::new(Mutex::new(None));
+            let lyrics_gen = Arc::new(AtomicU64::new(0));
+            let mut lyrics_cache: HashMap<String, Vec<LyricLine>> = HashMap::new();
+            let mut last_lyrics_key = String::new();
+            let mut lyrics_wait_ticks = 0u8;
+            let mut current_lyrics = TrackLyrics::default();
 
             if let Ok(mut g) = snap_clone.lock() {
                 g.clipboard = clip_store.snapshot_entries();
@@ -331,12 +341,80 @@ impl SystemWorker {
                     false
                 };
 
+                // Collect background lyrics fetch result and trigger lookup when track changes
+                let mut lyrics_updated = false;
+                if let Ok(mut slot) = lyrics_slot.lock() {
+                    if let Some((gen, key, lines)) = slot.take() {
+                        if lyrics_cache.len() >= 64 {
+                            lyrics_cache.clear();
+                        }
+                        lyrics_cache.insert(key.clone(), lines.clone());
+                        if gen == lyrics_gen.load(Ordering::SeqCst) && key == last_lyrics_key {
+                            current_lyrics = TrackLyrics {
+                                track_key: key,
+                                loading: false,
+                                lines,
+                            };
+                            lyrics_updated = true;
+                        }
+                    }
+                }
+                if !media.active {
+                    if !last_lyrics_key.is_empty() || !current_lyrics.lines.is_empty() {
+                        last_lyrics_key.clear();
+                        lyrics_wait_ticks = 0;
+                        current_lyrics = TrackLyrics::default();
+                        lyrics_gen.fetch_add(1, Ordering::SeqCst);
+                        lyrics_updated = true;
+                    }
+                } else if media.art_key != last_lyrics_key {
+                    // Wait briefly if SMTC hasn't populated track duration yet so LRCLIB matches exact version
+                    if media.duration_secs <= 1.0 && lyrics_wait_ticks < 6 {
+                        lyrics_wait_ticks += 1;
+                    } else {
+                        lyrics_wait_ticks = 0;
+                        last_lyrics_key = media.art_key.clone();
+                        let gen = lyrics_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(cached) = lyrics_cache.get(&last_lyrics_key) {
+                            current_lyrics = TrackLyrics {
+                                track_key: last_lyrics_key.clone(),
+                                loading: false,
+                                lines: cached.clone(),
+                            };
+                        } else {
+                            current_lyrics = TrackLyrics {
+                                track_key: last_lyrics_key.clone(),
+                                loading: true,
+                                lines: Vec::new(),
+                            };
+                            let slot_c = Arc::clone(&lyrics_slot);
+                            let gen_c = Arc::clone(&lyrics_gen);
+                            let tx_c = cmd_tx_for_thread.clone();
+                            let key_c = last_lyrics_key.clone();
+                            let title_c = media.title.clone();
+                            let artist_c = media.artist.clone();
+                            let dur_c = media.duration_secs;
+                            thread::spawn(move || {
+                                let lines = fetch_synced_lyrics(&title_c, &artist_c, dur_c);
+                                if gen_c.load(Ordering::SeqCst) == gen {
+                                    if let Ok(mut g) = slot_c.lock() {
+                                        *g = Some((gen, key_c, lines));
+                                    }
+                                    let _ = tx_c.send(SystemCommand::RefreshNow);
+                                }
+                            });
+                        }
+                        lyrics_updated = true;
+                    }
+                }
+
                 let has_art = media.art.is_some();
                 let pos_sec = media.position_secs.floor() as i64;
                 let changed = force_refresh
                     || do_stats
                     || clip_captured
                     || weather_updated
+                    || lyrics_updated
                     || apps_icons_updated
                     || wp_thumbs_updated
                     || speed_running
@@ -373,6 +451,7 @@ impl SystemWorker {
                         audio.inputs = std::mem::take(&mut guard.audio.inputs);
                     }
                     guard.media = media;
+                    guard.lyrics = current_lyrics.clone();
                     guard.audio = audio;
                     guard.controls = last_controls.clone();
                     guard.power = last_power.clone();

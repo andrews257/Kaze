@@ -103,16 +103,121 @@ fn draw_main_controls(
     content: RectF,
     interactive: bool,
 ) -> Result<()> {
-    let cols = 3;
     let gap = 10.0;
-    let tile_w = (content.w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let tile_h = 54.0;
+    let conn_w = 206.0;
+    let pill_w = 58.0;
+    let disp_w = 98.0;
+    let np_w = (content.w - conn_w - pill_w * 2.0 - disp_w - gap * 4.0).max(180.0);
+
+    let conn_rect = RectF::new(content.x, content.y, conn_w, content.h);
+    let vol_rect = RectF::new(conn_rect.x + conn_w + gap, content.y, pill_w, content.h);
+    let bri_rect = RectF::new(vol_rect.x + pill_w + gap, content.y, pill_w, content.h);
+    let disp_x = bri_rect.x + pill_w + gap;
+    let np_rect = RectF::new(disp_x + disp_w + gap, content.y, np_w, content.h);
+
+    // 1. Connectivity 2x2 iOS Control Pod
+    draw_connectivity_pod(renderer, state, tokens, conn_rect, interactive)?;
+
+    // 2. Vertical iOS Liquid Pill Sliders (Volume & Brightness)
+    let vol_val = if state.live.audio.muted {
+        0.0
+    } else {
+        state.live.audio.volume
+    };
+    draw_vertical_ios_slider(
+        renderer,
+        state,
+        tokens,
+        vol_rect,
+        &format!("{}%", (vol_val * 100.0).round() as i32),
+        vol_val,
+        true,
+        HitAction::VolumeSlider,
+        SliderIconKind::Speaker(state.live.audio.muted),
+        interactive,
+    )?;
+    if interactive {
+        state.volume_slider_rect = Some(vol_rect);
+    }
+
+    let (bri_val, bri_label, bri_enabled) = match state.live.controls.brightness {
+        Some(b) => (b as f32 / 100.0, format!("{}%", b), true),
+        None => (0.0, "N/A".to_string(), false),
+    };
+    draw_vertical_ios_slider(
+        renderer,
+        state,
+        tokens,
+        bri_rect,
+        &bri_label,
+        bri_val,
+        bri_enabled,
+        HitAction::BrightnessSlider,
+        SliderIconKind::Sun,
+        interactive,
+    )?;
+    if interactive {
+        state.brightness_slider_rect = if bri_enabled { Some(bri_rect) } else { None };
+    }
+
+    // 3. Display Ambience Stack (Night Light & Dark Mode)
+    let card_h = (content.h - gap) * 0.5;
+    let nl_rect = RectF::new(disp_x, content.y, disp_w, card_h);
+    let dm_rect = RectF::new(disp_x, content.y + card_h + gap, disp_w, card_h);
+
+    let nl_on = state.live.controls.night_light_on;
+    draw_display_squircle(
+        renderer,
+        state,
+        tokens,
+        nl_rect,
+        "Night Light",
+        if nl_on { "On" } else { "Off" },
+        nl_on,
+        HitAction::ToggleNightLight,
+        TileIcon::NightLight,
+        interactive,
+    )?;
+
+    let dm_on = state.live.controls.dark_mode_on;
+    draw_display_squircle(
+        renderer,
+        state,
+        tokens,
+        dm_rect,
+        "Dark Mode",
+        if dm_on { "On" } else { "Light" },
+        dm_on,
+        HitAction::ToggleDarkMode,
+        TileIcon::DarkMode,
+        interactive,
+    )?;
+
+    // 4. Square iOS Now Playing Media Card
+    draw_now_playing_square(renderer, state, tokens, np_rect, interactive)?;
+
+    Ok(())
+}
+
+fn draw_connectivity_pod(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    pod: RectF,
+    interactive: bool,
+) -> Result<()> {
+    renderer.draw_glass_card(
+        pod,
+        20.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
 
     let wifi_on = state.live.controls.wifi_on;
     let bt_on = state.live.controls.bluetooth_on;
     let audio_on = !state.live.audio.muted;
-    let nl_on = state.live.controls.night_light_on;
-    let dm_on = state.live.controls.dark_mode_on;
     let awake_on = state.live.controls.keep_awake_on;
 
     let connected_ssid = state
@@ -121,7 +226,6 @@ fn draw_main_controls(
         .iter()
         .find(|n| n.connected)
         .map(|n| n.ssid.as_str());
-
     let connected_bt = state
         .live
         .bt_devices
@@ -129,331 +233,387 @@ fn draw_main_controls(
         .find(|d| d.connected)
         .map(|d| d.name.as_str());
 
-    struct TileSpec<'a> {
+    struct ConnNode<'a> {
         title: &'a str,
         sub: String,
         active: bool,
-        icon_action: HitAction,
-        body_action: HitAction,
-        expandable: bool,
+        circle_action: HitAction,
+        label_action: HitAction,
         icon: TileIcon,
     }
 
-    let tiles = [
-        TileSpec {
-            title: "Wi-Fi",
+    let nodes = [
+        ConnNode {
+            title: "Wi-Fi ›",
             sub: match wifi_on {
                 Some(true) => connected_ssid.unwrap_or("On").to_string(),
                 Some(false) => "Off".to_string(),
-                None => "Unavailable".to_string(),
+                None => "N/A".to_string(),
             },
             active: wifi_on == Some(true),
-            icon_action: HitAction::ToggleWifi,
-            body_action: HitAction::OpenWifiPicker,
-            expandable: true,
+            circle_action: HitAction::ToggleWifi,
+            label_action: HitAction::OpenWifiPicker,
             icon: TileIcon::Wifi,
         },
-        TileSpec {
-            title: "Bluetooth",
+        ConnNode {
+            title: "Bluetooth ›",
             sub: match bt_on {
                 Some(true) => connected_bt.unwrap_or("On").to_string(),
                 Some(false) => "Off".to_string(),
-                None => "Unavailable".to_string(),
+                None => "N/A".to_string(),
             },
             active: bt_on == Some(true),
-            icon_action: HitAction::ToggleBluetooth,
-            body_action: HitAction::OpenBluetoothPicker,
-            expandable: true,
+            circle_action: HitAction::ToggleBluetooth,
+            label_action: HitAction::OpenBluetoothPicker,
             icon: TileIcon::Bluetooth,
         },
-        TileSpec {
-            title: "Audio",
+        ConnNode {
+            title: "Audio ›",
             sub: if !audio_on {
                 "Muted".to_string()
             } else {
                 state.live.audio.device_name.clone()
             },
             active: audio_on,
-            icon_action: HitAction::ToggleMute,
-            body_action: HitAction::OpenAudioPicker,
-            expandable: true,
+            circle_action: HitAction::ToggleMute,
+            label_action: HitAction::OpenAudioPicker,
             icon: TileIcon::Audio(!audio_on),
         },
-        TileSpec {
-            title: "Night Light",
-            sub: if nl_on { "On" } else { "Off" }.to_string(),
-            active: nl_on,
-            icon_action: HitAction::ToggleNightLight,
-            body_action: HitAction::ToggleNightLight,
-            expandable: false,
-            icon: TileIcon::NightLight,
-        },
-        TileSpec {
-            title: "Dark Mode",
-            sub: if dm_on { "On" } else { "Light" }.to_string(),
-            active: dm_on,
-            icon_action: HitAction::ToggleDarkMode,
-            body_action: HitAction::ToggleDarkMode,
-            expandable: false,
-            icon: TileIcon::DarkMode,
-        },
-        TileSpec {
+        ConnNode {
             title: "Stay Awake",
             sub: if awake_on { "Active" } else { "Off" }.to_string(),
             active: awake_on,
-            icon_action: HitAction::ToggleKeepAwake,
-            body_action: HitAction::ToggleKeepAwake,
-            expandable: false,
+            circle_action: HitAction::ToggleKeepAwake,
+            label_action: HitAction::ToggleKeepAwake,
             icon: TileIcon::KeepAwake,
         },
     ];
 
-    for (idx, tile) in tiles.iter().enumerate() {
-        let row = (idx / cols) as f32;
-        let col = (idx % cols) as f32;
-        let rect = RectF::new(
-            content.x + col * (tile_w + gap),
-            content.y + row * (tile_h + 8.0),
-            tile_w,
-            tile_h,
-        );
+    let pad = 10.0;
+    let cell_gap = 6.0;
+    let cell_w = (pod.w - pad * 2.0 - cell_gap) * 0.5;
+    let cell_h = (pod.h - pad * 2.0 - cell_gap) * 0.5;
+    let circle_sz = 48.0;
 
-        let badge_hit = RectF::new(rect.x, rect.y, 48.0, rect.h);
-        if tile.expandable {
-            let body_hit = RectF::new(rect.x + 48.0, rect.y, rect.w - 48.0, rect.h);
-            push_hit(state, interactive, body_hit, tile.body_action);
-            push_hit(state, interactive, badge_hit, tile.icon_action);
+    for (idx, node) in nodes.iter().enumerate() {
+        let col = (idx % 2) as f32;
+        let row = (idx / 2) as f32;
+        let cx0 = pod.x + pad + col * (cell_w + cell_gap);
+        let cy0 = pod.y + pad + row * (cell_h + cell_gap);
+
+        let circle_rect = RectF::new(
+            cx0 + (cell_w - circle_sz) * 0.5,
+            cy0 + 6.0,
+            circle_sz,
+            circle_sz,
+        );
+        let label_rect = RectF::new(cx0 + 2.0, cy0 + 57.0, cell_w - 4.0, 35.0);
+
+        push_hit(state, interactive, circle_rect, node.circle_action);
+        push_hit(state, interactive, label_rect, node.label_action);
+
+        let c_hover = if interactive {
+            state.hover_t(node.circle_action)
         } else {
-            push_hit(state, interactive, rect, tile.body_action);
+            0.0
+        };
+        let c_press = if interactive {
+            state.press_t(node.circle_action)
+        } else {
+            0.0
+        };
+
+        if node.active {
+            let mut inner = tokens.accent;
+            inner.a = 0.22 + c_hover * 0.14;
+            let mut outer = tokens.accent;
+            outer.a = 0.0;
+            renderer.draw_radial_glow(
+                circle_rect.x + circle_sz * 0.5,
+                circle_rect.y + circle_sz * 0.5,
+                34.0,
+                34.0,
+                inner,
+                outer,
+            )?;
         }
 
-        let hover_t = if interactive {
-            state
-                .hover_t(tile.body_action)
-                .max(state.hover_t(tile.icon_action))
-        } else {
-            0.0
-        };
-        let press_t = if interactive {
-            state
-                .press_t(tile.body_action)
-                .max(state.press_t(tile.icon_action))
-        } else {
-            0.0
-        };
-        let inset = press_t * 1.1;
-        let draw_rect = RectF::new(
-            rect.x + inset,
-            rect.y + inset,
-            rect.w - inset * 2.0,
-            rect.h - inset * 2.0,
+        let inset = c_press * 1.5;
+        let draw_c = RectF::new(
+            circle_rect.x + inset,
+            circle_rect.y + inset,
+            circle_sz - inset * 2.0,
+            circle_sz - inset * 2.0,
         );
-
-        let (ft, fb, rt, rb) = if tile.active {
-            (
-                lerp_color(tokens.accent_soft_top, tokens.accent_stroke, hover_t * 0.25),
-                tokens.accent_soft_bottom,
-                lerp_color(tokens.accent_stroke, tokens.accent, hover_t * 0.35),
-                tokens.card_rim_bottom,
-            )
+        let radius = draw_c.w * 0.5;
+        if node.active {
+            let fill = lerp_color(tokens.accent, tokens.text_primary, c_hover * 0.22);
+            renderer.draw_rounded_card(draw_c, radius, fill, Some(tokens.card_rim_top))?;
         } else {
-            (
-                lerp_color(tokens.card_top, tokens.card_hover_top, hover_t),
-                lerp_color(tokens.card_bottom, tokens.card_hover_bottom, hover_t),
-                lerp_color(tokens.card_rim_top, tokens.accent_stroke, hover_t * 0.28),
+            renderer.draw_glass_card(
+                draw_c,
+                radius,
+                lerp_color(tokens.nav_pill_active_top, tokens.card_hover_top, c_hover),
+                lerp_color(tokens.nav_pill_active_bottom, tokens.card_hover_bottom, c_hover),
+                lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35),
                 tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(draw_rect, (13.0 - inset * 0.5).max(4.0), ft, fb, rt, rb)?;
+            )?;
+        }
 
-        let badge = RectF::new(rect.x + 10.0, rect.y + 11.0, 32.0, 32.0);
-        let badge_hovered =
-            interactive && tile.expandable && state.hover_action == Some(tile.icon_action);
-        renderer.draw_rounded_card(
-            badge,
-            10.0,
-            if tile.active {
-                tokens.accent
-            } else if badge_hovered {
-                tokens.nav_pill_active_top
-            } else {
-                tokens.nav_pill_hover
-            },
-            None,
-        )?;
-        let icon_color = if tile.active {
+        let icon_color = if node.active {
             tokens.accent_text_on
         } else {
             tokens.text_primary
         };
-        let icx = badge.x + badge.w * 0.5;
-        let icy = badge.y + badge.h * 0.5;
-        match tile.icon {
+        let icx = circle_rect.x + circle_sz * 0.5;
+        let icy = circle_rect.y + circle_sz * 0.5;
+        match node.icon {
             TileIcon::Wifi => icons::draw_wifi(renderer, icx, icy, icon_color)?,
             TileIcon::Bluetooth => icons::draw_bluetooth(renderer, icx, icy, icon_color)?,
             TileIcon::Audio(muted) => icons::draw_speaker(renderer, icx, icy, muted, icon_color)?,
-            TileIcon::NightLight => icons::draw_moon(renderer, icx, icy, icon_color)?,
-            TileIcon::DarkMode => icons::draw_contrast(renderer, icx, icy, icon_color)?,
             TileIcon::KeepAwake => icons::draw_bolt(renderer, icx, icy, icon_color)?,
+            _ => {}
         }
 
-        let text_w = rect.w - if tile.expandable { 74.0 } else { 58.0 };
+        let l_hover = if interactive {
+            state.hover_t(node.label_action)
+        } else {
+            0.0
+        };
+        if l_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= l_hover * 1.3;
+            renderer.draw_rounded_card(label_rect, 8.0, bg, None)?;
+        }
+
         renderer.draw_text(
-            tile.title,
-            &renderer.font_label,
-            RectF::new(rect.x + 50.0, rect.y + 9.0, text_w, 18.0),
+            node.title,
+            &renderer.font_small,
+            RectF::new(label_rect.x + 2.0, label_rect.y + 2.0, label_rect.w - 4.0, 15.0),
             tokens.text_primary,
-            TextAlign::LeftCenter,
+            TextAlign::Center,
         )?;
         renderer.draw_text(
-            &tile.sub,
+            &node.sub,
             &renderer.font_small,
-            RectF::new(rect.x + 50.0, rect.y + 27.0, text_w, 16.0),
-            if tile.active {
+            RectF::new(label_rect.x + 2.0, label_rect.y + 17.0, label_rect.w - 4.0, 15.0),
+            if node.active {
                 tokens.accent
             } else {
                 tokens.text_muted
             },
-            TextAlign::LeftCenter,
+            TextAlign::Center,
         )?;
-
-        if tile.expandable {
-            icons::draw_chevron_h(
-                renderer,
-                rect.x + rect.w - 15.0,
-                rect.y + rect.h * 0.5,
-                true,
-                4.2,
-                if interactive && state.hover_action == Some(tile.body_action) {
-                    tokens.text_primary
-                } else {
-                    tokens.text_muted
-                },
-            )?;
-        }
     }
 
-    // Side-by-side Glass Sliders: Master Volume & Display Brightness
-    let sliders_y = content.y + tile_h * 2.0 + 18.0;
-    let slider_w = (content.w - gap) * 0.5;
-    let slider_h = 46.0;
+    Ok(())
+}
 
-    let vol_card = RectF::new(content.x, sliders_y, slider_w, slider_h);
-    let vol_val = if state.live.audio.muted {
-        0.0
+#[allow(clippy::too_many_arguments)]
+fn draw_vertical_ios_slider(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    pill: RectF,
+    value_text: &str,
+    ratio: f32,
+    enabled: bool,
+    action: HitAction,
+    icon_kind: SliderIconKind,
+    interactive: bool,
+) -> Result<()> {
+    if enabled {
+        push_hit(state, interactive, pill, action);
+    }
+
+    let dragging = match action {
+        HitAction::VolumeSlider => state.active_drag == Some(ActiveDrag::Volume),
+        HitAction::BrightnessSlider => state.active_drag == Some(ActiveDrag::Brightness),
+        _ => false,
+    };
+    let boost = if dragging {
+        1.0
+    } else if interactive && enabled {
+        state.hover_t(action)
     } else {
-        state.live.audio.volume
+        0.0
     };
-    let vol_track = draw_slider_card(
-        renderer,
-        state,
-        tokens,
-        vol_card,
-        "Volume",
-        &format!("{}%", (vol_val * 100.0).round() as i32),
-        vol_val,
-        true,
-        HitAction::VolumeSlider,
-        SliderIconKind::Speaker(state.live.audio.muted),
-        None,
-        interactive,
-    )?;
-    if interactive {
-        state.volume_slider_rect = Some(vol_track);
+
+    let bg = lerp_color(tokens.surface_sunken, tokens.card_hover_bottom, boost * 0.35);
+    let rim = lerp_color(tokens.surface_sunken_rim, tokens.accent_stroke, boost * 0.55);
+    renderer.draw_rounded_card(pill, 18.0, bg, Some(rim))?;
+
+    let clamped = if enabled { ratio.clamp(0.0, 1.0) } else { 0.0 };
+    if enabled && clamped > 0.005 {
+        let fill_top = lerp_color(tokens.accent, tokens.text_primary, 0.10 + boost * 0.08);
+        renderer.fill_vertical_pill_liquid(pill, 18.0, clamped, fill_top, tokens.accent)?;
     }
 
-    let bri_card = RectF::new(content.x + slider_w + gap, sliders_y, slider_w, slider_h);
-    let (bri_val, bri_label, bri_enabled) = match state.live.controls.brightness {
-        Some(b) => (b as f32 / 100.0, format!("{}%", b), true),
-        None => (0.0, "N/A".to_string(), false),
-    };
-    let bri_track = draw_slider_card(
-        renderer,
-        state,
-        tokens,
-        bri_card,
-        "Brightness",
-        &bri_label,
-        bri_val,
-        bri_enabled,
-        HitAction::BrightnessSlider,
-        SliderIconKind::Sun,
-        None,
-        interactive,
+    // Re-draw crisp outer rim on top of clipped liquid fill
+    renderer.draw_rounded_card(
+        pill,
+        18.0,
+        D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        },
+        Some(rim),
     )?;
-    if interactive {
-        state.brightness_slider_rect = if bri_enabled { Some(bri_track) } else { None };
+
+    // Top percentage badge
+    let pct_color = if enabled && clamped >= 0.85 {
+        tokens.accent_text_on
+    } else if enabled {
+        tokens.text_primary
+    } else {
+        tokens.text_muted
+    };
+    renderer.draw_text(
+        value_text,
+        &renderer.font_mono,
+        RectF::new(pill.x + 4.0, pill.y + 12.0, pill.w - 8.0, 18.0),
+        pct_color,
+        TextAlign::Center,
+    )?;
+
+    // Bottom icon (auto-contrasts when liquid fill covers the bottom of the pill)
+    let icon_color = if !enabled {
+        tokens.text_muted
+    } else if clamped >= 0.16 {
+        tokens.accent_text_on
+    } else {
+        tokens.text_primary
+    };
+    let icx = pill.x + pill.w * 0.5;
+    let icy = pill.y + pill.h - 24.0;
+    match icon_kind {
+        SliderIconKind::Sun => icons::draw_sun(renderer, icx, icy, icon_color)?,
+        SliderIconKind::Speaker(muted) => icons::draw_speaker(renderer, icx, icy, muted, icon_color)?,
+        SliderIconKind::Mic(muted) => icons::draw_mic(renderer, icx, icy, muted, icon_color)?,
     }
 
-    // Clean Now Playing Music Player Glass Card
-    let np_y = sliders_y + slider_h + 10.0;
-    let np_h = (content.y + content.h - np_y).max(96.0);
-    let np_card = RectF::new(content.x, np_y, content.w, np_h);
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+fn draw_display_squircle(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    card: RectF,
+    title: &str,
+    sub: &str,
+    active: bool,
+    action: HitAction,
+    icon: TileIcon,
+    interactive: bool,
+) -> Result<()> {
+    push_hit(state, interactive, card, action);
+    if interactive {
+        renderer.draw_interactive_card(state, card, 18.0, active, action, tokens)?;
+    } else {
+        renderer.draw_glass_card(
+            card,
+            18.0,
+            tokens.card_top,
+            tokens.card_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+    }
+
+    let badge = RectF::new(card.x + (card.w - 38.0) * 0.5, card.y + 15.0, 38.0, 38.0);
+    renderer.draw_rounded_card(
+        badge,
+        19.0,
+        if active {
+            tokens.accent
+        } else {
+            tokens.nav_pill_hover
+        },
+        if active { None } else { Some(tokens.card_rim_top) },
+    )?;
+
+    let icon_color = if active {
+        tokens.accent_text_on
+    } else {
+        tokens.text_primary
+    };
+    let icx = badge.x + badge.w * 0.5;
+    let icy = badge.y + badge.h * 0.5;
+    match icon {
+        TileIcon::NightLight => icons::draw_moon(renderer, icx, icy, icon_color)?,
+        TileIcon::DarkMode => icons::draw_contrast(renderer, icx, icy, icon_color)?,
+        _ => {}
+    }
+
+    renderer.draw_text(
+        title,
+        &renderer.font_label,
+        RectF::new(card.x + 6.0, card.y + 59.0, card.w - 12.0, 18.0),
+        tokens.text_primary,
+        TextAlign::Center,
+    )?;
+    renderer.draw_text(
+        sub,
+        &renderer.font_small,
+        RectF::new(card.x + 6.0, card.y + 78.0, card.w - 12.0, 16.0),
+        if active {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::Center,
+    )?;
+
+    Ok(())
+}
+
+fn draw_now_playing_square(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    np_card: RectF,
+    interactive: bool,
+) -> Result<()> {
     renderer.draw_glass_card(
         np_card,
-        14.0,
+        20.0,
         tokens.card_top,
         tokens.card_bottom,
         tokens.card_rim_top,
         tokens.card_rim_bottom,
     )?;
 
-    let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 30.0, 50.0, 50.0);
-
+    let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 14.0, 52.0, 52.0);
     if state.live.media.active {
-        renderer.push_clip(np_card);
         let mut inner = renderer.cached_art_glow.unwrap_or(tokens.accent);
-        inner.a = 0.22;
+        inner.a = 0.24;
         let mut outer = inner;
         outer.a = 0.0;
-        renderer.draw_radial_glow(
+        renderer.draw_rounded_radial_glow(
+            RectF::new(
+                np_card.x + 1.0,
+                np_card.y + 1.0,
+                np_card.w - 2.0,
+                np_card.h - 2.0,
+            ),
+            19.0,
             art_rect.x + art_rect.w * 0.5,
             art_rect.y + art_rect.h * 0.5,
-            135.0,
-            68.0,
+            115.0,
+            95.0,
             inner,
             outer,
         )?;
-        renderer.pop_clip();
     }
 
-    let dev_text = if state.live.media.app_id.is_empty() {
-        state.live.audio.device_name.clone()
-    } else {
-        format!(
-            "{}  ·  {}",
-            state.live.audio.device_name, state.live.media.app_id
-        )
-    };
-    let eq_reserve = if state.live.media.playing { 34.0 } else { 0.0 };
-    renderer.draw_text(
-        &dev_text,
-        &renderer.font_small,
-        RectF::new(np_card.x + 14.0, np_card.y + 8.0, np_card.w - 28.0 - eq_reserve, 16.0),
-        tokens.accent,
-        TextAlign::LeftCenter,
-    )?;
-
-    if state.live.media.playing {
-        let bars_x = np_card.x + np_card.w - 36.0;
-        let cy = np_card.y + 16.0;
-        for i in 0..5 {
-            let level = state.wave_bars[i];
-            let bh = (2.5 + level * 9.5).clamp(2.5, 12.0);
-            renderer.draw_rounded_card(
-                RectF::new(bars_x + i as f32 * 4.2, cy - bh * 0.5, 2.2, bh),
-                1.1,
-                tokens.accent,
-                None,
-            )?;
-        }
-    }
-
-    if !renderer.draw_album_art(art_rect, 10.0)? {
+    if !renderer.draw_album_art(art_rect, 12.0)? {
         renderer.draw_glass_card(
             art_rect,
-            10.0,
+            12.0,
             tokens.nav_pill_active_top,
             tokens.nav_pill_active_bottom,
             tokens.card_rim_top,
@@ -468,7 +628,7 @@ fn draw_main_controls(
     } else {
         renderer.draw_rounded_card(
             art_rect,
-            10.0,
+            12.0,
             D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -479,6 +639,75 @@ fn draw_main_controls(
         )?;
     }
 
+    // Right of album art: App badge, Live Equalizer & Output device
+    let info_x = art_rect.x + art_rect.w + 10.0;
+    let eq_w = if state.live.media.playing { 28.0 } else { 0.0 };
+    let info_w = (np_card.x + np_card.w - 14.0 - info_x - eq_w).max(50.0);
+
+    let source_label = if state.live.media.app_id.is_empty() {
+        "Media"
+    } else {
+        state.live.media.app_id.as_str()
+    };
+    renderer.draw_text(
+        source_label,
+        &renderer.font_label,
+        RectF::new(info_x, np_card.y + 16.0, info_w, 17.0),
+        tokens.accent,
+        TextAlign::LeftCenter,
+    )?;
+
+    if state.live.media.playing {
+        let bars_x = np_card.x + np_card.w - 36.0;
+        let cy = np_card.y + 24.0;
+        for i in 0..5 {
+            let level = state.wave_bars[i];
+            let bh = (2.5 + level * 10.5).clamp(2.5, 13.0);
+            renderer.draw_rounded_card(
+                RectF::new(bars_x + i as f32 * 4.2, cy - bh * 0.5, 2.2, bh),
+                1.1,
+                tokens.accent,
+                None,
+            )?;
+        }
+    }
+
+    renderer.draw_text(
+        &state.live.audio.device_name,
+        &renderer.font_small,
+        RectF::new(info_x, np_card.y + 34.0, np_card.x + np_card.w - 14.0 - info_x, 15.0),
+        tokens.text_muted,
+        TextAlign::LeftCenter,
+    )?;
+    let has_lyrics = state.has_synced_lyrics();
+    let status_w = (np_card.x + np_card.w - 14.0 - info_x).max(40.0);
+    let base_status = if state.live.media.playing {
+        "Playing"
+    } else if state.live.media.active {
+        "Paused"
+    } else {
+        "Idle"
+    };
+    let status_buf;
+    let status_text = if has_lyrics && state.lyrics_mode && state.lyric_offset_secs.abs() > 0.05 {
+        status_buf = format!("{base_status} · {:+.1}s", state.lyric_offset_secs);
+        status_buf.as_str()
+    } else {
+        base_status
+    };
+    renderer.draw_text(
+        status_text,
+        &renderer.font_small,
+        RectF::new(info_x, np_card.y + 50.0, status_w, 15.0),
+        if has_lyrics && state.lyrics_mode && state.lyric_offset_secs.abs() > 0.05 {
+            tokens.accent
+        } else {
+            tokens.text_secondary
+        },
+        TextAlign::LeftCenter,
+    )?;
+
+    // Track Title & Artist (single-line ellipsis trimmed)
     let title = if state.live.media.active {
         state.live.media.title.as_str()
     } else {
@@ -491,47 +720,170 @@ fn draw_main_controls(
             state.live.media.artist.as_str()
         }
     } else {
-        "Play music or video to control it here"
+        "Play music or video"
     };
 
-    let meta_x = art_rect.x + art_rect.w + 12.0;
-    let controls_w = 114.0;
-    let meta_w = (np_card.x + np_card.w - controls_w - 16.0 - meta_x).max(80.0);
     renderer.draw_text(
         title,
         &renderer.font_title,
-        RectF::new(meta_x, np_card.y + 31.0, meta_w, 22.0),
+        RectF::new(np_card.x + 14.0, np_card.y + 77.0, np_card.w - 28.0, 22.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
     renderer.draw_text(
         artist,
         &renderer.font_small,
-        RectF::new(meta_x, np_card.y + 53.0, meta_w, 18.0),
+        RectF::new(np_card.x + 14.0, np_card.y + 100.0, np_card.w - 28.0, 17.0),
         tokens.text_secondary,
         TextAlign::LeftCenter,
     )?;
 
-    // Playback transport buttons
-    let btn_cy = np_card.y + 53.0;
-    let next_rect = RectF::new(np_card.x + np_card.w - 42.0, btn_cy - 15.0, 30.0, 30.0);
-    let play_rect = RectF::new(np_card.x + np_card.w - 80.0, btn_cy - 17.0, 34.0, 34.0);
-    let prev_rect = RectF::new(np_card.x + np_card.w - 114.0, btn_cy - 15.0, 30.0, 30.0);
+    // Timeline Progress Bar + Timestamps + Centered Compact Lyrics Pill
+    let bar_y = np_card.y + 126.0;
+    let dur = state.live.media.duration_secs;
+    let pos = state.current_playback_pos().min(dur.max(0.0));
+    let ratio = if dur > 0.5 {
+        (pos / dur).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
+    let tl_x = np_card.x + 14.0;
+    let tl_w = (np_card.w - 28.0).max(40.0);
+    let tl_track = RectF::new(tl_x, bar_y - 2.0, tl_w, 4.0);
+    renderer.draw_sunken_field(tl_track, 2.0, tokens)?;
+    if ratio > 0.0 {
+        let fill_w = (tl_w * ratio).max(4.0);
+        renderer.draw_rounded_card(
+            RectF::new(tl_x, bar_y - 2.0, fill_w, 4.0),
+            2.0,
+            tokens.accent,
+            None,
+        )?;
+        unsafe {
+            let dot = renderer.solid_brush(tokens.text_primary)?;
+            renderer.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: (tl_x + fill_w).clamp(tl_x, tl_x + tl_w),
+                        y: bar_y,
+                    },
+                    radiusX: 3.8,
+                    radiusY: 3.8,
+                },
+                &dot,
+            );
+        }
+    }
+
+    let pos_str = if dur > 0.5 {
+        format_mm_ss(pos)
+    } else {
+        "--:--".to_string()
+    };
+    let dur_str = if dur > 0.5 {
+        format_mm_ss(dur)
+    } else {
+        "--:--".to_string()
+    };
+    let row_y = bar_y + 7.0;
+    renderer.draw_text(
+        &pos_str,
+        &renderer.font_mono,
+        RectF::new(tl_x, row_y, 40.0, 16.0),
+        tokens.text_muted,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        &dur_str,
+        &renderer.font_mono,
+        RectF::new(tl_x + tl_w - 40.0, row_y, 40.0, 16.0),
+        tokens.text_muted,
+        TextAlign::RightCenter,
+    )?;
+
+    let center_x = np_card.x + np_card.w * 0.5;
+    if has_lyrics {
+        let lyrics_hover = if interactive {
+            state.hover_t(HitAction::ToggleLyrics)
+        } else {
+            0.0
+        };
+        let label_w = 38.0;
+        if state.lyrics_mode {
+            let btn_s = 16.0;
+            let gap = 5.0;
+            let total_w = btn_s + gap + label_w + gap + btn_s;
+            let start_x = center_x - total_w * 0.5;
+            let minus = RectF::new(start_x, row_y, btn_s, btn_s);
+            let label_rect = RectF::new(minus.x + btn_s + gap, row_y, label_w, 16.0);
+            let plus = RectF::new(label_rect.x + label_w + gap, row_y, btn_s, btn_s);
+
+            for (rect, is_plus, act) in [
+                (minus, false, HitAction::NudgeLyrics(-1)),
+                (plus, true, HitAction::NudgeLyrics(1)),
+            ] {
+                push_hit(state, interactive, rect, act);
+                if interactive {
+                    renderer.draw_interactive_card(state, rect, btn_s * 0.5, false, act, tokens)?;
+                }
+                let h = if interactive { state.hover_t(act) } else { 0.0 };
+                icons::draw_plus_minus(
+                    renderer,
+                    rect.x + rect.w * 0.5,
+                    rect.y + rect.h * 0.5,
+                    is_plus,
+                    lerp_color(tokens.text_secondary, tokens.text_primary, h),
+                )?;
+            }
+
+            push_hit(state, interactive, label_rect, HitAction::ToggleLyrics);
+            renderer.draw_text(
+                "Lyrics",
+                &renderer.font_micro,
+                label_rect,
+                lerp_color(tokens.accent, tokens.text_primary, lyrics_hover * 0.28),
+                TextAlign::Center,
+            )?;
+        } else {
+            let label_rect = RectF::new(center_x - label_w * 0.5, row_y, label_w, 16.0);
+            push_hit(state, interactive, label_rect, HitAction::ToggleLyrics);
+            renderer.draw_text(
+                "Lyrics",
+                &renderer.font_micro,
+                label_rect,
+                lerp_color(tokens.text_secondary, tokens.text_primary, lyrics_hover),
+                TextAlign::Center,
+            )?;
+        }
+    }
+
+    // Centered Circular Transport Controls
+    let btn_cy = np_card.y + np_card.h - 33.0;
+    let play_rect = RectF::new(center_x - 23.0, btn_cy - 23.0, 46.0, 46.0);
+    let prev_rect = RectF::new(play_rect.x - 48.0, btn_cy - 18.0, 36.0, 36.0);
+    let next_rect = RectF::new(play_rect.x + play_rect.w + 12.0, btn_cy - 18.0, 36.0, 36.0);
 
     push_hit(state, interactive, prev_rect, HitAction::MediaPrev);
     push_hit(state, interactive, play_rect, HitAction::MediaPlayPause);
     push_hit(state, interactive, next_rect, HitAction::MediaNext);
 
-    let prev_hover = if interactive {
-        state.hover_t(HitAction::MediaPrev)
-    } else {
-        0.0
-    };
-    if prev_hover > 0.01 {
-        let mut bg = tokens.nav_pill_hover;
-        bg.a *= prev_hover;
-        renderer.draw_rounded_card(prev_rect, 15.0, bg, None)?;
-    }
+    let prev_hover = if interactive { state.hover_t(HitAction::MediaPrev) } else { 0.0 };
+    let prev_press = if interactive { state.press_t(HitAction::MediaPrev) } else { 0.0 };
+    let pi = prev_press * 1.2;
+    renderer.draw_glass_card(
+        RectF::new(
+            prev_rect.x + pi,
+            prev_rect.y + pi,
+            prev_rect.w - pi * 2.0,
+            prev_rect.h - pi * 2.0,
+        ),
+        18.0,
+        lerp_color(tokens.card_top, tokens.card_hover_top, prev_hover),
+        lerp_color(tokens.card_bottom, tokens.card_hover_bottom, prev_hover),
+        lerp_color(tokens.card_rim_top, tokens.accent_stroke, prev_hover * 0.35),
+        tokens.card_rim_bottom,
+    )?;
     icons::draw_skip(
         renderer,
         prev_rect.x + prev_rect.w * 0.5,
@@ -550,7 +902,20 @@ fn draw_main_controls(
     } else {
         0.0
     };
-    let p_inset = play_press * 1.4;
+    let mut g_in = tokens.accent;
+    g_in.a = 0.24 + play_hover * 0.16;
+    let mut g_out = tokens.accent;
+    g_out.a = 0.0;
+    renderer.draw_radial_glow(
+        play_rect.x + play_rect.w * 0.5,
+        play_rect.y + play_rect.h * 0.5,
+        34.0,
+        34.0,
+        g_in,
+        g_out,
+    )?;
+
+    let p_inset = play_press * 1.6;
     let play_draw = RectF::new(
         play_rect.x + p_inset,
         play_rect.y + p_inset,
@@ -559,7 +924,7 @@ fn draw_main_controls(
     );
     renderer.draw_rounded_card(
         play_draw,
-        17.0,
+        play_draw.w * 0.5,
         lerp_color(tokens.accent, tokens.text_primary, play_hover),
         None,
     )?;
@@ -568,29 +933,35 @@ fn draw_main_controls(
             renderer,
             play_rect.x + play_rect.w * 0.5,
             play_rect.y + play_rect.h * 0.5,
-            5.5,
+            6.0,
             tokens.accent_text_on,
         )?;
     } else {
         icons::draw_play(
             renderer,
-            play_rect.x + play_rect.w * 0.5 + 1.0,
+            play_rect.x + play_rect.w * 0.5 + 1.2,
             play_rect.y + play_rect.h * 0.5,
-            5.5,
+            6.0,
             tokens.accent_text_on,
         )?;
     }
 
-    let next_hover = if interactive {
-        state.hover_t(HitAction::MediaNext)
-    } else {
-        0.0
-    };
-    if next_hover > 0.01 {
-        let mut bg = tokens.nav_pill_hover;
-        bg.a *= next_hover;
-        renderer.draw_rounded_card(next_rect, 15.0, bg, None)?;
-    }
+    let next_hover = if interactive { state.hover_t(HitAction::MediaNext) } else { 0.0 };
+    let next_press = if interactive { state.press_t(HitAction::MediaNext) } else { 0.0 };
+    let ni = next_press * 1.2;
+    renderer.draw_glass_card(
+        RectF::new(
+            next_rect.x + ni,
+            next_rect.y + ni,
+            next_rect.w - ni * 2.0,
+            next_rect.h - ni * 2.0,
+        ),
+        18.0,
+        lerp_color(tokens.card_top, tokens.card_hover_top, next_hover),
+        lerp_color(tokens.card_bottom, tokens.card_hover_bottom, next_hover),
+        lerp_color(tokens.card_rim_top, tokens.accent_stroke, next_hover * 0.35),
+        tokens.card_rim_bottom,
+    )?;
     icons::draw_skip(
         renderer,
         next_rect.x + next_rect.w * 0.5,
@@ -598,70 +969,6 @@ fn draw_main_controls(
         true,
         tokens.text_primary,
     )?;
-
-    // Track Timeline Progress Bar
-    let bar_y = np_card.y + np_card.h - 15.0;
-    let dur = state.live.media.duration_secs;
-    let pos = state.live.media.position_secs.min(dur.max(0.0));
-    let ratio = if dur > 0.5 {
-        (pos / dur).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-
-    let pos_str = if dur > 0.5 {
-        format_mm_ss(pos)
-    } else {
-        "--:--".to_string()
-    };
-    let dur_str = if dur > 0.5 {
-        format_mm_ss(dur)
-    } else {
-        "--:--".to_string()
-    };
-
-    renderer.draw_text(
-        &pos_str,
-        &renderer.font_mono,
-        RectF::new(np_card.x + 14.0, bar_y - 7.0, 42.0, 14.0),
-        tokens.text_muted,
-        TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text(
-        &dur_str,
-        &renderer.font_mono,
-        RectF::new(np_card.x + np_card.w - 56.0, bar_y - 7.0, 42.0, 14.0),
-        tokens.text_muted,
-        TextAlign::RightCenter,
-    )?;
-
-    let tl_x = np_card.x + 60.0;
-    let tl_w = (np_card.w - 120.0).max(40.0);
-    let tl_track = RectF::new(tl_x, bar_y - 2.0, tl_w, 4.0);
-    renderer.draw_rounded_card(tl_track, 2.0, tokens.nav_pill_hover, None)?;
-    if ratio > 0.0 {
-        let fill_w = (tl_w * ratio).max(4.0);
-        renderer.draw_rounded_card(
-            RectF::new(tl_x, bar_y - 2.0, fill_w, 4.0),
-            2.0,
-            tokens.accent,
-            None,
-        )?;
-        unsafe {
-            let dot = renderer.solid_brush(tokens.text_primary)?;
-            renderer.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: (tl_x + fill_w).clamp(tl_x, tl_x + tl_w),
-                        y: bar_y,
-                    },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                },
-                &dot,
-            );
-        }
-    }
 
     Ok(())
 }

@@ -96,30 +96,30 @@ pub fn draw_compact_notch(
         Some(mt.card_rim_top),
     )?;
 
-    // Mini Play/Pause toggle button on the right with smooth hover/press feedback
-    let pp_rect = RectF::new(body.x + body.w - 60.0, body.y + (body.h - 24.0) * 0.5, 24.0, 24.0);
-    state.hit_regions.push(HitRegion {
-        rect: pp_rect,
-        action: HitAction::MediaPlayPause,
-    });
-    let pp_hover = state.hover_t(HitAction::MediaPlayPause);
-    let pp_press = state.press_t(HitAction::MediaPlayPause);
-    if pp_hover > 0.01 || pp_press > 0.01 {
-        let mut bg = mt.nav_pill_active_top;
-        bg.a *= pp_hover.max(pp_press);
-        let inset = pp_press * 1.2;
-        renderer.draw_rounded_card(
-            RectF::new(
-                pp_rect.x + inset,
-                pp_rect.y + inset,
-                pp_rect.w - inset * 2.0,
-                pp_rect.h - inset * 2.0,
-            ),
-            12.0,
-            bg,
-            Some(mt.card_rim_top),
-        )?;
-    }
+    let has_lyrics = state.has_synced_lyrics();
+    let lyrics_active = state.lyrics_mode && has_lyrics;
+
+    // Right-side controls: [Lyrics?] [Prev] [Play/Pause] [Next] [Equalizer]
+    let bars_x = body.x + body.w - 29.0;
+    let btn_y = body.y + (body.h - 22.0) * 0.5;
+    let next_rect = RectF::new(bars_x - 27.0, btn_y, 22.0, 22.0);
+    let pp_rect = RectF::new(next_rect.x - 26.0, body.y + (body.h - 24.0) * 0.5, 24.0, 24.0);
+    let prev_rect = RectF::new(pp_rect.x - 24.0, btn_y, 22.0, 22.0);
+
+    draw_compact_btn_bg(renderer, state, &mt, prev_rect, false, HitAction::MediaPrev)?;
+    icons::draw_skip(
+        renderer,
+        prev_rect.x + prev_rect.w * 0.5,
+        prev_rect.y + prev_rect.h * 0.5,
+        false,
+        lerp_color(
+            mt.text_secondary,
+            mt.text_primary,
+            state.hover_t(HitAction::MediaPrev),
+        ),
+    )?;
+
+    draw_compact_btn_bg(renderer, state, &mt, pp_rect, false, HitAction::MediaPlayPause)?;
     if state.live.media.playing {
         icons::draw_pause(
             renderer,
@@ -138,19 +138,81 @@ pub fn draw_compact_notch(
         )?;
     }
 
-    // Track title (auto-trimmed cleanly with ellipsis)
-    let title_x = art_rect.x + art_rect.w + 9.0;
-    let title_w = (pp_rect.x - 6.0 - title_x).max(40.0);
-    renderer.draw_text(
-        &state.live.media.title,
-        &renderer.font_label,
-        RectF::new(title_x, body.y, title_w, body.h),
-        mt.text_primary,
-        TextAlign::LeftCenter,
+    draw_compact_btn_bg(renderer, state, &mt, next_rect, false, HitAction::MediaNext)?;
+    icons::draw_skip(
+        renderer,
+        next_rect.x + next_rect.w * 0.5,
+        next_rect.y + next_rect.h * 0.5,
+        true,
+        lerp_color(
+            mt.text_secondary,
+            mt.text_primary,
+            state.hover_t(HitAction::MediaNext),
+        ),
     )?;
 
+    // Optional Lyrics button when synced lyrics are available for the playing track
+    let text_right_limit = if has_lyrics {
+        let lyr_rect = RectF::new(prev_rect.x - 26.0, btn_y, 22.0, 22.0);
+        draw_compact_btn_bg(
+            renderer,
+            state,
+            &mt,
+            lyr_rect,
+            lyrics_active,
+            HitAction::ToggleLyrics,
+        )?;
+        icons::draw_lyrics(
+            renderer,
+            lyr_rect.x + lyr_rect.w * 0.5,
+            lyr_rect.y + lyr_rect.h * 0.5,
+            if lyrics_active {
+                mt.accent
+            } else {
+                lerp_color(
+                    mt.text_secondary,
+                    mt.text_primary,
+                    state.hover_t(HitAction::ToggleLyrics),
+                )
+            },
+        )?;
+        lyr_rect.x - 6.0
+    } else {
+        prev_rect.x - 6.0
+    };
+
+    // Track title OR live synced lyric line with smooth vertical transition
+    let title_x = art_rect.x + art_rect.w + 9.0;
+    let title_w = (text_right_limit - title_x).max(40.0);
+    if lyrics_active {
+        let lt = state.spring_lyric.value.clamp(0.0, 1.0);
+        let ease = lt * lt * (3.0 - 2.0 * lt);
+        let dy = (1.0 - ease) * 8.0;
+        let line = state.active_lyric_text().1.to_string();
+        let text_rect = RectF::new(title_x, body.y + 2.0, title_w, body.h - 4.0);
+        let mut color = lerp_color(mt.text_primary, ambient_tint, 0.14);
+        color.a *= (0.18 + 0.82 * ease).clamp(0.0, 1.0);
+
+        renderer.push_clip(text_rect);
+        renderer.draw_text(
+            &line,
+            &renderer.font_label,
+            text_rect.offset(0.0, dy),
+            color,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.pop_clip();
+    } else {
+        renderer.draw_text(
+            &state.live.media.title,
+            &renderer.font_label,
+            RectF::new(title_x, body.y, title_w, body.h),
+            mt.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+    }
+
     // Smooth 5-bar reactive equalizer tinted with ambient track color
-    let bars_x = body.x + body.w - 30.0;
     let cy = body.y + body.h * 0.5;
     for i in 0..5 {
         let level = state.wave_bars[i];
@@ -169,6 +231,42 @@ pub fn draw_compact_notch(
         )?;
     }
 
+    Ok(())
+}
+
+fn draw_compact_btn_bg(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    rect: RectF,
+    active: bool,
+    action: HitAction,
+) -> Result<()> {
+    state.hit_regions.push(HitRegion { rect, action });
+    let hover = state.hover_t(action);
+    let press = state.press_t(action);
+    let inset = press * 1.1;
+    let draw = RectF::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.w - inset * 2.0).max(4.0),
+        (rect.h - inset * 2.0).max(4.0),
+    );
+    let radius = draw.w * 0.5;
+    if active {
+        renderer.draw_glass_card(
+            draw,
+            radius,
+            tokens.accent_soft_top,
+            tokens.accent_soft_bottom,
+            tokens.accent_stroke,
+            tokens.card_rim_bottom,
+        )?;
+    } else if hover > 0.01 || press > 0.01 {
+        let mut bg = tokens.nav_pill_active_top;
+        bg.a *= hover.max(press);
+        renderer.draw_rounded_card(draw, radius, bg, Some(tokens.card_rim_top))?;
+    }
     Ok(())
 }
 

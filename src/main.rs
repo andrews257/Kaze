@@ -271,6 +271,7 @@ unsafe extern "system" fn wnd_proc(
                 let prev_media_active = rt.state.live.media.active;
                 let prev_media_playing = rt.state.live.media.playing;
                 let prev_art_key = rt.state.live.media.art_key.clone();
+                let prev_has_lyrics = rt.state.has_synced_lyrics();
                 if let Ok(snap) = rt.worker.snapshot.lock() {
                     let mut next = snap.clone();
                     // Preserve smooth drag feedback while user is actively dragging sliders
@@ -287,11 +288,33 @@ unsafe extern "system" fn wnd_proc(
                     }
                     rt.state.live = next;
                 }
+                if rt.state.live.media.art_key != prev_art_key {
+                    rt.state.media_pos_anchor = rt.state.live.media.position_secs;
+                    rt.state.media_pos_time = Instant::now();
+                    rt.state.media_last_raw_pos = rt.state.live.media.position_secs;
+                    rt.state.lyric_offset_secs = rt
+                        .state
+                        .lyric_offsets
+                        .get(&rt.state.live.media.art_key)
+                        .copied()
+                        .unwrap_or(0.0);
+                    rt.state.active_lyric_idx = None;
+                    rt.state.lyric_display_width = 160.0;
+                    rt.state.spring_lyric.set(0.0);
+                } else if rt.state.live.media.playing != prev_media_playing
+                    || (rt.state.live.media.position_secs - rt.state.current_playback_pos()).abs()
+                        > 0.55
+                {
+                    rt.state.media_pos_anchor = rt.state.live.media.position_secs;
+                    rt.state.media_pos_time = Instant::now();
+                    rt.state.media_last_raw_pos = rt.state.live.media.position_secs;
+                }
                 rt.state.dirty = true;
 
                 if rt.state.live.media.active != prev_media_active
                     || rt.state.live.media.playing != prev_media_playing
                     || rt.state.live.media.art_key != prev_art_key
+                    || rt.state.has_synced_lyrics() != prev_has_lyrics
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
                 {
@@ -354,7 +377,7 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 if let Some(drag) = rt.state.active_drag {
-                    handle_drag_move(rt, drag, dip_x);
+                    handle_drag_move(rt, drag, dip_x, dip_y);
                     return;
                 }
 
@@ -964,7 +987,7 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     ensure_anim_timer(rt);
 }
 
-unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32) {
+unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y: f32) {
     match drag {
         ActiveDrag::Frost => {
             if let Some(t) = AppState::slider_ratio(rt.state.frost_slider_rect, dip_x) {
@@ -976,7 +999,7 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32) {
             }
         }
         ActiveDrag::Volume => {
-            if let Some(t) = AppState::slider_ratio(rt.state.volume_slider_rect, dip_x) {
+            if let Some(t) = AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y) {
                 rt.state.live.audio.volume = t;
                 rt.state.live.audio.muted = false;
                 rt.state.dirty = true;
@@ -1000,7 +1023,7 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32) {
             }
         }
         ActiveDrag::Brightness => {
-            if let Some(t) = AppState::slider_ratio(rt.state.brightness_slider_rect, dip_x) {
+            if let Some(t) = AppState::vertical_slider_ratio(rt.state.brightness_slider_rect, dip_y) {
                 let pct = (t * 100.0).round() as u8;
                 rt.state.live.controls.brightness = Some(pct);
                 rt.state.dirty = true;
@@ -1057,22 +1080,22 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::FrostSlider => {
             rt.state.active_drag = Some(ActiveDrag::Frost);
             SetCapture(rt.hwnd);
-            handle_drag_move(rt, ActiveDrag::Frost, dip_x);
+            handle_drag_move(rt, ActiveDrag::Frost, dip_x, dip_y);
         }
         HitAction::VolumeSlider => {
             rt.state.active_drag = Some(ActiveDrag::Volume);
             SetCapture(rt.hwnd);
-            handle_drag_move(rt, ActiveDrag::Volume, dip_x);
+            handle_drag_move(rt, ActiveDrag::Volume, dip_x, dip_y);
         }
         HitAction::MicVolumeSlider => {
             rt.state.active_drag = Some(ActiveDrag::MicVolume);
             SetCapture(rt.hwnd);
-            handle_drag_move(rt, ActiveDrag::MicVolume, dip_x);
+            handle_drag_move(rt, ActiveDrag::MicVolume, dip_x, dip_y);
         }
         HitAction::BrightnessSlider => {
             rt.state.active_drag = Some(ActiveDrag::Brightness);
             SetCapture(rt.hwnd);
-            handle_drag_move(rt, ActiveDrag::Brightness, dip_x);
+            handle_drag_move(rt, ActiveDrag::Brightness, dip_x, dip_y);
         }
         HitAction::SelectAccent(color) => {
             rt.state.config.accent = color;
@@ -1223,6 +1246,27 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::MediaPrev => {
             let _ = rt.worker.tx.send(SystemCommand::MediaPrev);
+        }
+        HitAction::ToggleLyrics => {
+            rt.state.lyrics_mode = !rt.state.lyrics_mode;
+            rt.state.active_lyric_idx = None;
+            rt.state.spring_lyric.set(0.0);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::NudgeLyrics(dir) => {
+            rt.state.lyric_offset_secs =
+                (rt.state.lyric_offset_secs + dir as f64 * 0.5).clamp(-10.0, 10.0);
+            if !rt.state.live.media.art_key.is_empty() {
+                rt.state.lyric_offsets.insert(
+                    rt.state.live.media.art_key.clone(),
+                    rt.state.lyric_offset_secs,
+                );
+            }
+            rt.state.active_lyric_idx = None;
+            rt.state.spring_lyric.set(0.0);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::RequestPower(action) => {
             rt.state.pending_power = if rt.state.pending_power == Some(action) {

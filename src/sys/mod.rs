@@ -3,6 +3,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod controls;
 pub mod fullscreen;
+pub mod lyrics;
 pub mod media;
 pub mod power;
 pub mod shelf;

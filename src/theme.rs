@@ -180,7 +180,7 @@ pub mod metrics {
     pub const COMPACT_WIDTH: f32 = 152.0;
     pub const COMPACT_HEIGHT: f32 = 18.0;
     /// Compact Now Playing pill dimensions when active media is detected.
-    pub const COMPACT_MEDIA_WIDTH: f32 = 312.0;
+    pub const COMPACT_MEDIA_WIDTH: f32 = 344.0;
     pub const COMPACT_MEDIA_HEIGHT: f32 = 38.0;
     pub const NAV_BAR_HEIGHT: f32 = 48.0;
     /// Minimum expanded width so all 8 tabs + utility buttons always stay on one crisp line.

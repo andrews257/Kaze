@@ -27,10 +27,11 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_1_0, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_INTERSECT,
+    D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_1_0,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES,
@@ -40,8 +41,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
@@ -82,6 +83,7 @@ const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 pub struct GlassRenderer {
     #[allow(dead_code)]
     pub d2d_factory: ID2D1Factory,
+    pub dwrite_factory: IDWriteFactory,
     pub rt: ID2D1HwndRenderTarget,
 
     pub font_title: IDWriteTextFormat,
@@ -89,6 +91,7 @@ pub struct GlassRenderer {
     pub font_body: IDWriteTextFormat,
     pub font_label: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
+    pub font_micro: IDWriteTextFormat,
     pub font_mono: IDWriteTextFormat,
 
     set_wca: Option<SetWindowCompositionAttributeFn>,
@@ -252,6 +255,23 @@ impl GlassRenderer {
                 )
             })?;
 
+            let font_micro = create_text_format(
+                &dwrite_factory,
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                9.5,
+                true,
+            )
+            .or_else(|_| {
+                create_text_format(
+                    &dwrite_factory,
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    9.5,
+                    true,
+                )
+            })?;
+
             let font_mono = create_text_format(
                 &dwrite_factory,
                 w!("Consolas"),
@@ -305,12 +325,14 @@ impl GlassRenderer {
 
             Ok(Self {
                 d2d_factory,
+                dwrite_factory,
                 rt,
                 font_title,
                 font_big,
                 font_body,
                 font_label,
                 font_small,
+                font_micro,
                 font_mono,
                 set_wca,
                 cached_solid,
@@ -406,6 +428,13 @@ impl GlassRenderer {
         self.sync_album_art(&state.live.media);
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
+        }
+        if state.lyrics_mode && state.has_synced_lyrics() {
+            let line = state.active_lyric_text().1.to_string();
+            let measured = self.measure_text_width(&line, &self.font_label);
+            if (measured - state.lyric_display_width).abs() > 1.0 {
+                state.lyric_display_width = measured;
+            }
         }
 
         let (dst_x, dst_y, px_w, px_h) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
@@ -711,8 +740,102 @@ impl GlassRenderer {
         Ok(())
     }
 
+    /// Draws an elliptical radial glow clipped strictly inside a rounded rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rounded_radial_glow(
+        &self,
+        rect: RectF,
+        radius: f32,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        inner: D2D1_COLOR_F,
+        outer: D2D1_COLOR_F,
+    ) -> Result<()> {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: inner,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: outer,
+                },
+            ];
+            let collection = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F { x: cx, y: cy },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: rx.max(1.0),
+                radiusY: ry.max(1.0),
+            };
+            let brush: ID2D1RadialGradientBrush =
+                self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(rect),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr)?;
+            self.rt.FillGeometry(&geom, &brush, None);
+        }
+        Ok(())
+    }
+
     pub fn draw_sunken_field(&self, rect: RectF, radius: f32, tokens: &ThemeTokens) -> Result<()> {
         self.draw_rounded_card(rect, radius, tokens.surface_sunken, Some(tokens.surface_sunken_rim))
+    }
+
+    /// Fills the bottom `ratio` (`0.0..=1.0`) of a rounded pill cleanly clipped to its corners.
+    pub fn fill_vertical_pill_liquid(
+        &self,
+        rect: RectF,
+        radius: f32,
+        ratio: f32,
+        fill_top: D2D1_COLOR_F,
+        fill_bottom: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let r = ratio.clamp(0.0, 1.0);
+        if r <= 0.005 {
+            return Ok(());
+        }
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(rect),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let pill_geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr)?;
+            let fill_h = (rect.h * r).max(2.0);
+            let fill_rect = RectF::new(rect.x, rect.y + rect.h - fill_h, rect.w, fill_h);
+            let rect_geom = self.d2d_factory.CreateRectangleGeometry(&to_d2d_rect(fill_rect))?;
+
+            let combined = self.d2d_factory.CreatePathGeometry()?;
+            let sink = combined.Open()?;
+            pill_geom.CombineWithGeometry(
+                &rect_geom,
+                D2D1_COMBINE_MODE_INTERSECT,
+                None,
+                0.25,
+                &sink,
+            )?;
+            sink.Close()?;
+
+            let brush = self.vertical_gradient_brush(
+                fill_rect.y,
+                rect.y + rect.h,
+                fill_top,
+                fill_bottom,
+            )?;
+            self.rt.FillGeometry(&combined, &brush, None);
+        }
+        Ok(())
     }
 
     /// Draws an interactive glass card with smooth hover & click-press micro-animation.
@@ -1068,6 +1191,27 @@ impl GlassRenderer {
             }
         }
         Ok(())
+    }
+
+    pub fn measure_text_width(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, format, 1200.0, 40.0)
+            else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.width.ceil()
+            } else {
+                0.0
+            }
+        }
     }
 
     pub fn draw_text(

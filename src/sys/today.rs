@@ -302,7 +302,7 @@ const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
 const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
 const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000;
 
-fn http_get_string(url: &str, secure: bool) -> Option<String> {
+pub(crate) fn http_get_string(url: &str, secure: bool) -> Option<String> {
     let wide_url: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let hmod = LoadLibraryW(w!("wininet.dll")).ok()?;
@@ -337,7 +337,7 @@ fn http_get_string(url: &str, secure: bool) -> Option<String> {
                 break;
             }
             out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > 256 * 1024 {
+            if out.len() > 2 * 1024 * 1024 {
                 break;
             }
         }

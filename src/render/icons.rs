@@ -1000,3 +1000,56 @@ pub fn draw_weather(
     }
     Ok(())
 }
+
+pub fn draw_lyrics(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        for (dy, x1) in [(-3.4f32, 4.4f32), (0.0, 2.2), (3.4, 3.6)] {
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 4.4,
+                    y: cy + dy,
+                },
+                D2D_POINT_2F {
+                    x: cx + x1,
+                    y: cy + dy,
+                },
+                &brush,
+                1.5,
+                Some(&renderer.round_stroke),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Draws a geometrically centered `-` or `+` symbol around `(cx, cy)`.
+pub fn draw_plus_minus(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    is_plus: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let r = 3.0;
+        renderer.rt.DrawLine(
+            D2D_POINT_2F { x: cx - r, y: cy },
+            D2D_POINT_2F { x: cx + r, y: cy },
+            &brush,
+            1.35,
+            Some(&renderer.round_stroke),
+        );
+        if is_plus {
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx, y: cy - r },
+                D2D_POINT_2F { x: cx, y: cy + r },
+                &brush,
+                1.35,
+                Some(&renderer.round_stroke),
+            );
+        }
+    }
+    Ok(())
+}
