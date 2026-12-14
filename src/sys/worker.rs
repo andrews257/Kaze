@@ -1,0 +1,745 @@
+use crate::sys::apps::{AppItem, AppsCatalog};
+use crate::sys::audio::{
+    read_audio_state, set_default_audio_device, set_master_volume, set_mic_volume, toggle_mic_mute,
+    toggle_mute, AudioState,
+};
+use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
+use crate::sys::controls::{
+    connect_wifi_network, read_controls_snapshot, scan_bluetooth_devices, scan_wifi_networks,
+    set_brightness, set_keep_awake, toggle_bluetooth_device, toggle_dark_mode, toggle_night_light,
+    toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
+};
+use crate::sys::media::{MediaController, MediaState};
+use crate::sys::power::{execute_power_action, read_power_status, PowerAction, PowerStatusInfo};
+use crate::sys::shelf::{pick_shelf_files_dialog, ShelfItem, ShelfStore};
+use crate::sys::stats::{SpeedTestHandle, SpeedTestPhase, StatsCollector, StatsSnapshot, StatsSort};
+use crate::sys::today::{fetch_live_weather, TodaySnapshot, TodayStore, WeatherInfo};
+use crate::sys::wallpaper::{pick_folder_dialog, WallpaperCatalog, WallpaperItem};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::Devices::Radios::RadioKind;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::core::w;
+
+pub const WM_SYSTEM_UPDATE: u32 = WM_APP + 2;
+
+#[derive(Debug, Clone)]
+pub enum SystemCommand {
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    SetVolume(f32),
+    ToggleMute,
+    SetMicVolume(f32),
+    ToggleMicMute,
+    RefreshAudioDevices,
+    SetDefaultAudioOutput(String),
+    SetDefaultAudioInput(String),
+    OpenSoundSettings,
+    ToggleWifi,
+    ToggleBluetooth,
+    ToggleNightLight,
+    ToggleDarkMode,
+    ToggleKeepAwake,
+    SetBrightness(u8),
+    ScanWifi(bool),
+    ConnectWifi { profile: String, has_profile: bool },
+    ScanBluetooth(bool),
+    ToggleBluetoothDevice { address: u64, paired: bool, connected: bool },
+    ExecutePower(PowerAction),
+    SetStatsSort(StatsSort),
+    ToggleSpeedTest,
+    CaptureClipboard,
+    CopyClip(u64),
+    TogglePinClip(u64),
+    DeleteClip(u64),
+    ClearUnpinnedClips,
+    AddTodo(String),
+    ToggleTodo(u64),
+    DeleteTodo(u64),
+    ClearDoneTodos,
+    ToggleTempUnit,
+    RefreshWeather,
+    RefreshApps,
+    LaunchApp(u64),
+    RefreshWallpapers,
+    SetWallpaper(u64),
+    PickWallpaperFolder,
+    SetWallpaperFolder(String),
+    AddShelfPaths(Vec<String>),
+    RemoveShelfItem(u64),
+    ClearShelf,
+    PickShelfFiles,
+    RefreshNow,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveSnapshot {
+    pub media: MediaState,
+    pub audio: AudioState,
+    pub controls: ControlsSnapshot,
+    pub power: PowerStatusInfo,
+    pub stats: StatsSnapshot,
+    pub clipboard: Vec<ClipboardEntry>,
+    pub today: TodaySnapshot,
+    pub apps: Vec<AppItem>,
+    pub wallpapers: Vec<WallpaperItem>,
+    pub shelf: Vec<ShelfItem>,
+    pub wifi_networks: Vec<WifiNetwork>,
+    pub bt_devices: Vec<BluetoothDeviceItem>,
+    pub picker_scanning: bool,
+}
+
+pub struct SystemWorker {
+    pub snapshot: Arc<Mutex<LiveSnapshot>>,
+    pub tx: mpsc::Sender<SystemCommand>,
+    pub active_ui: Arc<AtomicBool>,
+    pub stats_active: Arc<AtomicBool>,
+    pub apps_active: Arc<AtomicBool>,
+    pub wallpaper_active: Arc<AtomicBool>,
+}
+
+impl SystemWorker {
+    pub fn start(hwnd: HWND) -> Self {
+        let snapshot = Arc::new(Mutex::new(LiveSnapshot::default()));
+        let (tx, rx) = mpsc::channel::<SystemCommand>();
+        let active_ui = Arc::new(AtomicBool::new(false));
+        let stats_active = Arc::new(AtomicBool::new(false));
+        let apps_active = Arc::new(AtomicBool::new(false));
+        let wallpaper_active = Arc::new(AtomicBool::new(false));
+
+        let snap_clone = Arc::clone(&snapshot);
+        let active_clone = Arc::clone(&active_ui);
+        let stats_clone = Arc::clone(&stats_active);
+        let apps_clone = Arc::clone(&apps_active);
+        let wp_clone = Arc::clone(&wallpaper_active);
+        let cmd_tx_for_thread = tx.clone();
+        let hwnd_raw = hwnd.0 as isize;
+
+        thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+            let mut media_ctrl = MediaController::new();
+            let mut stats_collector = StatsCollector::new();
+            let speed_test = SpeedTestHandle::new();
+            let mut clip_store = ClipboardStore::load();
+            let mut today_store = TodayStore::load();
+            let mut apps_catalog = AppsCatalog::new();
+            apps_catalog.scan_start_menu();
+            let mut wp_catalog = WallpaperCatalog::new();
+            wp_catalog.scan();
+            let mut shelf_store = ShelfStore::load();
+            let weather_slot: Arc<Mutex<Option<Result<WeatherInfo, String>>>> =
+                Arc::new(Mutex::new(None));
+            let weather_inflight = Arc::new(AtomicBool::new(false));
+
+            if let Ok(mut g) = snap_clone.lock() {
+                g.clipboard = clip_store.snapshot_entries();
+                g.today = today_store.snapshot();
+                g.apps = apps_catalog.items.clone();
+                g.wallpapers = wp_catalog.items.clone();
+                g.shelf = shelf_store.items.clone();
+            }
+
+            // Trigger an initial background weather refresh shortly after boot
+            spawn_weather_fetch(&weather_slot, &weather_inflight, &mut today_store);
+            let mut last_weather_fetch = Instant::now();
+            let mut stats_sort = StatsSort::Ram;
+            let mut keep_awake = false;
+            let mut last_slow_poll = Instant::now() - Duration::from_secs(10);
+            let mut last_stats_poll = Instant::now() - Duration::from_secs(10);
+            let mut last_controls = ControlsSnapshot::default();
+            let mut last_power = PowerStatusInfo::default();
+            let mut last_stats = StatsSnapshot::default();
+            let mut last_media_key = String::new();
+            let mut last_had_art = false;
+            let mut last_playing = false;
+            let mut last_active = false;
+            let mut last_vol = -1.0f32;
+            let mut last_muted = false;
+            let mut last_mic_vol = -1.0f32;
+            let mut last_mic_muted = false;
+            let mut last_dev_name = String::new();
+            let mut last_mic_name = String::new();
+            let mut last_pos_sec = -1i64;
+            let mut was_stats_open = false;
+            let mut prev_speed_running = false;
+            let mut last_speed_phase = SpeedTestPhase::Idle;
+
+            loop {
+                let is_ui_open = active_clone.load(Ordering::Relaxed);
+                let is_stats_open = stats_clone.load(Ordering::Relaxed);
+                let is_apps_open = apps_clone.load(Ordering::Relaxed);
+                let is_wp_open = wp_clone.load(Ordering::Relaxed);
+                let speed_running = speed_test.is_running();
+                let timeout = if is_ui_open || last_playing || speed_running {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_millis(320)
+                };
+
+                let mut force_refresh = false;
+                match rx.recv_timeout(timeout) {
+                    Ok(cmd) => {
+                        Self::handle_cmd(
+                            cmd,
+                            &mut media_ctrl,
+                            &mut keep_awake,
+                            &mut last_controls,
+                            &mut stats_sort,
+                            &speed_test,
+                            &mut clip_store,
+                            &mut today_store,
+                            &mut apps_catalog,
+                            &mut wp_catalog,
+                            &mut shelf_store,
+                            &cmd_tx_for_thread,
+                            &weather_slot,
+                            &weather_inflight,
+                            &mut last_weather_fetch,
+                            &snap_clone,
+                        );
+                        while let Ok(extra) = rx.try_recv() {
+                            Self::handle_cmd(
+                                extra,
+                                &mut media_ctrl,
+                                &mut keep_awake,
+                                &mut last_controls,
+                                &mut stats_sort,
+                                &speed_test,
+                                &mut clip_store,
+                                &mut today_store,
+                                &mut apps_catalog,
+                                &mut wp_catalog,
+                                &mut shelf_store,
+                                &cmd_tx_for_thread,
+                                &weather_slot,
+                                &weather_inflight,
+                                &mut last_weather_fetch,
+                                &snap_clone,
+                            );
+                        }
+                        force_refresh = true;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+
+                let media = media_ctrl.poll();
+                let do_slow = force_refresh
+                    || (last_slow_poll.elapsed() >= Duration::from_millis(1800)
+                        && (is_ui_open || last_slow_poll.elapsed() >= Duration::from_secs(5)));
+
+                let mut audio = read_audio_state(do_slow);
+
+                if do_slow {
+                    last_controls = read_controls_snapshot(keep_awake);
+                    last_power = read_power_status();
+                    last_slow_poll = Instant::now();
+                }
+
+                let mut do_stats = false;
+                if is_stats_open {
+                    if !was_stats_open {
+                        // Seed fresh baseline immediately so RAM/GPU/TopApps render on frame 0
+                        // and live CPU % updates cleanly ~200 ms later.
+                        stats_collector.reset_baseline();
+                        last_stats = stats_collector.poll(true, stats_sort);
+                        last_stats_poll = Instant::now() - Duration::from_millis(750);
+                        do_stats = true;
+                    } else if force_refresh || last_stats_poll.elapsed() >= Duration::from_millis(950) {
+                        last_stats = stats_collector.poll(true, stats_sort);
+                        last_stats_poll = Instant::now();
+                        do_stats = true;
+                    }
+                }
+                was_stats_open = is_stats_open;
+
+                let mut speed_changed = false;
+                if let Ok(sp) = speed_test.state.lock() {
+                    if sp.running != prev_speed_running || sp.phase != last_speed_phase || sp.running {
+                        speed_changed = true;
+                    }
+                    prev_speed_running = sp.running;
+                    last_speed_phase = sp.phase.clone();
+                    last_stats.speed = sp.clone();
+                }
+
+                let clip_captured = clip_store.capture_from_system();
+                if clip_captured {
+                    if let Ok(mut guard) = snap_clone.lock() {
+                        guard.clipboard = clip_store.snapshot_entries();
+                    }
+                }
+
+                // Collect background weather result if ready, or auto-refresh every 30 min
+                let mut weather_updated = false;
+                if let Ok(mut slot) = weather_slot.lock() {
+                    if let Some(res) = slot.take() {
+                        match res {
+                            Ok(w) => {
+                                today_store.weather = w;
+                                today_store.save();
+                            }
+                            Err(err) => {
+                                today_store.weather.loading = false;
+                                today_store.weather.error = Some(err);
+                            }
+                        }
+                        weather_updated = true;
+                    }
+                }
+                if last_weather_fetch.elapsed() >= Duration::from_secs(1800) {
+                    spawn_weather_fetch(&weather_slot, &weather_inflight, &mut today_store);
+                    last_weather_fetch = Instant::now();
+                    weather_updated = true;
+                }
+                if weather_updated {
+                    if let Ok(mut guard) = snap_clone.lock() {
+                        guard.today = today_store.snapshot();
+                    }
+                }
+
+                let apps_icons_updated = if is_apps_open && apps_catalog.has_pending_icons() {
+                    let extracted = apps_catalog.extract_next_batch(8);
+                    if extracted {
+                        if let Ok(mut guard) = snap_clone.lock() {
+                            guard.apps = apps_catalog.items.clone();
+                        }
+                    }
+                    extracted
+                } else {
+                    false
+                };
+
+                let wp_thumbs_updated = if is_wp_open && wp_catalog.has_pending_thumbs() {
+                    let extracted = wp_catalog.extract_next_batch(4);
+                    if extracted {
+                        if let Ok(mut guard) = snap_clone.lock() {
+                            guard.wallpapers = wp_catalog.items.clone();
+                        }
+                    }
+                    extracted
+                } else {
+                    false
+                };
+
+                let has_art = media.art.is_some();
+                let pos_sec = media.position_secs.floor() as i64;
+                let changed = force_refresh
+                    || do_stats
+                    || clip_captured
+                    || weather_updated
+                    || apps_icons_updated
+                    || wp_thumbs_updated
+                    || speed_running
+                    || speed_changed
+                    || media.active != last_active
+                    || media.playing != last_playing
+                    || media.art_key != last_media_key
+                    || has_art != last_had_art
+                    || pos_sec != last_pos_sec
+                    || (audio.volume - last_vol).abs() > 0.005
+                    || audio.muted != last_muted
+                    || (audio.mic_volume - last_mic_vol).abs() > 0.005
+                    || audio.mic_muted != last_mic_muted
+                    || audio.device_name != last_dev_name
+                    || audio.mic_device_name != last_mic_name
+                    || (is_ui_open && audio.mic_available && audio.mic_peak > 0.02)
+                    || (media.playing && (is_ui_open || media.active));
+
+                last_active = media.active;
+                last_playing = media.playing;
+                last_media_key = media.art_key.clone();
+                last_had_art = has_art;
+                last_pos_sec = pos_sec;
+                last_vol = audio.volume;
+                last_muted = audio.muted;
+                last_mic_vol = audio.mic_volume;
+                last_mic_muted = audio.mic_muted;
+                last_dev_name = audio.device_name.clone();
+                last_mic_name = audio.mic_device_name.clone();
+
+                if let Ok(mut guard) = snap_clone.lock() {
+                    if !do_slow {
+                        audio.outputs = std::mem::take(&mut guard.audio.outputs);
+                        audio.inputs = std::mem::take(&mut guard.audio.inputs);
+                    }
+                    guard.media = media;
+                    guard.audio = audio;
+                    guard.controls = last_controls.clone();
+                    guard.power = last_power.clone();
+                    guard.stats = last_stats.clone();
+                }
+
+                if changed {
+                    let target = HWND(hwnd_raw as *mut _);
+                    let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                }
+            }
+
+            set_keep_awake(false);
+            CoUninitialize();
+        });
+
+        Self {
+            snapshot,
+            tx,
+            active_ui,
+            stats_active,
+            apps_active,
+            wallpaper_active,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_cmd(
+        cmd: SystemCommand,
+        media: &mut MediaController,
+        keep_awake: &mut bool,
+        controls: &mut ControlsSnapshot,
+        stats_sort: &mut StatsSort,
+        speed_test: &SpeedTestHandle,
+        clip_store: &mut ClipboardStore,
+        today_store: &mut TodayStore,
+        apps_catalog: &mut AppsCatalog,
+        wp_catalog: &mut WallpaperCatalog,
+        shelf_store: &mut ShelfStore,
+        self_tx: &mpsc::Sender<SystemCommand>,
+        weather_slot: &Arc<Mutex<Option<Result<WeatherInfo, String>>>>,
+        weather_inflight: &Arc<AtomicBool>,
+        last_weather_fetch: &mut Instant,
+        snap: &Arc<Mutex<LiveSnapshot>>,
+    ) {
+        match cmd {
+            SystemCommand::MediaPlayPause => media.toggle_play_pause(),
+            SystemCommand::MediaNext => media.next_track(),
+            SystemCommand::MediaPrev => media.previous_track(),
+            SystemCommand::SetVolume(v) => {
+                set_master_volume(v);
+                if let Ok(mut g) = snap.lock() {
+                    g.audio.volume = v.clamp(0.0, 1.0);
+                    g.audio.muted = false;
+                }
+            }
+            SystemCommand::ToggleMute => {
+                if let Some(m) = toggle_mute() {
+                    if let Ok(mut g) = snap.lock() {
+                        g.audio.muted = m;
+                    }
+                }
+            }
+            SystemCommand::SetMicVolume(v) => {
+                set_mic_volume(v);
+                if let Ok(mut g) = snap.lock() {
+                    g.audio.mic_volume = v.clamp(0.0, 1.0);
+                    g.audio.mic_muted = false;
+                }
+            }
+            SystemCommand::ToggleMicMute => {
+                if let Some(m) = toggle_mic_mute() {
+                    if let Ok(mut g) = snap.lock() {
+                        g.audio.mic_muted = m;
+                    }
+                }
+            }
+            SystemCommand::RefreshAudioDevices => {
+                let audio = read_audio_state(true);
+                if let Ok(mut g) = snap.lock() {
+                    g.audio = audio;
+                    g.picker_scanning = false;
+                }
+            }
+            SystemCommand::SetDefaultAudioOutput(id) => {
+                let _ = set_default_audio_device(&id);
+                let audio = read_audio_state(true);
+                if let Ok(mut g) = snap.lock() {
+                    g.audio = audio;
+                }
+            }
+            SystemCommand::SetDefaultAudioInput(id) => {
+                let _ = set_default_audio_device(&id);
+                let audio = read_audio_state(true);
+                if let Ok(mut g) = snap.lock() {
+                    g.audio = audio;
+                }
+            }
+            SystemCommand::OpenSoundSettings => unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-settings:sound"),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            },
+            SystemCommand::ToggleWifi => {
+                if let Some(on) = toggle_radio(RadioKind::WiFi) {
+                    controls.wifi_on = Some(on);
+                    if let Ok(mut g) = snap.lock() {
+                        g.wifi_networks = if on {
+                            scan_wifi_networks(true)
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                }
+            }
+            SystemCommand::ToggleBluetooth => {
+                if let Some(on) = toggle_radio(RadioKind::Bluetooth) {
+                    controls.bluetooth_on = Some(on);
+                    if let Ok(mut g) = snap.lock() {
+                        g.bt_devices = if on {
+                            scan_bluetooth_devices(false)
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                }
+            }
+            SystemCommand::ToggleNightLight => {
+                controls.night_light_on = toggle_night_light();
+            }
+            SystemCommand::ToggleDarkMode => {
+                controls.dark_mode_on = toggle_dark_mode();
+            }
+            SystemCommand::ToggleKeepAwake => {
+                *keep_awake = !*keep_awake;
+                set_keep_awake(*keep_awake);
+                controls.keep_awake_on = *keep_awake;
+            }
+            SystemCommand::SetBrightness(b) => {
+                set_brightness(b);
+                controls.brightness = Some(b.min(100));
+            }
+            SystemCommand::ScanWifi(rescan) => {
+                let nets = scan_wifi_networks(rescan);
+                if let Ok(mut g) = snap.lock() {
+                    g.wifi_networks = nets;
+                    g.picker_scanning = false;
+                }
+            }
+            SystemCommand::ConnectWifi {
+                profile,
+                has_profile,
+            } => {
+                connect_wifi_network(&profile, has_profile);
+                std::thread::sleep(Duration::from_millis(250));
+                let nets = scan_wifi_networks(false);
+                if let Ok(mut g) = snap.lock() {
+                    g.wifi_networks = nets;
+                }
+            }
+            SystemCommand::ScanBluetooth(inquiry) => {
+                let devs = scan_bluetooth_devices(inquiry);
+                if let Ok(mut g) = snap.lock() {
+                    g.bt_devices = devs;
+                    g.picker_scanning = false;
+                }
+            }
+            SystemCommand::ToggleBluetoothDevice {
+                address,
+                paired,
+                connected,
+            } => {
+                toggle_bluetooth_device(address, paired, connected);
+                std::thread::sleep(Duration::from_millis(250));
+                let devs = scan_bluetooth_devices(false);
+                if let Ok(mut g) = snap.lock() {
+                    g.bt_devices = devs;
+                }
+            }
+            SystemCommand::ExecutePower(action) => {
+                // Brief yield so the collapse frame renders cleanly before Lock/Sleep
+                std::thread::sleep(Duration::from_millis(80));
+                execute_power_action(action);
+            }
+            SystemCommand::SetStatsSort(sort) => {
+                *stats_sort = sort;
+            }
+            SystemCommand::ToggleSpeedTest => {
+                if speed_test.is_running() {
+                    speed_test.stop();
+                } else {
+                    speed_test.start();
+                }
+            }
+            SystemCommand::CaptureClipboard => {
+                if clip_store.capture_from_system() {
+                    if let Ok(mut g) = snap.lock() {
+                        g.clipboard = clip_store.snapshot_entries();
+                    }
+                }
+            }
+            SystemCommand::CopyClip(id) => {
+                if clip_store.copy_to_system(id) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.clipboard = clip_store.snapshot_entries();
+                    }
+                }
+            }
+            SystemCommand::TogglePinClip(id) => {
+                if clip_store.toggle_pin(id) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.clipboard = clip_store.snapshot_entries();
+                    }
+                }
+            }
+            SystemCommand::DeleteClip(id) => {
+                if clip_store.delete_entry(id) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.clipboard = clip_store.snapshot_entries();
+                    }
+                }
+            }
+            SystemCommand::ClearUnpinnedClips => {
+                clip_store.clear_unpinned();
+                if let Ok(mut g) = snap.lock() {
+                    g.clipboard = clip_store.snapshot_entries();
+                }
+            }
+            SystemCommand::AddTodo(text) => {
+                today_store.add_todo(text);
+                if let Ok(mut g) = snap.lock() {
+                    g.today = today_store.snapshot();
+                }
+            }
+            SystemCommand::ToggleTodo(id) => {
+                today_store.toggle_todo(id);
+                if let Ok(mut g) = snap.lock() {
+                    g.today = today_store.snapshot();
+                }
+            }
+            SystemCommand::DeleteTodo(id) => {
+                today_store.delete_todo(id);
+                if let Ok(mut g) = snap.lock() {
+                    g.today = today_store.snapshot();
+                }
+            }
+            SystemCommand::ClearDoneTodos => {
+                today_store.clear_done();
+                if let Ok(mut g) = snap.lock() {
+                    g.today = today_store.snapshot();
+                }
+            }
+            SystemCommand::ToggleTempUnit => {
+                today_store.toggle_unit();
+                if let Ok(mut g) = snap.lock() {
+                    g.today = today_store.snapshot();
+                }
+            }
+            SystemCommand::RefreshWeather => {
+                spawn_weather_fetch(weather_slot, weather_inflight, today_store);
+                *last_weather_fetch = Instant::now();
+                if let Ok(mut g) = snap.lock() {
+                    g.today = today_store.snapshot();
+                }
+            }
+            SystemCommand::RefreshApps => {
+                apps_catalog.scan_start_menu();
+                let _ = apps_catalog.extract_next_batch(16);
+                if let Ok(mut g) = snap.lock() {
+                    g.apps = apps_catalog.items.clone();
+                }
+            }
+            SystemCommand::LaunchApp(id) => {
+                apps_catalog.launch(id);
+            }
+            SystemCommand::RefreshWallpapers => {
+                wp_catalog.scan();
+                let _ = wp_catalog.extract_next_batch(6);
+                if let Ok(mut g) = snap.lock() {
+                    g.wallpapers = wp_catalog.items.clone();
+                }
+            }
+            SystemCommand::SetWallpaper(id) => {
+                if wp_catalog.set_wallpaper(id) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.wallpapers = wp_catalog.items.clone();
+                    }
+                }
+            }
+            SystemCommand::PickWallpaperFolder => {
+                let tx_c = self_tx.clone();
+                thread::spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    if let Some(folder) = pick_folder_dialog() {
+                        let _ = tx_c.send(SystemCommand::SetWallpaperFolder(folder));
+                    }
+                    CoUninitialize();
+                });
+            }
+            SystemCommand::SetWallpaperFolder(folder) => {
+                wp_catalog.set_custom_folder(folder);
+                let _ = wp_catalog.extract_next_batch(6);
+                if let Ok(mut g) = snap.lock() {
+                    g.wallpapers = wp_catalog.items.clone();
+                }
+            }
+            SystemCommand::AddShelfPaths(paths) => {
+                if shelf_store.add_paths(paths, true) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.shelf = shelf_store.items.clone();
+                    }
+                }
+            }
+            SystemCommand::RemoveShelfItem(id) => {
+                if shelf_store.remove(id) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.shelf = shelf_store.items.clone();
+                    }
+                }
+            }
+            SystemCommand::ClearShelf => {
+                shelf_store.clear();
+                if let Ok(mut g) = snap.lock() {
+                    g.shelf = shelf_store.items.clone();
+                }
+            }
+            SystemCommand::PickShelfFiles => {
+                let tx_c = self_tx.clone();
+                thread::spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    let files = pick_shelf_files_dialog();
+                    if !files.is_empty() {
+                        let _ = tx_c.send(SystemCommand::AddShelfPaths(files));
+                    }
+                    CoUninitialize();
+                });
+            }
+            SystemCommand::RefreshNow => {}
+        }
+    }
+}
+
+fn spawn_weather_fetch(
+    slot: &Arc<Mutex<Option<Result<WeatherInfo, String>>>>,
+    inflight: &Arc<AtomicBool>,
+    today_store: &mut TodayStore,
+) {
+    if inflight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    today_store.weather.loading = true;
+    today_store.weather.error = None;
+    let slot_c = Arc::clone(slot);
+    let inflight_c = Arc::clone(inflight);
+    thread::spawn(move || {
+        let res = fetch_live_weather();
+        if let Ok(mut guard) = slot_c.lock() {
+            *guard = Some(res);
+        }
+        inflight_c.store(false, Ordering::SeqCst);
+    });
+}

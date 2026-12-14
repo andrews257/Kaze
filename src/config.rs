@@ -1,0 +1,146 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+/// Controls when the Athena notch/pill is visible on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisibilityMode {
+    /// Always visible on desktop and windowed apps; hides when a fullscreen app/game is active
+    /// and slides back down when the cursor touches the top screen edge.
+    SmartFullscreenHide,
+    /// Always visible on top of all windows, including fullscreen apps.
+    AlwaysVisible,
+    /// Always hidden until the cursor touches the top screen edge.
+    AutoHideTopHover,
+}
+
+impl VisibilityMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmartFullscreenHide => "Smart (hide in fullscreen)",
+            Self::AlwaysVisible => "Always visible",
+            Self::AutoHideTopHover => "Auto-hide (top-edge hover)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SmartFullscreenHide => {
+                "Stays on top normally; tucks away in fullscreen games or browsers and peeks on top-edge hover."
+            }
+            Self::AlwaysVisible => "Remains pinned at the top edge even over fullscreen apps.",
+            Self::AutoHideTopHover => "Hidden by default; slides down whenever your cursor meets the top edge.",
+        }
+    }
+}
+
+/// Top attachment posture of Athena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Posture {
+    /// Flush against the top screen edge (y = 0) with rounded bottom corners.
+    Notch,
+    /// Floating slightly below the top edge with rounded corners on all four sides.
+    FloatingPill,
+}
+
+impl Posture {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Notch => "Top Notch",
+            Self::FloatingPill => "Floating Pill",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+
+    pub fn from_hex(input: &str) -> Option<Self> {
+        let s = input.trim().trim_start_matches('#');
+        if s.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        Some(Self { r, g, b })
+    }
+}
+
+/// Curated accent presets so users can express their own style immediately.
+pub const ACCENT_PRESETS: [(&str, RgbColor); 7] = [
+    ("Sage Mint", RgbColor::new(0x5C, 0xE0, 0xA8)),
+    ("Glacier Cyan", RgbColor::new(0x4D, 0xC8, 0xF0)),
+    ("Warm Amber", RgbColor::new(0xF4, 0xB3, 0x5E)),
+    ("Coral Rose", RgbColor::new(0xF2, 0x72, 0x7D)),
+    ("Cobalt", RgbColor::new(0x5E, 0x9C, 0xFF)),
+    ("Violet Dusk", RgbColor::new(0xA6, 0x85, 0xF7)),
+    ("Silver", RgbColor::new(0xD8, 0xDE, 0xE9)),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub visibility_mode: VisibilityMode,
+    pub posture: Posture,
+    /// Controls frosted glass density over live background blur (0.0 = very clear glass, 1.0 = deep smoked frost).
+    pub glass_frost: f32,
+    pub accent: RgbColor,
+    /// Horizontal width of the top-edge hover zone (in DIPs) when hidden.
+    pub hover_trigger_width: f32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            visibility_mode: VisibilityMode::SmartFullscreenHide,
+            posture: Posture::Notch,
+            glass_frost: 0.28,
+            accent: ACCENT_PRESETS[0].1,
+            hover_trigger_width: 340.0,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Athena").join("config.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        cfg.glass_frost = cfg.glass_frost.clamp(0.0, 1.0);
+        cfg
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+}

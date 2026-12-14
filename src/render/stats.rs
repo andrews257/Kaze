@@ -1,0 +1,579 @@
+use crate::render::{GlassRenderer, TextAlign};
+use crate::state::{AppState, HitAction, HitRegion, RectF};
+use crate::sys::stats::{SpeedTestPhase, StatsSort};
+use crate::theme::{rgba, ThemeTokens};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+};
+use windows::core::Result;
+
+/// Renders Section 4's Stats tab: Live CPU, GPU, RAM gauges, Top Apps, and On-Demand Speed Test.
+pub fn draw_stats_tab(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    content: RectF,
+) -> Result<()> {
+    let gap = 10.0;
+
+    // 1. Top Row: 3 Live Ring Gauge Cards (CPU, GPU, RAM)
+    let gauge_h = 92.0;
+    let gauge_w = (content.w - gap * 2.0) / 3.0;
+
+    let cpu_pct = state.live.stats.cpu_pct;
+    let cpu_sub = format!("{} logical cores", state.live.stats.logical_cores.max(1));
+    draw_gauge_card(
+        renderer,
+        tokens,
+        RectF::new(content.x, content.y, gauge_w, gauge_h),
+        "CPU",
+        &cpu_sub,
+        if cpu_pct > 85.0 { "High load" } else { "Processor" },
+        Some(cpu_pct),
+    )?;
+
+    let (gpu_val, gpu_sub, gpu_foot) = match state.live.stats.gpu_pct {
+        Some(g) => (
+            Some(g),
+            if g > 80.0 { "Heavy 3D/Compute" } else { "Hardware engine" },
+            "Active",
+        ),
+        None => (None, "Unavailable", "No PDH data"),
+    };
+    draw_gauge_card(
+        renderer,
+        tokens,
+        RectF::new(content.x + gauge_w + gap, content.y, gauge_w, gauge_h),
+        "GPU",
+        gpu_sub,
+        gpu_foot,
+        gpu_val,
+    )?;
+
+    let ram_pct = state.live.stats.ram_pct;
+    let ram_sub = if state.live.stats.ram_total_gb > 0.1 {
+        format!(
+            "{:.1} / {:.0} GB",
+            state.live.stats.ram_used_gb, state.live.stats.ram_total_gb
+        )
+    } else {
+        "System memory".to_string()
+    };
+    let ram_free = (state.live.stats.ram_total_gb - state.live.stats.ram_used_gb).max(0.0);
+    let ram_foot = if state.live.stats.ram_total_gb > 0.1 {
+        format!("{:.1} GB free", ram_free)
+    } else {
+        "Physical RAM".to_string()
+    };
+    draw_gauge_card(
+        renderer,
+        tokens,
+        RectF::new(content.x + (gauge_w + gap) * 2.0, content.y, gauge_w, gauge_h),
+        "RAM",
+        &ram_sub,
+        &ram_foot,
+        Some(ram_pct),
+    )?;
+
+    // 2. Bottom Row: Top Apps (left 58%) + Speed Test (right 42%)
+    let bot_y = content.y + gauge_h + 10.0;
+    let bot_h = (content.y + content.h - bot_y).max(160.0);
+    let apps_w = ((content.w - gap) * 0.58).round();
+    let speed_w = content.w - gap - apps_w;
+
+    let apps_card = RectF::new(content.x, bot_y, apps_w, bot_h);
+    draw_top_apps_card(renderer, state, tokens, apps_card)?;
+
+    let speed_card = RectF::new(content.x + apps_w + gap, bot_y, speed_w, bot_h);
+    draw_speed_test_card(renderer, state, tokens, speed_card)?;
+
+    Ok(())
+}
+
+fn draw_gauge_card(
+    renderer: &GlassRenderer,
+    tokens: &ThemeTokens,
+    card: RectF,
+    title: &str,
+    sub: &str,
+    foot: &str,
+    pct: Option<f32>,
+) -> Result<()> {
+    renderer.draw_glass_card(
+        card,
+        13.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    let ring_cx = card.x + 42.0;
+    let ring_cy = card.y + card.h * 0.5;
+    let ring_r = 26.0;
+    let val = pct.unwrap_or(0.0).clamp(0.0, 100.0);
+    let ring_color = if pct.is_none() {
+        tokens.text_muted
+    } else if val >= 88.0 {
+        tokens.danger
+    } else {
+        tokens.accent
+    };
+
+    draw_ring_gauge(
+        renderer,
+        ring_cx,
+        ring_cy,
+        ring_r,
+        if pct.is_some() { val / 100.0 } else { 0.0 },
+        tokens.nav_pill_hover,
+        ring_color,
+    )?;
+
+    let center_label = match pct {
+        Some(v) => format!("{}%", v.round() as i32),
+        None => "--".to_string(),
+    };
+    renderer.draw_text(
+        &center_label,
+        &renderer.font_mono,
+        RectF::new(ring_cx - 24.0, ring_cy - 10.0, 48.0, 20.0),
+        tokens.text_primary,
+        TextAlign::Center,
+    )?;
+
+    let text_x = card.x + 80.0;
+    let text_w = (card.x + card.w - 12.0 - text_x).max(60.0);
+    renderer.draw_text(
+        title,
+        &renderer.font_title,
+        RectF::new(text_x, card.y + 15.0, text_w, 20.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        sub,
+        &renderer.font_small,
+        RectF::new(text_x, card.y + 37.0, text_w, 16.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        foot,
+        &renderer.font_small,
+        RectF::new(text_x, card.y + 56.0, text_w, 16.0),
+        if pct.is_some() && val >= 88.0 {
+            tokens.danger
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::LeftCenter,
+    )?;
+
+    Ok(())
+}
+
+fn draw_ring_gauge(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    ratio: f32,
+    track_color: D2D1_COLOR_F,
+    fill_color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let track_brush = renderer.solid_brush(track_color)?;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &track_brush,
+            5.0,
+            None,
+        );
+
+        let r = ratio.clamp(0.0, 1.0);
+        if r <= 0.005 {
+            return Ok(());
+        }
+
+        let fill_brush = renderer.solid_brush(fill_color)?;
+        if r >= 0.995 {
+            renderer.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &fill_brush,
+                5.0,
+                None,
+            );
+            return Ok(());
+        }
+
+        let angle = r * std::f32::consts::TAU;
+        let start = D2D_POINT_2F {
+            x: cx,
+            y: cy - radius,
+        };
+        let end = D2D_POINT_2F {
+            x: cx + radius * angle.sin(),
+            y: cy - radius * angle.cos(),
+        };
+
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: end,
+            size: D2D_SIZE_F {
+                width: radius,
+                height: radius,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: if r >= 0.5 {
+                D2D1_ARC_SIZE_LARGE
+            } else {
+                D2D1_ARC_SIZE_SMALL
+            },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        renderer.rt.DrawGeometry(&geom, &fill_brush, 5.0, None);
+    }
+    Ok(())
+}
+
+fn draw_top_apps_card(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    card: RectF,
+) -> Result<()> {
+    renderer.draw_glass_card(
+        card,
+        13.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    // Header + Sort Toggle [CPU | RAM]
+    renderer.draw_text(
+        "Top Apps",
+        &renderer.font_label,
+        RectF::new(card.x + 14.0, card.y + 8.0, 120.0, 22.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let ram_pill = RectF::new(card.x + card.w - 56.0, card.y + 8.0, 44.0, 22.0);
+    let cpu_pill = RectF::new(ram_pill.x - 48.0, card.y + 8.0, 44.0, 22.0);
+
+    for (pill, sort, label) in [
+        (cpu_pill, StatsSort::Cpu, "CPU"),
+        (ram_pill, StatsSort::Ram, "RAM"),
+    ] {
+        let action = HitAction::SetStatsSort(sort);
+        let active = state.stats_sort == sort;
+        let hovered = state.hover_action == Some(action);
+        state.hit_regions.push(HitRegion { rect: pill, action });
+
+        if active {
+            renderer.draw_glass_card(
+                pill,
+                7.0,
+                tokens.accent_soft_top,
+                tokens.accent_soft_bottom,
+                tokens.accent_stroke,
+                tokens.card_rim_bottom,
+            )?;
+        } else if hovered {
+            renderer.draw_rounded_card(pill, 7.0, tokens.nav_pill_hover, None)?;
+        }
+        renderer.draw_text(
+            label,
+            &renderer.font_small,
+            pill,
+            if active {
+                tokens.accent
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::Center,
+        )?;
+    }
+
+    let list_y = card.y + 36.0;
+    let apps = &state.live.stats.top_apps;
+    if apps.is_empty() {
+        renderer.draw_text(
+            "Sampling running processes...",
+            &renderer.font_small,
+            RectF::new(card.x + 14.0, list_y, card.w - 28.0, card.h - 46.0),
+            tokens.text_muted,
+            TextAlign::Center,
+        )?;
+        return Ok(());
+    }
+
+    let max_ram = apps
+        .iter()
+        .map(|a| a.ram_mb)
+        .fold(256.0f32, f32::max);
+    let max_cpu = apps
+        .iter()
+        .map(|a| a.cpu_pct)
+        .fold(10.0f32, f32::max);
+
+    let max_rows = 5usize;
+    let row_h = ((card.y + card.h - 10.0 - list_y) / max_rows as f32).clamp(24.0, 32.0);
+
+    for (idx, app) in apps.iter().take(max_rows).enumerate() {
+        let ry = list_y + idx as f32 * row_h;
+        let row = RectF::new(card.x + 10.0, ry, card.w - 20.0, row_h - 3.0);
+
+        renderer.draw_rounded_card(row, 8.0, rgba(255, 255, 255, 0.025), None)?;
+
+        let ratio = match state.stats_sort {
+            StatsSort::Cpu => (app.cpu_pct / max_cpu).clamp(0.0, 1.0),
+            StatsSort::Ram => (app.ram_mb / max_ram).clamp(0.0, 1.0),
+        };
+        if ratio > 0.02 {
+            renderer.draw_rounded_card(
+                RectF::new(row.x, row.y, (row.w * ratio).max(8.0), row.h),
+                8.0,
+                tokens.accent_soft_bottom,
+                None,
+            )?;
+        }
+
+        let name_label = if app.count > 1 {
+            format!("{} ({})", app.name, app.count)
+        } else {
+            app.name.clone()
+        };
+        renderer.draw_text(
+            &name_label,
+            &renderer.font_small,
+            RectF::new(row.x + 10.0, row.y, row.w - 144.0, row.h),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+
+        renderer.draw_text(
+            &format!("{:.1}%", app.cpu_pct),
+            &renderer.font_mono,
+            RectF::new(row.x + row.w - 126.0, row.y, 52.0, row.h),
+            if state.stats_sort == StatsSort::Cpu {
+                tokens.accent
+            } else {
+                tokens.text_secondary
+            },
+            TextAlign::RightCenter,
+        )?;
+
+        let ram_text = if app.ram_mb >= 1024.0 {
+            format!("{:.1} GB", app.ram_mb / 1024.0)
+        } else {
+            format!("{:.0} MB", app.ram_mb)
+        };
+        renderer.draw_text(
+            &ram_text,
+            &renderer.font_mono,
+            RectF::new(row.x + row.w - 72.0, row.y, 62.0, row.h),
+            if state.stats_sort == StatsSort::Ram {
+                tokens.accent
+            } else {
+                tokens.text_secondary
+            },
+            TextAlign::RightCenter,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn draw_speed_test_card(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    card: RectF,
+) -> Result<()> {
+    renderer.draw_glass_card(
+        card,
+        13.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    renderer.draw_text(
+        "Speed Test",
+        &renderer.font_label,
+        RectF::new(card.x + 14.0, card.y + 8.0, 120.0, 22.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let sp = &state.live.stats.speed;
+    let btn_rect = RectF::new(card.x + card.w - 90.0, card.y + 7.0, 78.0, 24.0);
+    let btn_hover = state.hover_action == Some(HitAction::ToggleSpeedTest);
+    state.hit_regions.push(HitRegion {
+        rect: btn_rect,
+        action: HitAction::ToggleSpeedTest,
+    });
+
+    if sp.running {
+        renderer.draw_glass_card(
+            btn_rect,
+            8.0,
+            rgba(242, 95, 92, 0.24),
+            rgba(242, 95, 92, 0.10),
+            tokens.danger,
+            tokens.card_rim_bottom,
+        )?;
+    } else if btn_hover {
+        renderer.draw_rounded_card(btn_rect, 8.0, tokens.text_primary, None)?;
+    } else {
+        renderer.draw_glass_card(
+            btn_rect,
+            8.0,
+            tokens.accent_soft_top,
+            tokens.accent_soft_bottom,
+            tokens.accent_stroke,
+            tokens.card_rim_bottom,
+        )?;
+    }
+    renderer.draw_text(
+        if sp.running { "Stop" } else { "Run Test" },
+        &renderer.font_small,
+        btn_rect,
+        if sp.running {
+            tokens.danger
+        } else if btn_hover {
+            tokens.accent_text_on
+        } else {
+            tokens.accent
+        },
+        TextAlign::Center,
+    )?;
+
+    // 3 Metric rows (Ping, Download, Upload)
+    let ping_str = sp
+        .ping_ms
+        .map(|p| format!("{:.0} ms", p))
+        .unwrap_or_else(|| "--".to_string());
+    let dl_str = sp
+        .download_mbps
+        .map(|d| format!("{:.1} Mbps", d))
+        .unwrap_or_else(|| "--".to_string());
+    let ul_str = sp
+        .upload_mbps
+        .map(|u| format!("{:.1} Mbps", u))
+        .unwrap_or_else(|| "--".to_string());
+
+    let metrics = [
+        ("Ping", ping_str, sp.phase == SpeedTestPhase::Ping),
+        ("Download", dl_str, sp.phase == SpeedTestPhase::Download),
+        ("Upload", ul_str, sp.phase == SpeedTestPhase::Upload),
+    ];
+
+    let row_y0 = card.y + 40.0;
+    let row_h = 34.0;
+    let row_gap = 6.0;
+
+    for (idx, (label, val, active)) in metrics.iter().enumerate() {
+        let row = RectF::new(
+            card.x + 12.0,
+            row_y0 + idx as f32 * (row_h + row_gap),
+            card.w - 24.0,
+            row_h,
+        );
+        renderer.draw_glass_card(
+            row,
+            9.0,
+            if *active {
+                tokens.accent_soft_top
+            } else {
+                rgba(255, 255, 255, 0.03)
+            },
+            if *active {
+                tokens.accent_soft_bottom
+            } else {
+                rgba(0, 0, 0, 0.14)
+            },
+            if *active {
+                tokens.accent_stroke
+            } else {
+                tokens.card_rim_bottom
+            },
+            tokens.card_rim_bottom,
+        )?;
+        renderer.draw_text(
+            label,
+            &renderer.font_small,
+            RectF::new(row.x + 10.0, row.y, 90.0, row.h),
+            tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            val,
+            &renderer.font_mono,
+            RectF::new(row.x + 100.0, row.y, row.w - 110.0, row.h),
+            if *active || val != "--" {
+                tokens.text_primary
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::RightCenter,
+        )?;
+    }
+
+    // Bottom status & progress bar
+    let status_text = match &sp.phase {
+        SpeedTestPhase::Idle => "On-demand only · Click Run Test",
+        SpeedTestPhase::Ping => "Measuring latency...",
+        SpeedTestPhase::Download => "Testing download speed...",
+        SpeedTestPhase::Upload => "Testing upload speed...",
+        SpeedTestPhase::Done => "Speed test complete",
+        SpeedTestPhase::Error(e) => e.as_str(),
+    };
+    let status_y = card.y + card.h - 32.0;
+    renderer.draw_text(
+        status_text,
+        &renderer.font_small,
+        RectF::new(card.x + 12.0, status_y, card.w - 24.0, 16.0),
+        match &sp.phase {
+            SpeedTestPhase::Error(_) => tokens.danger,
+            SpeedTestPhase::Done => tokens.accent,
+            _ => tokens.text_muted,
+        },
+        TextAlign::LeftCenter,
+    )?;
+
+    let bar_track = RectF::new(card.x + 12.0, card.y + card.h - 12.0, card.w - 24.0, 4.0);
+    renderer.draw_rounded_card(bar_track, 2.0, tokens.nav_pill_hover, None)?;
+    if sp.progress > 0.01 {
+        let fill_w = (bar_track.w * sp.progress.clamp(0.0, 1.0)).max(6.0);
+        renderer.draw_rounded_card(
+            RectF::new(bar_track.x, bar_track.y, fill_w, bar_track.h),
+            2.0,
+            tokens.accent,
+            None,
+        )?;
+    }
+
+    Ok(())
+}

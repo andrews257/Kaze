@@ -1,0 +1,214 @@
+use crate::config::VisibilityMode;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
+};
+use windows::core::PCWSTR;
+
+pub const WM_TRAY_ICON: u32 = WM_APP + 1;
+
+pub const CMD_TOGGLE_EXPAND: u32 = 1001;
+pub const CMD_OPEN_SETTINGS: u32 = 1002;
+pub const CMD_VIS_SMART: u32 = 1003;
+pub const CMD_VIS_ALWAYS: u32 = 1004;
+pub const CMD_VIS_AUTOHIDE: u32 = 1005;
+pub const CMD_QUIT: u32 = 1099;
+
+pub struct TrayIcon {
+    hwnd: HWND,
+    hicon: HICON,
+    added: bool,
+}
+
+impl TrayIcon {
+    pub fn new(hwnd: HWND) -> Self {
+        let hicon = create_athena_tray_icon();
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: hicon,
+            ..Default::default()
+        };
+
+        let tip: Vec<u16> = "Athena — Glass Control Hub".encode_utf16().collect();
+        let copy_len = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        Self { hwnd, hicon, added }
+    }
+
+    pub fn show_context_menu(&self, current_mode: VisibilityMode, expanded: bool) -> Option<u32> {
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return None;
+            };
+
+            let toggle_label: Vec<u16> = if expanded {
+                "Collapse Athena\0".encode_utf16().collect()
+            } else {
+                "Expand Athena\0".encode_utf16().collect()
+            };
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_TOGGLE_EXPAND as usize,
+                PCWSTR(toggle_label.as_ptr()),
+            );
+
+            let settings_label: Vec<u16> = "Customize & Settings...\0".encode_utf16().collect();
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_OPEN_SETTINGS as usize,
+                PCWSTR(settings_label.as_ptr()),
+            );
+
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            append_check_item(
+                hmenu,
+                CMD_VIS_SMART,
+                "Smart (hide in fullscreen)\0",
+                current_mode == VisibilityMode::SmartFullscreenHide,
+            );
+            append_check_item(
+                hmenu,
+                CMD_VIS_ALWAYS,
+                "Always visible\0",
+                current_mode == VisibilityMode::AlwaysVisible,
+            );
+            append_check_item(
+                hmenu,
+                CMD_VIS_AUTOHIDE,
+                "Auto-hide (top-edge hover)\0",
+                current_mode == VisibilityMode::AutoHideTopHover,
+            );
+
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let quit_label: Vec<u16> = "Quit Athena\0".encode_utf16().collect();
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT as usize, PCWSTR(quit_label.as_ptr()));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+
+            if cmd.0 > 0 {
+                Some(cmd.0 as u32)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        unsafe {
+            if self.added {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: 1,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            if !self.hicon.0.is_null() {
+                let _ = DestroyIcon(self.hicon);
+            }
+        }
+    }
+}
+
+unsafe fn append_check_item(
+    hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    id: u32,
+    text_nul: &str,
+    checked: bool,
+) {
+    let wide: Vec<u16> = text_nul.encode_utf16().collect();
+    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(wide.as_ptr()));
+}
+
+/// Generates a crisp 32x32 ARGB tray icon depicting Athena's dark-glass notch & sage ring.
+fn create_athena_tray_icon() -> HICON {
+    const SIZE: i32 = 32;
+    let mut pixels = vec![0u32; (SIZE * SIZE) as usize];
+
+    let cx = 15.5f32;
+    let cy = 15.5f32;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+
+            // Dark circular badge with subtle mint ring
+            let bg_alpha = (14.5 - d).clamp(0.0, 1.0);
+            let ring = (1.0 - (d - 9.2).abs() / 1.4).clamp(0.0, 1.0);
+            let inner_dot = (3.4 - d).clamp(0.0, 1.0);
+
+            if bg_alpha > 0.0 {
+                let mut r = 16.0f32;
+                let mut g = 20.0f32;
+                let mut b = 27.0f32;
+
+                let highlight = ring.max(inner_dot * 0.9);
+                r += (92.0 - r) * highlight;
+                g += (224.0 - g) * highlight;
+                b += (168.0 - b) * highlight;
+
+                let a = (bg_alpha * 245.0).round() as u32;
+                let pr = ((r * bg_alpha).round() as u32).min(255);
+                let pg = ((g * bg_alpha).round() as u32).min(255);
+                let pb = ((b * bg_alpha).round() as u32).min(255);
+
+                pixels[(y * SIZE + x) as usize] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+    }
+
+    unsafe {
+        let color_bmp = CreateBitmap(SIZE, SIZE, 1, 32, Some(pixels.as_ptr() as *const _));
+        let mask_bits = vec![0u8; ((SIZE * SIZE) / 8) as usize];
+        let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
+
+        let ii = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&ii).unwrap_or_default();
+        if !color_bmp.0.is_null() {
+            let _ = DeleteObject(color_bmp);
+        }
+        if !mask_bmp.0.is_null() {
+            let _ = DeleteObject(mask_bmp);
+        }
+        icon
+    }
+}

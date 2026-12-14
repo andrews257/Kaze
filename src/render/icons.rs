@@ -1,0 +1,1002 @@
+use crate::render::GlassRenderer;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+};
+use windows::core::Result;
+
+pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        for (r, dy) in [(8.5f32, 3.0f32), (5.5, 3.0)] {
+            let geom = renderer.d2d_factory.CreatePathGeometry()?;
+            let sink = geom.Open()?;
+            let dx = r * 0.72;
+            let y_end = cy + dy - r * 0.68;
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: cx - dx,
+                    y: y_end,
+                },
+                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: cx + dx,
+                    y: y_end,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            renderer.rt.DrawGeometry(&geom, &brush, 1.5, None);
+        }
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx,
+                    y: cy + 4.0,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            },
+            &brush,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_bluetooth(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let h = 6.5;
+        let w = 3.8;
+        let p_top = D2D_POINT_2F { x: cx, y: cy - h };
+        let p_bot = D2D_POINT_2F { x: cx, y: cy + h };
+        let p_tr = D2D_POINT_2F {
+            x: cx + w,
+            y: cy - h * 0.45,
+        };
+        let p_br = D2D_POINT_2F {
+            x: cx + w,
+            y: cy + h * 0.45,
+        };
+        let p_tl = D2D_POINT_2F {
+            x: cx - w,
+            y: cy - h * 0.42,
+        };
+        let p_bl = D2D_POINT_2F {
+            x: cx - w,
+            y: cy + h * 0.42,
+        };
+        renderer.rt.DrawLine(p_top, p_bot, &brush, 1.4, None);
+        renderer.rt.DrawLine(p_top, p_tr, &brush, 1.4, None);
+        renderer.rt.DrawLine(p_tr, p_bl, &brush, 1.4, None);
+        renderer.rt.DrawLine(p_bot, p_br, &brush, 1.4, None);
+        renderer.rt.DrawLine(p_br, p_tl, &brush, 1.4, None);
+    }
+    Ok(())
+}
+
+pub fn draw_speaker(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    muted: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: cx - 5.5,
+                y: cy - 2.4,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 2.5,
+            y: cy - 2.4,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx + 1.0,
+            y: cy - 5.5,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx + 1.0,
+            y: cy + 5.5,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 2.5,
+            y: cy + 2.4,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 5.5,
+            y: cy + 2.4,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        renderer.rt.FillGeometry(&geom, &brush, None);
+
+        if muted {
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + 3.0,
+                    y: cy - 3.0,
+                },
+                D2D_POINT_2F {
+                    x: cx + 7.5,
+                    y: cy + 3.0,
+                },
+                &brush,
+                1.5,
+                None,
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + 7.5,
+                    y: cy - 3.0,
+                },
+                D2D_POINT_2F {
+                    x: cx + 3.0,
+                    y: cy + 3.0,
+                },
+                &brush,
+                1.5,
+                None,
+            );
+        } else {
+            for r in [3.5f32, 6.2] {
+                let arc = renderer.d2d_factory.CreatePathGeometry()?;
+                let s = arc.Open()?;
+                s.BeginFigure(
+                    D2D_POINT_2F {
+                        x: cx + 1.8 + r * 0.45,
+                        y: cy - r * 0.78,
+                    },
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                s.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F {
+                        x: cx + 1.8 + r * 0.45,
+                        y: cy + r * 0.78,
+                    },
+                    size: D2D_SIZE_F {
+                        width: r,
+                        height: r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                s.Close()?;
+                renderer.rt.DrawGeometry(&arc, &brush, 1.4, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn draw_sun(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 3.4,
+                radiusY: 3.4,
+            },
+            &brush,
+            1.4,
+            None,
+        );
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (s, c) = a.sin_cos();
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + c * 5.2,
+                    y: cy + s * 5.2,
+                },
+                D2D_POINT_2F {
+                    x: cx + c * 7.1,
+                    y: cy + s * 7.1,
+                },
+                &brush,
+                1.35,
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn draw_moon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let r = 6.2;
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: cx + 1.5,
+                y: cy - r,
+            },
+            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F {
+                x: cx + 5.2,
+                y: cy + 3.2,
+            },
+            size: D2D_SIZE_F {
+                width: r,
+                height: r,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_LARGE,
+        });
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F {
+                x: cx + 1.5,
+                y: cy - r,
+            },
+            size: D2D_SIZE_F {
+                width: r * 0.85,
+                height: r * 0.85,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        renderer.rt.DrawGeometry(&geom, &brush, 1.5, None);
+    }
+    Ok(())
+}
+
+pub fn draw_contrast(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let r = 6.2;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            &brush,
+            1.45,
+            None,
+        );
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(D2D_POINT_2F { x: cx, y: cy - r }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F { x: cx, y: cy + r },
+            size: D2D_SIZE_F {
+                width: r,
+                height: r,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        renderer.rt.FillGeometry(&geom, &brush, None);
+    }
+    Ok(())
+}
+
+pub fn draw_bolt(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: cx + 1.2,
+                y: cy - 6.5,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 4.2,
+            y: cy + 0.6,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 0.3,
+            y: cy + 0.6,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 1.5,
+            y: cy + 6.5,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx + 4.2,
+            y: cy - 0.8,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx + 0.3,
+            y: cy - 0.8,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        renderer.rt.FillGeometry(&geom, &brush, None);
+    }
+    Ok(())
+}
+
+pub fn draw_play(renderer: &GlassRenderer, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: cx - r * 0.65,
+                y: cy - r,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        sink.AddLine(D2D_POINT_2F {
+            x: cx + r,
+            y: cy,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - r * 0.65,
+            y: cy + r,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        renderer.rt.FillGeometry(&geom, &brush, None);
+    }
+    Ok(())
+}
+
+pub fn draw_pause(renderer: &GlassRenderer, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let bar_w = (r * 0.42).max(2.0);
+        let gap = (r * 0.34).max(1.5);
+        renderer.rt.FillRectangle(
+            &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - gap - bar_w,
+                top: cy - r,
+                right: cx - gap,
+                bottom: cy + r,
+            },
+            &brush,
+        );
+        renderer.rt.FillRectangle(
+            &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx + gap,
+                top: cy - r,
+                right: cx + gap + bar_w,
+                bottom: cy + r,
+            },
+            &brush,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_skip(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    next: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let dir = if next { 1.0f32 } else { -1.0f32 };
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: cx - 4.2 * dir,
+                y: cy - 4.5,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        sink.AddLine(D2D_POINT_2F {
+            x: cx + 2.8 * dir,
+            y: cy,
+        });
+        sink.AddLine(D2D_POINT_2F {
+            x: cx - 4.2 * dir,
+            y: cy + 4.5,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        renderer.rt.FillGeometry(&geom, &brush, None);
+
+        let bar_x = cx + 3.8 * dir;
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: bar_x,
+                y: cy - 4.5,
+            },
+            D2D_POINT_2F {
+                x: bar_x,
+                y: cy + 4.5,
+            },
+            &brush,
+            1.6,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_music_note(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx - 2.2,
+                    y: cy + 3.5,
+                },
+                radiusX: 2.6,
+                radiusY: 2.0,
+            },
+            &brush,
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx + 0.1,
+                y: cy + 3.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 0.1,
+                y: cy - 5.2,
+            },
+            &brush,
+            1.6,
+            None,
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx + 0.1,
+                y: cy - 5.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 4.5,
+                y: cy - 3.4,
+            },
+            &brush,
+            1.8,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_chevron_h(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    right: bool,
+    size: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let dir = if right { 1.0 } else { -1.0 };
+        let top = D2D_POINT_2F {
+            x: cx - size * 0.45 * dir,
+            y: cy - size,
+        };
+        let tip = D2D_POINT_2F {
+            x: cx + size * 0.45 * dir,
+            y: cy,
+        };
+        let bot = D2D_POINT_2F {
+            x: cx - size * 0.45 * dir,
+            y: cy + size,
+        };
+        renderer.rt.DrawLine(top, tip, &brush, 1.5, None);
+        renderer.rt.DrawLine(tip, bot, &brush, 1.5, None);
+    }
+    Ok(())
+}
+
+pub fn draw_mic(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    muted: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        // Capsule body
+        let cap = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 2.3,
+                top: cy - 6.0,
+                right: cx + 2.3,
+                bottom: cy + 1.5,
+            },
+            radiusX: 2.3,
+            radiusY: 2.3,
+        };
+        renderer.rt.FillRoundedRectangle(&cap, &brush);
+
+        // U-cradle arc around bottom of capsule
+        let arc = renderer.d2d_factory.CreatePathGeometry()?;
+        let s = arc.Open()?;
+        s.BeginFigure(
+            D2D_POINT_2F {
+                x: cx - 4.4,
+                y: cy - 0.8,
+            },
+            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        s.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F {
+                x: cx + 4.4,
+                y: cy - 0.8,
+            },
+            size: D2D_SIZE_F {
+                width: 4.4,
+                height: 4.6,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.Close()?;
+        renderer.rt.DrawGeometry(&arc, &brush, 1.35, None);
+
+        // Stem & base
+        renderer.rt.DrawLine(
+            D2D_POINT_2F { x: cx, y: cy + 3.8 },
+            D2D_POINT_2F { x: cx, y: cy + 6.2 },
+            &brush,
+            1.35,
+            None,
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 2.6,
+                y: cy + 6.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 2.6,
+                y: cy + 6.2,
+            },
+            &brush,
+            1.35,
+            None,
+        );
+
+        if muted {
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 5.2,
+                    y: cy + 5.2,
+                },
+                D2D_POINT_2F {
+                    x: cx + 5.2,
+                    y: cy - 5.2,
+                },
+                &brush,
+                1.6,
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn draw_lock(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        // Padlock body
+        let body = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 5.2,
+                top: cy - 0.8,
+                right: cx + 5.2,
+                bottom: cy + 6.5,
+            },
+            radiusX: 2.0,
+            radiusY: 2.0,
+        };
+        renderer.rt.FillRoundedRectangle(&body, &brush);
+
+        // Shackle arc
+        let arc = renderer.d2d_factory.CreatePathGeometry()?;
+        let s = arc.Open()?;
+        s.BeginFigure(
+            D2D_POINT_2F {
+                x: cx - 3.2,
+                y: cy - 0.6,
+            },
+            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        s.AddLine(D2D_POINT_2F {
+            x: cx - 3.2,
+            y: cy - 3.4,
+        });
+        s.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F {
+                x: cx + 3.2,
+                y: cy - 3.4,
+            },
+            size: D2D_SIZE_F {
+                width: 3.2,
+                height: 3.2,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        s.AddLine(D2D_POINT_2F {
+            x: cx + 3.2,
+            y: cy - 0.6,
+        });
+        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.Close()?;
+        renderer.rt.DrawGeometry(&arc, &brush, 1.5, None);
+    }
+    Ok(())
+}
+
+pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let r = 5.8;
+        let arc = renderer.d2d_factory.CreatePathGeometry()?;
+        let s = arc.Open()?;
+        s.BeginFigure(
+            D2D_POINT_2F {
+                x: cx + r * 0.72,
+                y: cy - r * 0.68,
+            },
+            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        s.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F {
+                x: cx + r,
+                y: cy + 0.5,
+            },
+            size: D2D_SIZE_F {
+                width: r,
+                height: r,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_LARGE,
+        });
+        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.Close()?;
+        renderer.rt.DrawGeometry(&arc, &brush, 1.5, None);
+
+        // Arrowhead near top-right
+        let tip = D2D_POINT_2F {
+            x: cx + r * 0.72 + 1.0,
+            y: cy - r * 0.68 + 0.8,
+        };
+        renderer.rt.DrawLine(
+            tip,
+            D2D_POINT_2F {
+                x: tip.x - 3.8,
+                y: tip.y - 0.5,
+            },
+            &brush,
+            1.45,
+            None,
+        );
+        renderer.rt.DrawLine(
+            tip,
+            D2D_POINT_2F {
+                x: tip.x - 0.5,
+                y: tip.y - 3.8,
+            },
+            &brush,
+            1.45,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_power_symbol(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let r = 5.8;
+        let arc = renderer.d2d_factory.CreatePathGeometry()?;
+        let s = arc.Open()?;
+        s.BeginFigure(
+            D2D_POINT_2F {
+                x: cx + r * 0.52,
+                y: cy - r * 0.84,
+            },
+            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        s.AddArc(&D2D1_ARC_SEGMENT {
+            point: D2D_POINT_2F {
+                x: cx - r * 0.52,
+                y: cy - r * 0.84,
+            },
+            size: D2D_SIZE_F {
+                width: r,
+                height: r,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_LARGE,
+        });
+        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.Close()?;
+        renderer.rt.DrawGeometry(&arc, &brush, 1.55, None);
+
+        renderer.rt.DrawLine(
+            D2D_POINT_2F { x: cx, y: cy - 6.8 },
+            D2D_POINT_2F { x: cx, y: cy - 0.8 },
+            &brush,
+            1.65,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_search(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx - 1.2,
+                    y: cy - 1.2,
+                },
+                radiusX: 4.2,
+                radiusY: 4.2,
+            },
+            &brush,
+            1.4,
+            None,
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx + 1.9,
+                y: cy + 1.9,
+            },
+            D2D_POINT_2F {
+                x: cx + 5.2,
+                y: cy + 5.2,
+            },
+            &brush,
+            1.5,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_link(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let left = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 6.2,
+                top: cy - 2.6,
+                right: cx + 0.6,
+                bottom: cy + 2.6,
+            },
+            radiusX: 2.5,
+            radiusY: 2.5,
+        };
+        let right = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 0.6,
+                top: cy - 2.6,
+                right: cx + 6.2,
+                bottom: cy + 2.6,
+            },
+            radiusX: 2.5,
+            radiusY: 2.5,
+        };
+        renderer.rt.DrawRoundedRectangle(&left, &brush, 1.35, None);
+        renderer.rt.DrawRoundedRectangle(&right, &brush, 1.35, None);
+    }
+    Ok(())
+}
+
+pub fn draw_doc_text(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        for (dy, w) in [(-3.6f32, 5.2f32), (0.0, 5.2), (3.6, 3.4)] {
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 5.2,
+                    y: cy + dy,
+                },
+                D2D_POINT_2F {
+                    x: cx - 5.2 + w * 2.0,
+                    y: cy + dy,
+                },
+                &brush,
+                1.4,
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn draw_pin(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    filled: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let head = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy - 2.2 },
+            radiusX: 2.8,
+            radiusY: 2.8,
+        };
+        if filled {
+            renderer.rt.FillEllipse(&head, &brush);
+        } else {
+            renderer.rt.DrawEllipse(&head, &brush, 1.3, None);
+        }
+        renderer.rt.DrawLine(
+            D2D_POINT_2F { x: cx, y: cy + 0.6 },
+            D2D_POINT_2F { x: cx, y: cy + 5.6 },
+            &brush,
+            1.4,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_close_x(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - r,
+                y: cy - r,
+            },
+            D2D_POINT_2F {
+                x: cx + r,
+                y: cy + r,
+            },
+            &brush,
+            1.4,
+            None,
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx + r,
+                y: cy - r,
+            },
+            D2D_POINT_2F {
+                x: cx - r,
+                y: cy + r,
+            },
+            &brush,
+            1.4,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_weather(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    wmo_code: u16,
+    color: D2D1_COLOR_F,
+    accent: D2D1_COLOR_F,
+) -> Result<()> {
+    // 0: clear sun, 1..=2: partly cloudy, >=3: cloud / rain / storm
+    if wmo_code == 0 {
+        return draw_sun(renderer, cx, cy, accent);
+    }
+    if wmo_code <= 2 {
+        draw_sun(renderer, cx - 3.5, cy - 3.2, accent)?;
+    }
+
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        // Crisp minimal cloud silhouette from overlapping ellipses + base pill
+        let base = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 7.5,
+                top: cy - 1.2,
+                right: cx + 7.5,
+                bottom: cy + 4.8,
+            },
+            radiusX: 3.0,
+            radiusY: 3.0,
+        };
+        renderer.rt.FillRoundedRectangle(&base, &brush);
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx - 1.8,
+                    y: cy - 1.8,
+                },
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &brush,
+        );
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx + 2.8,
+                    y: cy - 0.6,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            },
+            &brush,
+        );
+
+        let is_rain = matches!(wmo_code, 51..=67 | 80..=82 | 95..=99);
+        if is_rain {
+            let rain_brush = renderer.solid_brush(accent)?;
+            for dx in [-3.5f32, 0.0, 3.5] {
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + dx,
+                        y: cy + 6.2,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + dx - 1.2,
+                        y: cy + 9.2,
+                    },
+                    &rain_brush,
+                    1.35,
+                    None,
+                );
+            }
+        }
+    }
+    Ok(())
+}

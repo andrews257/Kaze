@@ -1,0 +1,699 @@
+use crate::render::{icons, GlassRenderer, TextAlign};
+use crate::state::{AppState, HitAction, HitRegion, RectF};
+use crate::sys::today::read_local_calendar;
+use crate::theme::{rgba, ThemeTokens};
+use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+use windows::core::Result;
+
+/// Renders Section 6's Today tab: Date/Clock, Weather, Weekly Calendar, Focus Timer, and Quick To-Dos.
+pub fn draw_today_tab(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    content: RectF,
+) -> Result<()> {
+    let col_gap = 10.0;
+    let left_w = 340.0;
+    let right_w = content.w - col_gap - left_w;
+    let left_x = content.x;
+    let right_x = content.x + left_w + col_gap;
+
+    let cal = read_local_calendar();
+
+    // 1. Top-Left: Date & Weather Glass Card
+    let dw_h = 96.0;
+    let dw_card = RectF::new(left_x, content.y, left_w, dw_h);
+    renderer.draw_glass_card(
+        dw_card,
+        13.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    // Clock & Date
+    renderer.draw_text(
+        &cal.time_str,
+        &renderer.font_big,
+        RectF::new(dw_card.x + 14.0, dw_card.y + 16.0, 96.0, 30.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        cal.am_pm,
+        &renderer.font_small,
+        RectF::new(dw_card.x + 84.0, dw_card.y + 24.0, 34.0, 18.0),
+        tokens.accent,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        &cal.date_str,
+        &renderer.font_small,
+        RectF::new(dw_card.x + 14.0, dw_card.y + 52.0, 146.0, 20.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+
+    // Subtle vertical divider
+    let div_x = dw_card.x + 166.0;
+    unsafe {
+        let b = renderer.solid_brush(tokens.card_rim_bottom)?;
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: div_x,
+                y: dw_card.y + 14.0,
+            },
+            D2D_POINT_2F {
+                x: div_x,
+                y: dw_card.y + dw_card.h - 14.0,
+            },
+            &b,
+            1.0,
+            None,
+        );
+    }
+
+    // Weather side (Temp unit toggle + Refresh button)
+    let wx = div_x + 12.0;
+    let ww = dw_card.x + dw_card.w - wx - 10.0;
+    let weather = &state.live.today.weather;
+    let unit_f = state.live.today.temp_unit_f;
+
+    let temp_hit = RectF::new(wx, dw_card.y + 12.0, ww - 28.0, 34.0);
+    let temp_hover = state.hover_action == Some(HitAction::ToggleTempUnit);
+    state.hit_regions.push(HitRegion {
+        rect: temp_hit,
+        action: HitAction::ToggleTempUnit,
+    });
+    if temp_hover {
+        renderer.draw_rounded_card(temp_hit, 8.0, tokens.nav_pill_hover, None)?;
+    }
+
+    icons::draw_weather(
+        renderer,
+        wx + 14.0,
+        dw_card.y + 29.0,
+        weather.wmo_code,
+        tokens.text_primary,
+        tokens.accent,
+    )?;
+
+    let temp_str = match weather.temp_c {
+        Some(c) => {
+            if unit_f {
+                format!("{:.0}°F", c * 9.0 / 5.0 + 32.0)
+            } else {
+                format!("{:.0}°C", c)
+            }
+        }
+        None => {
+            if weather.loading {
+                "...".to_string()
+            } else {
+                "--°".to_string()
+            }
+        }
+    };
+    renderer.draw_text(
+        &temp_str,
+        &renderer.font_big,
+        RectF::new(wx + 32.0, dw_card.y + 14.0, ww - 60.0, 30.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let ref_rect = RectF::new(dw_card.x + dw_card.w - 34.0, dw_card.y + 14.0, 24.0, 24.0);
+    let ref_hover = state.hover_action == Some(HitAction::RefreshWeather);
+    state.hit_regions.push(HitRegion {
+        rect: ref_rect,
+        action: HitAction::RefreshWeather,
+    });
+    if ref_hover {
+        renderer.draw_rounded_card(ref_rect, 7.0, tokens.nav_pill_hover, None)?;
+    }
+    icons::draw_restart(
+        renderer,
+        ref_rect.x + ref_rect.w * 0.5,
+        ref_rect.y + ref_rect.h * 0.5,
+        if weather.loading || ref_hover {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        },
+    )?;
+
+    let cond_line = if weather.loading && weather.temp_c.is_none() {
+        "Fetching weather...".to_string()
+    } else if let Some(ref err) = weather.error {
+        if weather.temp_c.is_some() {
+            format!("{} · {}", weather.condition, weather.city)
+        } else {
+            err.clone()
+        }
+    } else if !weather.condition.is_empty() {
+        if weather.city.is_empty() {
+            weather.condition.clone()
+        } else {
+            format!("{} · {}", weather.condition, weather.city)
+        }
+    } else {
+        "Click refresh".to_string()
+    };
+    renderer.draw_text(
+        &cond_line,
+        &renderer.font_small,
+        RectF::new(wx, dw_card.y + 49.0, ww, 18.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let extra_line = match (weather.feels_like_c, weather.wind_kmh) {
+        (Some(f), Some(w)) => {
+            let feels = if unit_f {
+                format!("{:.0}°F", f * 9.0 / 5.0 + 32.0)
+            } else {
+                format!("{:.0}°C", f)
+            };
+            format!("Feels {} · Wind {:.0} km/h", feels, w)
+        }
+        _ => "Tap °C/°F to switch".to_string(),
+    };
+    renderer.draw_text(
+        &extra_line,
+        &renderer.font_small,
+        RectF::new(wx, dw_card.y + 68.0, ww, 16.0),
+        tokens.text_muted,
+        TextAlign::LeftCenter,
+    )?;
+
+    // 2. Middle-Left: Weekly Calendar Card
+    let cal_y = dw_card.y + dw_h + 10.0;
+    let cal_h = 88.0;
+    let cal_card = RectF::new(left_x, cal_y, left_w, cal_h);
+    renderer.draw_glass_card(
+        cal_card,
+        13.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    renderer.draw_text(
+        &cal.month_year,
+        &renderer.font_label,
+        RectF::new(cal_card.x + 14.0, cal_card.y + 7.0, 180.0, 18.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        "This Week",
+        &renderer.font_small,
+        RectF::new(cal_card.x + cal_card.w - 94.0, cal_card.y + 7.0, 80.0, 18.0),
+        tokens.text_muted,
+        TextAlign::RightCenter,
+    )?;
+
+    let day_gap = 6.0;
+    let day_w = (cal_card.w - 24.0 - day_gap * 6.0) / 7.0;
+    let day_y = cal_card.y + 30.0;
+    let day_h = 48.0;
+
+    for (i, d) in cal.week_days.iter().enumerate() {
+        let pill = RectF::new(
+            cal_card.x + 12.0 + i as f32 * (day_w + day_gap),
+            day_y,
+            day_w,
+            day_h,
+        );
+        if d.is_today {
+            renderer.draw_glass_card(
+                pill,
+                10.0,
+                tokens.accent_soft_top,
+                tokens.accent_soft_bottom,
+                tokens.accent_stroke,
+                tokens.card_rim_bottom,
+            )?;
+        } else {
+            renderer.draw_rounded_card(pill, 10.0, rgba(255, 255, 255, 0.03), None)?;
+        }
+        renderer.draw_text(
+            d.dow_short,
+            &renderer.font_small,
+            RectF::new(pill.x, pill.y + 5.0, pill.w, 14.0),
+            if d.is_today {
+                tokens.accent
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            &format!("{}", d.day_num),
+            &renderer.font_label,
+            RectF::new(pill.x, pill.y + 21.0, pill.w, 20.0),
+            if d.is_today {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            },
+            TextAlign::Center,
+        )?;
+    }
+
+    // 3. Bottom-Left: Focus Timer Card
+    let foc_y = cal_y + cal_h + 10.0;
+    let foc_h = (content.y + content.h - foc_y).max(88.0);
+    let foc_card = RectF::new(left_x, foc_y, left_w, foc_h);
+    let finished_recent = state
+        .focus_finished_flash
+        .map(|t| t.elapsed().as_secs_f32() < 4.0)
+        .unwrap_or(false);
+
+    renderer.draw_glass_card(
+        foc_card,
+        13.0,
+        if finished_recent {
+            tokens.accent_soft_top
+        } else {
+            tokens.card_top
+        },
+        if finished_recent {
+            tokens.accent_soft_bottom
+        } else {
+            tokens.card_bottom
+        },
+        if finished_recent {
+            tokens.accent_stroke
+        } else {
+            tokens.card_rim_top
+        },
+        tokens.card_rim_bottom,
+    )?;
+
+    let foc_title = if finished_recent {
+        "Session Complete!"
+    } else if state.focus_running {
+        "Focus Running"
+    } else {
+        "Focus Timer"
+    };
+    renderer.draw_text(
+        foc_title,
+        &renderer.font_label,
+        RectF::new(foc_card.x + 14.0, foc_card.y + 8.0, 130.0, 20.0),
+        if finished_recent || state.focus_running {
+            tokens.accent
+        } else {
+            tokens.text_primary
+        },
+        TextAlign::LeftCenter,
+    )?;
+
+    // Preset chips: 5m, 15m, 25m, 45m
+    let presets = [(300u32, "5m"), (900, "15m"), (1500, "25m"), (2700, "45m")];
+    let chip_w = 38.0;
+    let chip_gap = 4.0;
+    let mut cx = foc_card.x + foc_card.w - 12.0 - (presets.len() as f32 * chip_w + 3.0 * chip_gap);
+    for (secs, label) in presets {
+        let chip = RectF::new(cx, foc_card.y + 7.0, chip_w, 22.0);
+        cx += chip_w + chip_gap;
+        let action = HitAction::SetFocusPreset(secs);
+        let active = state.focus_duration_secs == secs;
+        let hovered = state.hover_action == Some(action);
+        state.hit_regions.push(HitRegion { rect: chip, action });
+
+        if active {
+            renderer.draw_glass_card(
+                chip,
+                7.0,
+                tokens.accent_soft_top,
+                tokens.accent_soft_bottom,
+                tokens.accent_stroke,
+                tokens.card_rim_bottom,
+            )?;
+        } else if hovered {
+            renderer.draw_rounded_card(chip, 7.0, tokens.nav_pill_hover, None)?;
+        }
+        renderer.draw_text(
+            label,
+            &renderer.font_small,
+            chip,
+            if active {
+                tokens.accent
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::Center,
+        )?;
+    }
+
+    let rem_secs = state.focus_remaining_secs.ceil().max(0.0) as u32;
+    let mm = rem_secs / 60;
+    let ss = rem_secs % 60;
+    renderer.draw_text(
+        &format!("{:02}:{:02}", mm, ss),
+        &renderer.font_big,
+        RectF::new(foc_card.x + 14.0, foc_card.y + 34.0, 110.0, 30.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let start_rect = RectF::new(foc_card.x + foc_card.w - 144.0, foc_card.y + 36.0, 74.0, 28.0);
+    let reset_rect = RectF::new(foc_card.x + foc_card.w - 64.0, foc_card.y + 36.0, 52.0, 28.0);
+
+    let start_hover = state.hover_action == Some(HitAction::ToggleFocusTimer);
+    state.hit_regions.push(HitRegion {
+        rect: start_rect,
+        action: HitAction::ToggleFocusTimer,
+    });
+    renderer.draw_rounded_card(
+        start_rect,
+        9.0,
+        if start_hover {
+            tokens.text_primary
+        } else {
+            tokens.accent
+        },
+        None,
+    )?;
+    renderer.draw_text(
+        if state.focus_running {
+            "Pause"
+        } else if rem_secs < state.focus_duration_secs && rem_secs > 0 {
+            "Resume"
+        } else {
+            "Start"
+        },
+        &renderer.font_small,
+        start_rect,
+        tokens.accent_text_on,
+        TextAlign::Center,
+    )?;
+
+    let reset_hover = state.hover_action == Some(HitAction::ResetFocusTimer);
+    state.hit_regions.push(HitRegion {
+        rect: reset_rect,
+        action: HitAction::ResetFocusTimer,
+    });
+    renderer.draw_glass_card(
+        reset_rect,
+        9.0,
+        if reset_hover {
+            tokens.card_hover_top
+        } else {
+            tokens.card_top
+        },
+        if reset_hover {
+            tokens.card_hover_bottom
+        } else {
+            tokens.card_bottom
+        },
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+    renderer.draw_text(
+        "Reset",
+        &renderer.font_small,
+        reset_rect,
+        tokens.text_secondary,
+        TextAlign::Center,
+    )?;
+
+    // Timer progress bar
+    let total_f = (state.focus_duration_secs as f32).max(1.0);
+    let frac = (1.0 - (state.focus_remaining_secs / total_f)).clamp(0.0, 1.0);
+    let bar_track = RectF::new(foc_card.x + 14.0, foc_card.y + foc_card.h - 14.0, foc_card.w - 28.0, 4.0);
+    renderer.draw_rounded_card(bar_track, 2.0, tokens.nav_pill_hover, None)?;
+    if frac > 0.01 {
+        renderer.draw_rounded_card(
+            RectF::new(bar_track.x, bar_track.y, (bar_track.w * frac).max(6.0), bar_track.h),
+            2.0,
+            tokens.accent,
+            None,
+        )?;
+    }
+
+    // 4. Right Column: Quick To-Dos Card
+    let todo_card = RectF::new(right_x, content.y, right_w, content.h);
+    renderer.draw_glass_card(
+        todo_card,
+        13.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    let todos = &state.live.today.todos;
+    let remaining_count = todos.iter().filter(|t| !t.done).count();
+    let has_done = todos.iter().any(|t| t.done);
+
+    renderer.draw_text(
+        &format!("Quick To-Dos  ·  {} left", remaining_count),
+        &renderer.font_label,
+        RectF::new(todo_card.x + 14.0, todo_card.y + 10.0, todo_card.w - 110.0, 20.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+
+    if has_done {
+        let clr_rect = RectF::new(todo_card.x + todo_card.w - 86.0, todo_card.y + 9.0, 74.0, 22.0);
+        let clr_hover = state.hover_action == Some(HitAction::ClearDoneTodos);
+        state.hit_regions.push(HitRegion {
+            rect: clr_rect,
+            action: HitAction::ClearDoneTodos,
+        });
+        renderer.draw_rounded_card(
+            clr_rect,
+            7.0,
+            if clr_hover {
+                rgba(242, 95, 92, 0.22)
+            } else {
+                tokens.nav_pill_hover
+            },
+            None,
+        )?;
+        renderer.draw_text(
+            "Clear Done",
+            &renderer.font_small,
+            clr_rect,
+            if clr_hover {
+                tokens.danger
+            } else {
+                tokens.text_secondary
+            },
+            TextAlign::Center,
+        )?;
+    }
+
+    // Add To-Do Input Bar
+    let input_rect = RectF::new(todo_card.x + 12.0, todo_card.y + 38.0, todo_card.w - 24.0, 32.0);
+    let input_hover = state.hover_action == Some(HitAction::FocusTodoInput);
+    state.hit_regions.push(HitRegion {
+        rect: input_rect,
+        action: HitAction::FocusTodoInput,
+    });
+    renderer.draw_glass_card(
+        input_rect,
+        9.0,
+        if state.todo_input_active {
+            tokens.nav_pill_active_top
+        } else if input_hover {
+            tokens.card_hover_top
+        } else {
+            rgba(255, 255, 255, 0.03)
+        },
+        if state.todo_input_active {
+            tokens.nav_pill_active_bottom
+        } else {
+            rgba(0, 0, 0, 0.16)
+        },
+        if state.todo_input_active {
+            tokens.accent_stroke
+        } else {
+            tokens.card_rim_bottom
+        },
+        tokens.card_rim_bottom,
+    )?;
+
+    let input_label = if state.todo_input_active {
+        if state.todo_buffer.is_empty() {
+            "Type a task and press Enter...".to_string()
+        } else {
+            format!("{}|", state.todo_buffer)
+        }
+    } else {
+        "+ Add a quick task...".to_string()
+    };
+    renderer.draw_text(
+        &input_label,
+        &renderer.font_small,
+        RectF::new(input_rect.x + 12.0, input_rect.y, input_rect.w - 24.0, input_rect.h),
+        if state.todo_input_active && !state.todo_buffer.is_empty() {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::LeftCenter,
+    )?;
+
+    // Scrollable To-Do List
+    let list_y = input_rect.y + input_rect.h + 10.0;
+    let list_rect = RectF::new(
+        todo_card.x + 12.0,
+        list_y,
+        todo_card.w - 24.0,
+        (todo_card.y + todo_card.h - 10.0 - list_y).max(60.0),
+    );
+
+    if todos.is_empty() {
+        state.todo_max_scroll = 0.0;
+        state.todo_scroll_target = 0.0;
+        state.todo_scroll_anim = 0.0;
+        renderer.draw_text(
+            "No tasks yet — add one above",
+            &renderer.font_small,
+            list_rect,
+            tokens.text_muted,
+            TextAlign::Center,
+        )?;
+        return Ok(());
+    }
+
+    let row_h = 34.0;
+    let gap = 6.0;
+    let total = todos.len();
+    let total_h = total as f32 * row_h + (total.saturating_sub(1) as f32) * gap;
+    let max_scroll = (total_h - list_rect.h).max(0.0);
+    state.todo_max_scroll = max_scroll;
+    state.todo_scroll_target = state.todo_scroll_target.clamp(0.0, max_scroll);
+    state.todo_scroll_anim = state.todo_scroll_anim.clamp(0.0, max_scroll);
+
+    let scroll = state.todo_scroll_anim;
+    let row_w = list_rect.w - if max_scroll > 0.5 { 8.0 } else { 0.0 };
+
+    renderer.push_clip(list_rect);
+
+    let items_snapshot: Vec<(u64, String, bool)> =
+        todos.iter().map(|t| (t.id, t.text.clone(), t.done)).collect();
+
+    for (idx, (id, text, done)) in items_snapshot.iter().enumerate() {
+        let ry = list_y + idx as f32 * (row_h + gap) - scroll;
+        if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
+            continue;
+        }
+
+        let row = RectF::new(list_rect.x, ry, row_w, row_h);
+        let del_rect = RectF::new(row.x + row.w - 28.0, row.y + 5.0, 24.0, 24.0);
+        let tog_rect = RectF::new(row.x, row.y, row.w - 30.0, row.h);
+
+        if let Some(vis) = tog_rect.intersect(list_rect) {
+            state.hit_regions.push(HitRegion {
+                rect: vis,
+                action: HitAction::ToggleTodo(*id),
+            });
+        }
+        if let Some(vis) = del_rect.intersect(list_rect) {
+            state.hit_regions.push(HitRegion {
+                rect: vis,
+                action: HitAction::DeleteTodo(*id),
+            });
+        }
+
+        let row_hover = state.hover_action == Some(HitAction::ToggleTodo(*id));
+        renderer.draw_rounded_card(
+            row,
+            9.0,
+            if row_hover {
+                rgba(255, 255, 255, 0.065)
+            } else {
+                rgba(255, 255, 255, 0.03)
+            },
+            Some(tokens.card_rim_bottom),
+        )?;
+
+        // Checkbox
+        let cb = RectF::new(row.x + 10.0, row.y + 9.0, 16.0, 16.0);
+        if *done {
+            renderer.draw_rounded_card(cb, 5.0, tokens.accent, None)?;
+            unsafe {
+                let b = renderer.solid_brush(tokens.accent_text_on)?;
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cb.x + 4.0,
+                        y: cb.y + 8.5,
+                    },
+                    D2D_POINT_2F {
+                        x: cb.x + 7.0,
+                        y: cb.y + 11.5,
+                    },
+                    &b,
+                    1.6,
+                    None,
+                );
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cb.x + 7.0,
+                        y: cb.y + 11.5,
+                    },
+                    D2D_POINT_2F {
+                        x: cb.x + 12.0,
+                        y: cb.y + 5.0,
+                    },
+                    &b,
+                    1.6,
+                    None,
+                );
+            }
+        } else {
+            renderer.draw_rounded_card(cb, 5.0, rgba(0, 0, 0, 0.2), Some(tokens.card_rim_top))?;
+        }
+
+        renderer.draw_text(
+            text,
+            &renderer.font_small,
+            RectF::new(row.x + 34.0, row.y, row.w - 66.0, row.h),
+            if *done {
+                tokens.text_muted
+            } else {
+                tokens.text_primary
+            },
+            TextAlign::LeftCenter,
+        )?;
+
+        let del_hover = state.hover_action == Some(HitAction::DeleteTodo(*id));
+        if del_hover {
+            renderer.draw_rounded_card(del_rect, 6.0, rgba(242, 95, 92, 0.20), None)?;
+        }
+        icons::draw_close_x(
+            renderer,
+            del_rect.x + del_rect.w * 0.5,
+            del_rect.y + del_rect.h * 0.5,
+            3.4,
+            if del_hover {
+                tokens.danger
+            } else {
+                tokens.text_muted
+            },
+        )?;
+    }
+
+    if max_scroll > 0.5 {
+        let track_x = list_rect.x + list_rect.w - 3.5;
+        let thumb_h = ((list_rect.h / total_h) * list_rect.h).clamp(20.0, list_rect.h * 0.8);
+        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = list_rect.y + ratio * (list_rect.h - thumb_h);
+        renderer.draw_rounded_card(
+            RectF::new(track_x, thumb_y, 3.0, thumb_h),
+            1.5,
+            tokens.text_muted,
+            None,
+        )?;
+    }
+
+    renderer.pop_clip();
+    Ok(())
+}

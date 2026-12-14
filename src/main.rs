@@ -1,0 +1,1465 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod render;
+mod state;
+mod sys;
+mod theme;
+
+use crate::config::{AppConfig, RgbColor, VisibilityMode};
+use crate::render::GlassRenderer;
+use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, TabId};
+use crate::sys::fullscreen::{
+    is_cursor_in_top_trigger, is_fullscreen_app_active, primary_monitor_rect,
+};
+use crate::sys::shelf::{
+    start_ole_drag_out, AthenaDropTarget, WM_SHELF_DRAG_LEAVE, WM_SHELF_DRAG_OVER,
+    WM_SHELF_DROPPED,
+};
+use crate::sys::tray::{
+    TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE,
+    CMD_VIS_SMART, WM_TRAY_ICON,
+};
+use crate::sys::worker::{SystemCommand, SystemWorker, WM_SYSTEM_UPDATE};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{
+    IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE, IDC_ARROW, IDC_HAND, MSG,
+    SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::w;
+
+const TIMER_ANIM: usize = 1;
+const TIMER_MONITOR: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+
+struct Runtime {
+    hwnd: HWND,
+    state: AppState,
+    renderer: GlassRenderer,
+    tray: Option<TrayIcon>,
+    worker: SystemWorker,
+    dpi_scale: f32,
+    anim_timer_active: bool,
+    mouse_tracking: bool,
+    prev_lbutton_down: bool,
+    window_visible: bool,
+    last_brightness_sent: Option<u8>,
+    last_volume_sent: f32,
+    last_mic_volume_sent: f32,
+    shelf_dragging_out: Arc<AtomicBool>,
+    shelf_drag_pending: Option<(Vec<String>, (f32, f32))>,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = OleInitialize(None);
+
+        let _mutex = CreateMutexW(None, false, w!("Local\\AthenaNotchSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            OleUninitialize();
+            return;
+        }
+
+        let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class_name = w!("AthenaGlassNotchWnd");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+
+        if RegisterClassExW(&wc) == 0 {
+            OleUninitialize();
+            return;
+        }
+
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let _hwnd = match CreateWindowExW(
+            ex_style,
+            class_name,
+            w!("Athena"),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            260,
+            60,
+            None,
+            None,
+            hinstance,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => {
+                OleUninitialize();
+                return;
+            }
+        };
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        RUNTIME.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        OleUninitialize();
+        std::process::exit(0);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cfg = AppConfig::load();
+            let mut state = AppState::new(cfg);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let dpi_scale = dpi / 96.0;
+
+            let (cw, ch) = GlassRenderer::canvas_size_dips(&state);
+            let init_w = (cw * dpi_scale).ceil() as u32;
+            let init_h = (ch * dpi_scale).ceil() as u32;
+
+            let Ok(mut renderer) = GlassRenderer::new(hwnd, init_w, init_h) else {
+                PostQuitMessage(1);
+                return LRESULT(-1);
+            };
+            let tray = Some(TrayIcon::new(hwnd));
+            let worker = SystemWorker::start(hwnd);
+            let _ = AddClipboardFormatListener(hwnd);
+
+            let shelf_dragging_out = Arc::new(AtomicBool::new(false));
+            let drop_target: IDropTarget =
+                AthenaDropTarget::new(hwnd, worker.tx.clone(), Arc::clone(&shelf_dragging_out))
+                    .into();
+            let _ = RegisterDragDrop(hwnd, &drop_target);
+
+            let mon = primary_monitor_rect();
+            state.fullscreen_active = is_fullscreen_app_active(hwnd);
+            let mut window_visible = true;
+            if state.should_hide() {
+                state.hide_progress = 1.0;
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                window_visible = false;
+            } else {
+                let _ = renderer.render_and_present(hwnd, &mut state, mon, dpi_scale);
+            }
+
+            let _ = SetTimer(hwnd, TIMER_MONITOR, 90, None);
+
+            RUNTIME.with(|cell| {
+                *cell.borrow_mut() = Some(Runtime {
+                    hwnd,
+                    state,
+                    renderer,
+                    tray,
+                    worker,
+                    dpi_scale,
+                    anim_timer_active: false,
+                    mouse_tracking: false,
+                    prev_lbutton_down: false,
+                    window_visible,
+                    last_brightness_sent: None,
+                    last_volume_sent: -1.0,
+                    last_mic_volume_sent: -1.0,
+                    shelf_dragging_out,
+                    shelf_drag_pending: None,
+                });
+            });
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if rt.window_visible && !rt.anim_timer_active {
+                        present_now(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SYSTEM_UPDATE => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                let prev_media_active = rt.state.live.media.active;
+                if let Ok(snap) = rt.worker.snapshot.lock() {
+                    let mut next = snap.clone();
+                    // Preserve smooth drag feedback while user is actively dragging sliders
+                    if rt.state.active_drag == Some(ActiveDrag::Volume) {
+                        next.audio.volume = rt.state.live.audio.volume;
+                        next.audio.muted = rt.state.live.audio.muted;
+                    }
+                    if rt.state.active_drag == Some(ActiveDrag::MicVolume) {
+                        next.audio.mic_volume = rt.state.live.audio.mic_volume;
+                        next.audio.mic_muted = rt.state.live.audio.mic_muted;
+                    }
+                    if rt.state.active_drag == Some(ActiveDrag::Brightness) {
+                        next.controls.brightness = rt.state.live.controls.brightness;
+                    }
+                    rt.state.live = next;
+                }
+                rt.state.dirty = true;
+
+                if rt.state.live.media.active != prev_media_active
+                    || rt.state.live.media.playing
+                    || rt.state.is_animating()
+                {
+                    ensure_anim_timer(rt);
+                }
+                if rt.window_visible && !rt.anim_timer_active {
+                    present_now(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if id == TIMER_ANIM {
+                    tick_animation(rt);
+                } else if id == TIMER_MONITOR {
+                    tick_monitor(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut pending_ole_drag: Option<(Vec<String>, Arc<AtomicBool>)> = None;
+
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if !rt.mouse_tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        rt.mouse_tracking = true;
+                    }
+                }
+                let dip_x = x / rt.dpi_scale;
+                let dip_y = y / rt.dpi_scale;
+
+                if let Some((_, (sx, sy))) = rt.shelf_drag_pending {
+                    let lbutton_held =
+                        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    if !lbutton_held {
+                        rt.shelf_drag_pending = None;
+                    } else if (dip_x - sx).hypot(dip_y - sy) > 5.0 {
+                        if let Some((paths, _)) = rt.shelf_drag_pending.take() {
+                            pending_ole_drag =
+                                Some((paths, Arc::clone(&rt.shelf_dragging_out)));
+                        }
+                        return;
+                    }
+                }
+
+                if let Some(drag) = rt.state.active_drag {
+                    handle_drag_move(rt, drag, dip_x);
+                    return;
+                }
+
+                if rt.state.update_hover(Some((dip_x, dip_y))) {
+                    present_now(rt);
+                }
+            });
+
+            if let Some((paths, flag)) = pending_ole_drag {
+                let _ = start_ole_drag_out(&paths, &flag);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                let notches = -(delta as f32 / 120.0);
+                if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Controls
+                    && rt.state.controls_view != ControlsSubView::Main
+                    && rt.state.picker_max_scroll > 0.5
+                {
+                    rt.state.picker_scroll_target = (rt.state.picker_scroll_target
+                        + notches * 52.0)
+                        .clamp(0.0, rt.state.picker_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Clipboard
+                    && rt.state.clip_max_scroll > 0.5
+                {
+                    rt.state.clip_scroll_target = (rt.state.clip_scroll_target + notches * 56.0)
+                        .clamp(0.0, rt.state.clip_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Today
+                    && rt.state.todo_max_scroll > 0.5
+                {
+                    rt.state.todo_scroll_target = (rt.state.todo_scroll_target + notches * 42.0)
+                        .clamp(0.0, rt.state.todo_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Apps
+                    && rt.state.apps_max_scroll > 0.5
+                {
+                    rt.state.apps_scroll_target = (rt.state.apps_scroll_target + notches * 64.0)
+                        .clamp(0.0, rt.state.apps_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Wallpaper
+                    && rt.state.wp_max_scroll > 0.5
+                {
+                    rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 120.0)
+                        .clamp(0.0, rt.state.wp_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Shelf
+                    && rt.state.shelf_max_scroll > 0.5
+                {
+                    rt.state.shelf_scroll_target = (rt.state.shelf_scroll_target + notches * 64.0)
+                        .clamp(0.0, rt.state.shelf_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SHELF_DRAG_OVER => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                rt.state.shelf_drag_hover = true;
+                rt.state.active_tab = TabId::Shelf;
+                rt.state.settings_open = false;
+                if !rt.state.expanded {
+                    expand_panel(rt, false);
+                } else {
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    present_now(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SHELF_DRAG_LEAVE | WM_SHELF_DROPPED => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                rt.state.shelf_drag_hover = false;
+                rt.state.dirty = true;
+                present_now(rt);
+            });
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow().as_ref() {
+                    let _ = rt.worker.tx.send(SystemCommand::CaptureClipboard);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                rt.mouse_tracking = false;
+                if rt.state.active_drag.is_none() && rt.state.update_hover(None) {
+                    present_now(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let show_hand = RUNTIME.with(|cell| {
+                let borrow = cell.borrow();
+                borrow
+                    .as_ref()
+                    .map(|rt| rt.state.hover_action.is_some() || rt.state.active_drag.is_some())
+                    .unwrap_or(false)
+            });
+            if show_hand {
+                if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                    windows::Win32::UI::WindowsAndMessaging::SetCursor(cur);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                let dip_x = x / rt.dpi_scale;
+                let dip_y = y / rt.dpi_scale;
+                let _ = rt.state.update_hover(Some((dip_x, dip_y)));
+                if let Some(action) = rt.state.hover_action {
+                    handle_hit_action(rt, action, dip_x, dip_y);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                rt.shelf_drag_pending = None;
+                if let Some(drag) = rt.state.active_drag.take() {
+                    let _ = ReleaseCapture();
+                    match drag {
+                        ActiveDrag::Frost => rt.state.config.save(),
+                        ActiveDrag::Volume => {
+                            let _ = rt
+                                .worker
+                                .tx
+                                .send(SystemCommand::SetVolume(rt.state.live.audio.volume));
+                        }
+                        ActiveDrag::MicVolume => {
+                            let _ = rt
+                                .worker
+                                .tx
+                                .send(SystemCommand::SetMicVolume(rt.state.live.audio.mic_volume));
+                        }
+                        ActiveDrag::Brightness => {
+                            if let Some(b) = rt.state.live.controls.brightness {
+                                let _ = rt.worker.tx.send(SystemCommand::SetBrightness(b));
+                            }
+                        }
+                    }
+                    rt.state.dirty = true;
+                    present_now(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ch = char::from_u32(wparam.0 as u32);
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if rt.state.hex_input_active {
+                    if let Some(c) = ch {
+                        if c.is_ascii_hexdigit() && rt.state.hex_buffer.len() < 6 {
+                            rt.state.hex_buffer.push(c.to_ascii_uppercase());
+                            rt.state.hex_error = false;
+                            rt.state.dirty = true;
+                            present_now(rt);
+                        }
+                    }
+                } else if rt.state.clip_search_active {
+                    if let Some(c) = ch {
+                        if !c.is_control() && rt.state.clip_search.chars().count() < 64 {
+                            rt.state.clip_search.push(c);
+                            rt.state.clip_scroll_target = 0.0;
+                            rt.state.clip_scroll_anim = 0.0;
+                            rt.state.dirty = true;
+                            present_now(rt);
+                        }
+                    }
+                } else if rt.state.todo_input_active {
+                    if let Some(c) = ch {
+                        if !c.is_control() && rt.state.todo_buffer.chars().count() < 96 {
+                            rt.state.todo_buffer.push(c);
+                            rt.state.dirty = true;
+                            present_now(rt);
+                        }
+                    }
+                } else if rt.state.apps_search_active {
+                    if let Some(c) = ch {
+                        if !c.is_control() && rt.state.apps_search.chars().count() < 48 {
+                            rt.state.apps_search.push(c);
+                            rt.state.apps_scroll_target = 0.0;
+                            rt.state.apps_scroll_anim = 0.0;
+                            rt.state.dirty = true;
+                            present_now(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if rt.state.hex_input_active {
+                    if vk == VK_BACK.0 {
+                        rt.state.hex_buffer.pop();
+                        rt.state.hex_error = false;
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_RETURN.0 {
+                        if let Some(color) = RgbColor::from_hex(&rt.state.hex_buffer) {
+                            rt.state.config.accent = color;
+                            rt.state.config.save();
+                            rt.state.hex_input_active = false;
+                            rt.state.hex_error = false;
+                            set_no_activate(rt.hwnd, true);
+                        } else {
+                            rt.state.hex_error = true;
+                        }
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_ESCAPE.0 {
+                        rt.state.hex_input_active = false;
+                        rt.state.hex_error = false;
+                        set_no_activate(rt.hwnd, true);
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    }
+                } else if rt.state.clip_search_active {
+                    if vk == VK_BACK.0 {
+                        rt.state.clip_search.pop();
+                        rt.state.clip_scroll_target = 0.0;
+                        rt.state.clip_scroll_anim = 0.0;
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                        rt.state.clip_search_active = false;
+                        set_no_activate(rt.hwnd, true);
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    }
+                } else if rt.state.todo_input_active {
+                    if vk == VK_BACK.0 {
+                        rt.state.todo_buffer.pop();
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_RETURN.0 {
+                        let text = std::mem::take(&mut rt.state.todo_buffer);
+                        if !text.trim().is_empty() {
+                            rt.state.todo_scroll_target = 0.0;
+                            rt.state.todo_scroll_anim = 0.0;
+                            let _ = rt.worker.tx.send(SystemCommand::AddTodo(text));
+                        }
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_ESCAPE.0 {
+                        rt.state.todo_input_active = false;
+                        set_no_activate(rt.hwnd, true);
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    }
+                } else if rt.state.apps_search_active {
+                    if vk == VK_BACK.0 {
+                        rt.state.apps_search.pop();
+                        rt.state.apps_scroll_target = 0.0;
+                        rt.state.apps_scroll_anim = 0.0;
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_RETURN.0 {
+                        let q = rt.state.apps_search.trim().to_ascii_lowercase();
+                        let top_id = rt
+                            .state
+                            .live
+                            .apps
+                            .iter()
+                            .find(|a| q.is_empty() || a.name_lower.contains(&q))
+                            .map(|a| a.id);
+                        if let Some(id) = top_id {
+                            collapse_panel(rt);
+                            let _ = rt.worker.tx.send(SystemCommand::LaunchApp(id));
+                        }
+                    } else if vk == VK_ESCAPE.0 {
+                        rt.state.apps_search_active = false;
+                        set_no_activate(rt.hwnd, true);
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    }
+                } else if vk == VK_ESCAPE.0 && rt.state.pending_power.is_some() {
+                    rt.state.pending_power = None;
+                    rt.state.dirty = true;
+                    present_now(rt);
+                } else if vk == VK_ESCAPE.0 && rt.state.expanded {
+                    collapse_panel(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if event == WM_LBUTTONUP {
+                RUNTIME.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else {
+                        return;
+                    };
+                    if rt.state.expanded {
+                        collapse_panel(rt);
+                    } else {
+                        expand_panel(rt, false);
+                    }
+                });
+            } else if event == WM_RBUTTONUP {
+                let cmd = RUNTIME.with(|cell| {
+                    let borrow = cell.borrow();
+                    let rt = borrow.as_ref()?;
+                    rt.tray
+                        .as_ref()?
+                        .show_context_menu(rt.state.config.visibility_mode, rt.state.expanded)
+                });
+                if let Some(cmd) = cmd {
+                    handle_tray_command(cmd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(rt) = borrow.as_mut() {
+                    rt.state.dirty = true;
+                    if rt.window_visible {
+                        present_now(rt);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = RevokeDragDrop(hwnd);
+            let _ = RemoveClipboardFormatListener(hwnd);
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_MONITOR);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn set_no_activate(hwnd: HWND, no_activate: bool) {
+    let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let next = if no_activate {
+        style | WS_EX_NOACTIVATE.0
+    } else {
+        style & !WS_EX_NOACTIVATE.0
+    };
+    if next != style {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+    }
+    if !no_activate {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe fn ensure_visible(rt: &mut Runtime) {
+    if !rt.window_visible {
+        let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
+        rt.window_visible = true;
+    }
+}
+
+unsafe fn sync_window_visibility(rt: &mut Runtime) {
+    if rt.state.should_hide() && rt.state.hide_progress >= 0.99 {
+        if rt.window_visible {
+            let _ = ShowWindow(rt.hwnd, SW_HIDE);
+            rt.window_visible = false;
+        }
+    } else {
+        ensure_visible(rt);
+    }
+    rt.worker
+        .active_ui
+        .store(rt.state.expanded || rt.state.peeking, Ordering::Relaxed);
+    rt.worker.stats_active.store(
+        rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Stats,
+        Ordering::Relaxed,
+    );
+    rt.worker.apps_active.store(
+        rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Apps,
+        Ordering::Relaxed,
+    );
+    rt.worker.wallpaper_active.store(
+        rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Wallpaper,
+        Ordering::Relaxed,
+    );
+}
+
+unsafe fn ensure_anim_timer(rt: &mut Runtime) {
+    if !rt.anim_timer_active {
+        let _ = SetTimer(rt.hwnd, TIMER_ANIM, 10, None);
+        rt.anim_timer_active = true;
+    }
+}
+
+unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
+    let keep_wave = rt.window_visible && rt.state.live.media.playing;
+    if !rt.state.is_animating() && !keep_wave && rt.anim_timer_active {
+        let _ = KillTimer(rt.hwnd, TIMER_ANIM);
+        rt.anim_timer_active = false;
+    }
+}
+
+unsafe fn present_now(rt: &mut Runtime) {
+    sync_window_visibility(rt);
+    if !rt.window_visible {
+        return;
+    }
+    let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
+    rt.dpi_scale = dpi / 96.0;
+    let mon = primary_monitor_rect();
+    let _ = rt
+        .renderer
+        .render_and_present(rt.hwnd, &mut rt.state, mon, rt.dpi_scale);
+}
+
+unsafe fn tick_animation(rt: &mut Runtime) {
+    if rt.state.step_animations() || (rt.window_visible && rt.state.live.media.playing) {
+        present_now(rt);
+    }
+    sync_window_visibility(rt);
+    stop_anim_timer_if_idle(rt);
+}
+
+unsafe fn tick_monitor(rt: &mut Runtime) {
+    let mon = primary_monitor_rect();
+
+    // 1. Update fullscreen state
+    let fs = is_fullscreen_app_active(rt.hwnd);
+    if fs != rt.state.fullscreen_active {
+        rt.state.fullscreen_active = fs;
+        rt.state.dirty = true;
+        if !rt.state.should_hide() {
+            ensure_visible(rt);
+        }
+        ensure_anim_timer(rt);
+    }
+
+    // 2. Top-edge hover peek logic when hidden
+    let needs_peek_check = !rt.state.expanded
+        && matches!(
+            rt.state.config.visibility_mode,
+            VisibilityMode::SmartFullscreenHide | VisibilityMode::AutoHideTopHover
+        )
+        && (rt.state.config.visibility_mode == VisibilityMode::AutoHideTopHover
+            || rt.state.fullscreen_active);
+
+    if needs_peek_check {
+        let (cw, ch) = rt.state.compact_target_size();
+        let in_zone = is_cursor_in_top_trigger(
+            mon,
+            rt.dpi_scale,
+            rt.state.config.hover_trigger_width,
+            cw,
+            ch,
+            rt.state.peeking,
+        );
+        if in_zone {
+            rt.state.peek_grace_until = Some(Instant::now() + Duration::from_millis(360));
+            if !rt.state.peeking {
+                rt.state.peeking = true;
+                rt.state.dirty = true;
+                ensure_visible(rt);
+                ensure_anim_timer(rt);
+            }
+        } else if rt.state.peeking {
+            let expired = rt
+                .state
+                .peek_grace_until
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if expired {
+                rt.state.peeking = false;
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        }
+    } else if rt.state.peeking {
+        rt.state.peeking = false;
+        rt.state.dirty = true;
+        ensure_anim_timer(rt);
+    }
+
+    // 3. Click-outside-to-collapse when expanded
+    let lbutton_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+    if rt.state.expanded
+        && rt.state.active_drag.is_none()
+        && !rt.shelf_dragging_out.load(Ordering::Relaxed)
+        && lbutton_down
+        && !rt.prev_lbutton_down
+    {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let (x, y, w, h) = GlassRenderer::target_screen_bounds(&rt.state, mon, rt.dpi_scale);
+            let inside = pt.x >= x && pt.x <= x + w && pt.y >= y && pt.y <= y + h;
+            if !inside {
+                collapse_panel(rt);
+            }
+        }
+    }
+    rt.prev_lbutton_down = lbutton_down;
+
+    if rt.state.focus_running && rt.state.step_focus_timer() {
+        rt.state.dirty = true;
+    }
+
+    if rt.state.dirty && !rt.anim_timer_active {
+        present_now(rt);
+    }
+}
+
+unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
+    rt.state.expanded = true;
+    rt.state.settings_open = settings;
+    rt.state.peeking = false;
+    rt.state.dirty = true;
+    ensure_visible(rt);
+    sync_window_visibility(rt);
+    let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
+    ensure_anim_timer(rt);
+    present_now(rt);
+}
+
+unsafe fn collapse_panel(rt: &mut Runtime) {
+    rt.state.expanded = false;
+    rt.state.settings_open = false;
+    rt.state.controls_view = ControlsSubView::Main;
+    rt.state.subview_anim = 0.0;
+    rt.state.subview_target = 0.0;
+    rt.state.picker_scroll_target = 0.0;
+    rt.state.picker_scroll_anim = 0.0;
+    rt.state.hex_input_active = false;
+    rt.state.clip_search_active = false;
+    rt.state.todo_input_active = false;
+    rt.state.apps_search_active = false;
+    rt.state.hex_error = false;
+    rt.state.active_drag = None;
+    rt.shelf_drag_pending = None;
+    rt.state.shelf_drag_hover = false;
+    rt.state.pending_power = None;
+    rt.state.peeking = false;
+    set_no_activate(rt.hwnd, true);
+    rt.state.dirty = true;
+    ensure_anim_timer(rt);
+    present_now(rt);
+}
+
+unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32) {
+    match drag {
+        ActiveDrag::Frost => {
+            if let Some(t) = AppState::slider_ratio(rt.state.frost_slider_rect, dip_x) {
+                if (t - rt.state.config.glass_frost).abs() > 0.002 {
+                    rt.state.config.glass_frost = t;
+                    rt.state.dirty = true;
+                    present_now(rt);
+                }
+            }
+        }
+        ActiveDrag::Volume => {
+            if let Some(t) = AppState::slider_ratio(rt.state.volume_slider_rect, dip_x) {
+                rt.state.live.audio.volume = t;
+                rt.state.live.audio.muted = false;
+                rt.state.dirty = true;
+                if (t - rt.last_volume_sent).abs() >= 0.015 {
+                    rt.last_volume_sent = t;
+                    let _ = rt.worker.tx.send(SystemCommand::SetVolume(t));
+                }
+                present_now(rt);
+            }
+        }
+        ActiveDrag::MicVolume => {
+            if let Some(t) = AppState::slider_ratio(rt.state.mic_volume_slider_rect, dip_x) {
+                rt.state.live.audio.mic_volume = t;
+                rt.state.live.audio.mic_muted = false;
+                rt.state.dirty = true;
+                if (t - rt.last_mic_volume_sent).abs() >= 0.015 {
+                    rt.last_mic_volume_sent = t;
+                    let _ = rt.worker.tx.send(SystemCommand::SetMicVolume(t));
+                }
+                present_now(rt);
+            }
+        }
+        ActiveDrag::Brightness => {
+            if let Some(t) = AppState::slider_ratio(rt.state.brightness_slider_rect, dip_x) {
+                let pct = (t * 100.0).round() as u8;
+                rt.state.live.controls.brightness = Some(pct);
+                rt.state.dirty = true;
+                if rt.last_brightness_sent != Some(pct) {
+                    rt.last_brightness_sent = Some(pct);
+                    let _ = rt.worker.tx.send(SystemCommand::SetBrightness(pct));
+                }
+                present_now(rt);
+            }
+        }
+    }
+}
+
+unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip_y: f32) {
+    match action {
+        HitAction::ExpandPill => expand_panel(rt, false),
+        HitAction::Collapse => collapse_panel(rt),
+        HitAction::SelectTab(tab) => {
+            rt.state.active_tab = tab;
+            rt.state.settings_open = false;
+            rt.state.controls_view = ControlsSubView::Main;
+            rt.state.subview_anim = 0.0;
+            rt.state.subview_target = 0.0;
+            rt.state.picker_scroll_target = 0.0;
+            rt.state.picker_scroll_anim = 0.0;
+            rt.state.pending_power = None;
+            rt.state.clip_search_active = false;
+            rt.state.todo_input_active = false;
+            rt.state.apps_search_active = false;
+            rt.state.hex_input_active = false;
+            set_no_activate(rt.hwnd, true);
+            rt.state.dirty = true;
+            sync_window_visibility(rt);
+            let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::ToggleSettings => {
+            rt.state.settings_open = !rt.state.settings_open;
+            if !rt.state.settings_open {
+                rt.state.hex_input_active = false;
+                set_no_activate(rt.hwnd, true);
+            } else {
+                rt.state.clip_search_active = false;
+                rt.state.todo_input_active = false;
+                rt.state.apps_search_active = false;
+                set_no_activate(rt.hwnd, true);
+            }
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::SetVisibility(mode) => {
+            rt.state.config.visibility_mode = mode;
+            rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::SetPosture(posture) => {
+            rt.state.config.posture = posture;
+            rt.state.config.save();
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::FrostSlider => {
+            rt.state.active_drag = Some(ActiveDrag::Frost);
+            SetCapture(rt.hwnd);
+            handle_drag_move(rt, ActiveDrag::Frost, dip_x);
+        }
+        HitAction::VolumeSlider => {
+            rt.state.active_drag = Some(ActiveDrag::Volume);
+            SetCapture(rt.hwnd);
+            handle_drag_move(rt, ActiveDrag::Volume, dip_x);
+        }
+        HitAction::MicVolumeSlider => {
+            rt.state.active_drag = Some(ActiveDrag::MicVolume);
+            SetCapture(rt.hwnd);
+            handle_drag_move(rt, ActiveDrag::MicVolume, dip_x);
+        }
+        HitAction::BrightnessSlider => {
+            rt.state.active_drag = Some(ActiveDrag::Brightness);
+            SetCapture(rt.hwnd);
+            handle_drag_move(rt, ActiveDrag::Brightness, dip_x);
+        }
+        HitAction::SelectAccent(color) => {
+            rt.state.config.accent = color;
+            rt.state.config.save();
+            rt.state.hex_input_active = false;
+            set_no_activate(rt.hwnd, true);
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::OpenCustomHexPrompt => {
+            rt.state.hex_input_active = true;
+            rt.state.hex_buffer = rt
+                .state
+                .config
+                .accent
+                .to_hex()
+                .trim_start_matches('#')
+                .to_string();
+            rt.state.hex_error = false;
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ToggleWifi => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleWifi);
+        }
+        HitAction::ToggleBluetooth => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleBluetooth);
+        }
+        HitAction::OpenWifiPicker => {
+            rt.state.controls_view = ControlsSubView::WifiPicker;
+            rt.state.active_picker = ControlsSubView::WifiPicker;
+            rt.state.subview_target = 1.0;
+            rt.state.picker_scroll_target = 0.0;
+            rt.state.picker_scroll_anim = 0.0;
+            rt.state.live.picker_scanning = true;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::ScanWifi(true));
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::OpenBluetoothPicker => {
+            rt.state.controls_view = ControlsSubView::BluetoothPicker;
+            rt.state.active_picker = ControlsSubView::BluetoothPicker;
+            rt.state.subview_target = 1.0;
+            rt.state.picker_scroll_target = 0.0;
+            rt.state.picker_scroll_anim = 0.0;
+            rt.state.live.picker_scanning = true;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::ScanBluetooth(false));
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::OpenAudioPicker => {
+            rt.state.controls_view = ControlsSubView::AudioPicker;
+            rt.state.active_picker = ControlsSubView::AudioPicker;
+            rt.state.subview_target = 1.0;
+            rt.state.picker_scroll_target = 0.0;
+            rt.state.picker_scroll_anim = 0.0;
+            rt.state.live.picker_scanning = true;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::RefreshAudioDevices);
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::CloseControlsSubView => {
+            rt.state.controls_view = ControlsSubView::Main;
+            rt.state.subview_target = 0.0;
+            rt.state.picker_scroll_target = 0.0;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::RefreshWifi => {
+            rt.state.live.picker_scanning = true;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::ScanWifi(true));
+            present_now(rt);
+        }
+        HitAction::RefreshBluetooth => {
+            rt.state.live.picker_scanning = true;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::ScanBluetooth(true));
+            present_now(rt);
+        }
+        HitAction::RefreshAudioDevices => {
+            rt.state.live.picker_scanning = true;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::RefreshAudioDevices);
+            present_now(rt);
+        }
+        HitAction::OpenSoundSettings => {
+            let _ = rt.worker.tx.send(SystemCommand::OpenSoundSettings);
+        }
+        HitAction::ConnectWifiIdx(idx) => {
+            if let Some(net) = rt.state.live.wifi_networks.get(idx).cloned() {
+                let _ = rt.worker.tx.send(SystemCommand::ConnectWifi {
+                    profile: net.profile_name,
+                    has_profile: net.has_profile,
+                });
+            }
+        }
+        HitAction::ToggleBluetoothIdx(idx) => {
+            if let Some(dev) = rt.state.live.bt_devices.get(idx).cloned() {
+                let _ = rt.worker.tx.send(SystemCommand::ToggleBluetoothDevice {
+                    address: dev.address,
+                    paired: dev.paired,
+                    connected: dev.connected,
+                });
+            }
+        }
+        HitAction::SelectAudioOutput(idx) => {
+            if let Some(dev) = rt.state.live.audio.outputs.get(idx).cloned() {
+                let _ = rt
+                    .worker
+                    .tx
+                    .send(SystemCommand::SetDefaultAudioOutput(dev.id));
+            }
+        }
+        HitAction::SelectAudioInput(idx) => {
+            if let Some(dev) = rt.state.live.audio.inputs.get(idx).cloned() {
+                let _ = rt
+                    .worker
+                    .tx
+                    .send(SystemCommand::SetDefaultAudioInput(dev.id));
+            }
+        }
+        HitAction::ToggleMute => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleMute);
+        }
+        HitAction::ToggleMicMute => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleMicMute);
+        }
+        HitAction::ToggleNightLight => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleNightLight);
+        }
+        HitAction::ToggleDarkMode => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleDarkMode);
+        }
+        HitAction::ToggleKeepAwake => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleKeepAwake);
+        }
+        HitAction::MediaPlayPause => {
+            let _ = rt.worker.tx.send(SystemCommand::MediaPlayPause);
+        }
+        HitAction::MediaNext => {
+            let _ = rt.worker.tx.send(SystemCommand::MediaNext);
+        }
+        HitAction::MediaPrev => {
+            let _ = rt.worker.tx.send(SystemCommand::MediaPrev);
+        }
+        HitAction::RequestPower(action) => {
+            rt.state.pending_power = if rt.state.pending_power == Some(action) {
+                None
+            } else {
+                Some(action)
+            };
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::CancelPower => {
+            rt.state.pending_power = None;
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ConfirmPower => {
+            if let Some(action) = rt.state.pending_power.take() {
+                collapse_panel(rt);
+                let _ = rt.worker.tx.send(SystemCommand::ExecutePower(action));
+            }
+        }
+        HitAction::SetStatsSort(sort) => {
+            rt.state.stats_sort = sort;
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::SetStatsSort(sort));
+            let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
+            present_now(rt);
+        }
+        HitAction::ToggleSpeedTest => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleSpeedTest);
+        }
+        HitAction::FocusClipSearch => {
+            rt.state.clip_search_active = true;
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ClearClipSearch => {
+            rt.state.clip_search.clear();
+            rt.state.clip_scroll_target = 0.0;
+            rt.state.clip_scroll_anim = 0.0;
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::SetClipFilter(filter) => {
+            rt.state.clip_filter = filter;
+            rt.state.clip_search_active = false;
+            rt.state.clip_scroll_target = 0.0;
+            rt.state.clip_scroll_anim = 0.0;
+            set_no_activate(rt.hwnd, true);
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ClearUnpinnedClips => {
+            rt.state.clip_search_active = false;
+            rt.state.clip_scroll_target = 0.0;
+            rt.state.clip_scroll_anim = 0.0;
+            set_no_activate(rt.hwnd, true);
+            let _ = rt.worker.tx.send(SystemCommand::ClearUnpinnedClips);
+        }
+        HitAction::CopyClip(id) => {
+            rt.state.clip_search_active = false;
+            set_no_activate(rt.hwnd, true);
+            rt.state.clip_copied_flash = Some((id, Instant::now()));
+            rt.state.dirty = true;
+            let _ = rt.worker.tx.send(SystemCommand::CopyClip(id));
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::TogglePinClip(id) => {
+            let _ = rt.worker.tx.send(SystemCommand::TogglePinClip(id));
+        }
+        HitAction::DeleteClip(id) => {
+            let _ = rt.worker.tx.send(SystemCommand::DeleteClip(id));
+        }
+        HitAction::ToggleTempUnit => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleTempUnit);
+        }
+        HitAction::RefreshWeather => {
+            let _ = rt.worker.tx.send(SystemCommand::RefreshWeather);
+        }
+        HitAction::SetFocusPreset(secs) => {
+            rt.state.focus_running = false;
+            rt.state.focus_duration_secs = secs;
+            rt.state.focus_remaining_secs = secs as f32;
+            rt.state.focus_finished_flash = None;
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ToggleFocusTimer => {
+            if rt.state.focus_running {
+                let _ = rt.state.step_focus_timer();
+                rt.state.focus_running = false;
+            } else {
+                if rt.state.focus_remaining_secs <= 0.5 {
+                    rt.state.focus_remaining_secs = rt.state.focus_duration_secs as f32;
+                }
+                rt.state.focus_finished_flash = None;
+                rt.state.focus_last_tick = Instant::now();
+                rt.state.focus_running = true;
+            }
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ResetFocusTimer => {
+            rt.state.focus_running = false;
+            rt.state.focus_remaining_secs = rt.state.focus_duration_secs as f32;
+            rt.state.focus_finished_flash = None;
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::FocusTodoInput => {
+            rt.state.todo_input_active = true;
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ToggleTodo(id) => {
+            rt.state.todo_input_active = false;
+            set_no_activate(rt.hwnd, true);
+            let _ = rt.worker.tx.send(SystemCommand::ToggleTodo(id));
+        }
+        HitAction::DeleteTodo(id) => {
+            let _ = rt.worker.tx.send(SystemCommand::DeleteTodo(id));
+        }
+        HitAction::ClearDoneTodos => {
+            rt.state.todo_scroll_target = 0.0;
+            rt.state.todo_scroll_anim = 0.0;
+            let _ = rt.worker.tx.send(SystemCommand::ClearDoneTodos);
+        }
+        HitAction::FocusAppsSearch => {
+            rt.state.apps_search_active = true;
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::ClearAppsSearch => {
+            rt.state.apps_search.clear();
+            rt.state.apps_scroll_target = 0.0;
+            rt.state.apps_scroll_anim = 0.0;
+            rt.state.dirty = true;
+            present_now(rt);
+        }
+        HitAction::RefreshApps => {
+            let _ = rt.worker.tx.send(SystemCommand::RefreshApps);
+        }
+        HitAction::LaunchApp(id) => {
+            collapse_panel(rt);
+            let _ = rt.worker.tx.send(SystemCommand::LaunchApp(id));
+        }
+        HitAction::SelectWallpaper(id) => {
+            if rt.state.wp_selected_id == Some(id) {
+                let _ = rt.worker.tx.send(SystemCommand::SetWallpaper(id));
+            } else {
+                rt.state.wp_selected_id = Some(id);
+                rt.state.dirty = true;
+                present_now(rt);
+            }
+        }
+        HitAction::ApplyWallpaper => {
+            let target = rt
+                .state
+                .wp_selected_id
+                .or_else(|| rt.state.live.wallpapers.first().map(|w| w.id));
+            if let Some(id) = target {
+                let _ = rt.worker.tx.send(SystemCommand::SetWallpaper(id));
+            }
+        }
+        HitAction::RefreshWallpapers => {
+            let _ = rt.worker.tx.send(SystemCommand::RefreshWallpapers);
+        }
+        HitAction::PickWallpaperFolder => {
+            let _ = rt.worker.tx.send(SystemCommand::PickWallpaperFolder);
+        }
+        HitAction::ScrollWallpapers(step) => {
+            if rt.state.wp_max_scroll > 0.5 {
+                rt.state.wp_scroll_target = (rt.state.wp_scroll_target + step as f32 * 206.0)
+                    .clamp(0.0, rt.state.wp_max_scroll);
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+                present_now(rt);
+            }
+        }
+        HitAction::ShelfItemDrag(id) => {
+            if let Some(item) = rt.state.live.shelf.iter().find(|i| i.id == id) {
+                rt.shelf_drag_pending = Some((vec![item.path.clone()], (dip_x, dip_y)));
+            }
+        }
+        HitAction::DragAllShelf => {
+            let paths: Vec<String> = rt
+                .state
+                .live
+                .shelf
+                .iter()
+                .map(|i| i.path.clone())
+                .collect();
+            if !paths.is_empty() {
+                rt.shelf_drag_pending = Some((paths, (dip_x, dip_y)));
+            }
+        }
+        HitAction::RemoveShelfItem(id) => {
+            rt.shelf_drag_pending = None;
+            let _ = rt.worker.tx.send(SystemCommand::RemoveShelfItem(id));
+        }
+        HitAction::AddShelfFiles => {
+            let _ = rt.worker.tx.send(SystemCommand::PickShelfFiles);
+        }
+        HitAction::ClearShelf => {
+            rt.shelf_drag_pending = None;
+            rt.state.shelf_scroll_target = 0.0;
+            rt.state.shelf_scroll_anim = 0.0;
+            let _ = rt.worker.tx.send(SystemCommand::ClearShelf);
+        }
+    }
+}
+
+unsafe fn handle_tray_command(cmd: u32) {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        match cmd {
+            CMD_TOGGLE_EXPAND => {
+                if rt.state.expanded {
+                    collapse_panel(rt);
+                } else {
+                    expand_panel(rt, false);
+                }
+            }
+            CMD_OPEN_SETTINGS => expand_panel(rt, true),
+            CMD_VIS_SMART => {
+                rt.state.config.visibility_mode = VisibilityMode::SmartFullscreenHide;
+                rt.state.config.save();
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+                present_now(rt);
+            }
+            CMD_VIS_ALWAYS => {
+                rt.state.config.visibility_mode = VisibilityMode::AlwaysVisible;
+                rt.state.config.save();
+                rt.state.dirty = true;
+                ensure_visible(rt);
+                ensure_anim_timer(rt);
+                present_now(rt);
+            }
+            CMD_VIS_AUTOHIDE => {
+                rt.state.config.visibility_mode = VisibilityMode::AutoHideTopHover;
+                rt.state.config.save();
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+                present_now(rt);
+            }
+            CMD_QUIT => {
+                let _ = DestroyWindow(rt.hwnd);
+            }
+            _ => {}
+        }
+    });
+}
