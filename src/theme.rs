@@ -67,6 +67,7 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
+    #[allow(dead_code)]
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self::with_accent(cfg, cfg.accent)
     }

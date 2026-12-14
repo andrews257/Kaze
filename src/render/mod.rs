@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1HwndRenderTarget,
     ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -94,7 +94,7 @@ pub struct GlassRenderer {
     set_wca: Option<SetWindowCompositionAttributeFn>,
     cached_solid: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
-    noise_bmp: Option<ID2D1Bitmap>,
+    noise_brush: Option<ID2D1BitmapBrush>,
     last_gradient_color: u32,
     last_bounds: (i32, i32, i32, i32),
     last_px_size: (u32, u32),
@@ -158,7 +158,14 @@ impl GlassRenderer {
                 },
                 None,
             )?;
-            let noise_bmp = create_glass_grain_bitmap(&rt);
+            let noise_brush = create_glass_grain_bitmap(&rt).and_then(|grain| {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_WRAP,
+                    extendModeY: D2D1_EXTEND_MODE_WRAP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
+            });
 
             let font_title = create_text_format(
                 &dwrite_factory,
@@ -308,7 +315,7 @@ impl GlassRenderer {
                 set_wca,
                 cached_solid,
                 round_stroke,
-                noise_bmp,
+                noise_brush,
                 last_gradient_color: 0,
                 last_bounds: (0, 0, 0, 0),
                 last_px_size: (initial_w.max(4), initial_h.max(4)),
@@ -619,15 +626,8 @@ impl GlassRenderer {
             }
 
             // Ultra-fine frosted micro-grain texture (prevents gradient banding)
-            if let Some(ref grain) = self.noise_bmp {
-                let props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                    extendModeX: D2D1_EXTEND_MODE_WRAP,
-                    extendModeY: D2D1_EXTEND_MODE_WRAP,
-                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                };
-                if let Ok(grain_brush) = self.rt.CreateBitmapBrush(grain, Some(&props), None) {
-                    self.rt.FillRectangle(&to_d2d_rect(full), &grain_brush);
-                }
+            if let Some(ref grain_brush) = self.noise_brush {
+                self.rt.FillRectangle(&to_d2d_rect(full), grain_brush);
             }
 
             // Outer & inner optical glass rims
