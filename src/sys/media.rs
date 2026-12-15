@@ -1,7 +1,11 @@
 use std::sync::Arc;
+use std::time::Instant;
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
 use windows::Win32::Graphics::Imaging::{
@@ -11,6 +15,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::core::Interface;
 
 #[derive(Debug, Clone)]
 pub struct DecodedThumb {
@@ -20,7 +25,7 @@ pub struct DecodedThumb {
     pub bgra: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MediaState {
     pub active: bool,
     pub playing: bool,
@@ -32,26 +37,130 @@ pub struct MediaState {
     pub art: Option<Arc<DecodedThumb>>,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub playback_rate: f64,
+    pub sampled_at: Option<Instant>,
+    pub timeline_updated_ticks: i64,
+}
+
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            playing: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            app_id: String::new(),
+            art_key: String::new(),
+            art: None,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            playback_rate: 1.0,
+            sampled_at: None,
+            timeline_updated_ticks: 0,
+        }
+    }
+}
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct SessionEvents {
+    session: GlobalSystemMediaTransportControlsSession,
+    timeline_token: Option<EventRegistrationToken>,
+    playback_token: Option<EventRegistrationToken>,
+    media_token: Option<EventRegistrationToken>,
+}
+
+impl SessionEvents {
+    fn attach(session: GlobalSystemMediaTransportControlsSession, wake: &WakeCallback) -> Self {
+        let w1 = Arc::clone(wake);
+        let timeline_token = session
+            .TimelinePropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                TimelinePropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                w1();
+                Ok(())
+            }))
+            .ok();
+
+        let w2 = Arc::clone(wake);
+        let playback_token = session
+            .PlaybackInfoChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                w2();
+                Ok(())
+            }))
+            .ok();
+
+        let w3 = Arc::clone(wake);
+        let media_token = session
+            .MediaPropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                w3();
+                Ok(())
+            }))
+            .ok();
+
+        Self {
+            session,
+            timeline_token,
+            playback_token,
+            media_token,
+        }
+    }
+}
+
+impl Drop for SessionEvents {
+    fn drop(&mut self) {
+        if let Some(tok) = self.timeline_token.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(tok);
+        }
+        if let Some(tok) = self.playback_token.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+        if let Some(tok) = self.media_token.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+    }
 }
 
 pub struct MediaController {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    manager_session_token: Option<EventRegistrationToken>,
+    session_events: Option<SessionEvents>,
+    wake_cb: Option<WakeCallback>,
     last_art_key: String,
     cached_art: Option<Arc<DecodedThumb>>,
     art_retry_count: u8,
 }
 
+impl Drop for MediaController {
+    fn drop(&mut self) {
+        self.session_events = None;
+        if let (Some(mgr), Some(tok)) = (&self.manager, self.manager_session_token.take()) {
+            let _ = mgr.RemoveCurrentSessionChanged(tok);
+        }
+    }
+}
+
 impl MediaController {
-    pub fn new() -> Self {
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .ok()
-            .and_then(|op| op.get().ok());
-        Self {
-            manager,
+    pub fn new(wake_cb: Option<WakeCallback>) -> Self {
+        let mut ctrl = Self {
+            manager: None,
+            manager_session_token: None,
+            session_events: None,
+            wake_cb,
             last_art_key: String::new(),
             cached_art: None,
             art_retry_count: 0,
-        }
+        };
+        let _ = ctrl.ensure_manager();
+        ctrl
     }
 
     fn ensure_manager(&mut self) -> Option<&GlobalSystemMediaTransportControlsSessionManager> {
@@ -59,33 +168,71 @@ impl MediaController {
             self.manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .ok()
                 .and_then(|op| op.get().ok());
+            if let (Some(mgr), Some(wake)) = (&self.manager, &self.wake_cb) {
+                let w = Arc::clone(wake);
+                self.manager_session_token = mgr
+                    .CurrentSessionChanged(&TypedEventHandler::<
+                        GlobalSystemMediaTransportControlsSessionManager,
+                        CurrentSessionChangedEventArgs,
+                    >::new(move |_, _| {
+                        w();
+                        Ok(())
+                    }))
+                    .ok();
+            }
         }
         self.manager.as_ref()
     }
 
-    pub fn poll(&mut self) -> MediaState {
-        let Some(mgr) = self.ensure_manager() else {
-            self.clear_art();
-            return MediaState::default();
+    fn sync_session_events(&mut self, session: &GlobalSystemMediaTransportControlsSession) {
+        let Some(wake) = &self.wake_cb else {
+            return;
         };
+        let same = self
+            .session_events
+            .as_ref()
+            .is_some_and(|se| se.session.as_raw() == session.as_raw());
+        if !same {
+            self.session_events = Some(SessionEvents::attach(session.clone(), wake));
+        }
+    }
 
-        let Ok(session) = mgr.GetCurrentSession() else {
+    pub fn poll(&mut self) -> MediaState {
+        if self.ensure_manager().is_none() {
+            self.clear_art();
+            return MediaState::default();
+        }
+
+        let Ok(session) = self.manager.as_ref().unwrap().GetCurrentSession() else {
+            self.session_events = None;
             self.clear_art();
             return MediaState::default();
         };
+        self.sync_session_events(&session);
 
         let app_id = session
             .SourceAppUserModelId()
             .map(|h| simplify_app_name(&h.to_string_lossy()))
             .unwrap_or_default();
 
-        let playing = session
+        let (playing, playback_rate) = session
             .GetPlaybackInfo()
-            .and_then(|info| info.PlaybackStatus())
-            .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-            .unwrap_or(false);
+            .map(|info| {
+                let is_playing = info
+                    .PlaybackStatus()
+                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .unwrap_or(false);
+                let rate = info
+                    .PlaybackRate()
+                    .ok()
+                    .and_then(|r| r.GetDouble().ok())
+                    .filter(|r| r.is_finite() && *r > 0.05 && *r <= 8.0)
+                    .unwrap_or(1.0);
+                (is_playing, rate)
+            })
+            .unwrap_or((false, 1.0));
 
-        let (position_secs, duration_secs) = session
+        let (position_secs, duration_secs, sampled_at, timeline_updated_ticks) = session
             .GetTimelineProperties()
             .map(|tl| {
                 let start = tl.StartTime().map(|t| (t.Duration as f64) / 10_000_000.0).unwrap_or(0.0);
@@ -93,16 +240,21 @@ impl MediaController {
                 let end = tl.EndTime().map(|t| (t.Duration as f64) / 10_000_000.0).unwrap_or(0.0);
                 let dur = (end - start).max(0.0);
                 let mut rel_pos = (pos - start).max(0.0);
+                let mut updated_ticks = 0i64;
+                // Sample monotonic Instant immediately alongside FILETIME so downstream IPC work
+                // cannot skew the timeline anchor.
+                let now_instant = Instant::now();
 
                 if playing {
                     if let Ok(updated) = tl.LastUpdatedTime() {
+                        updated_ticks = updated.UniversalTime;
                         if updated.UniversalTime > 0 {
                             let ft = unsafe { GetSystemTimeAsFileTime() };
                             let now_100ns =
                                 ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64);
                             let age = (now_100ns - updated.UniversalTime) as f64 / 10_000_000.0;
-                            if (0.0..=1800.0).contains(&age) {
-                                rel_pos += age;
+                            if (-0.15..=1800.0).contains(&age) {
+                                rel_pos += age.max(0.0) * playback_rate;
                             }
                         }
                     }
@@ -110,9 +262,9 @@ impl MediaController {
                 if dur > 0.5 {
                     rel_pos = rel_pos.min(dur);
                 }
-                (rel_pos, dur)
+                (rel_pos, dur, Some(now_instant), updated_ticks)
             })
-            .unwrap_or((0.0, 0.0));
+            .unwrap_or((0.0, 0.0, Some(Instant::now()), 0));
 
         let Ok(props_op) = session.TryGetMediaPropertiesAsync() else {
             return MediaState::default();
@@ -147,7 +299,8 @@ impl MediaController {
         }
 
         // Apple Music & Spotify often populate Title slightly before Thumbnail is ready;
-        // retry decoding if cached_art is still None.
+        // retry decoding if cached_art is still None. (`sampled_at` was captured before this
+        // so any decode duration on track change is compensated automatically.)
         if self.cached_art.is_none() && self.art_retry_count < 20 {
             self.art_retry_count += 1;
             self.cached_art = props
@@ -168,6 +321,9 @@ impl MediaController {
             art: self.cached_art.clone(),
             position_secs,
             duration_secs,
+            playback_rate,
+            sampled_at,
+            timeline_updated_ticks,
         }
     }
 
@@ -216,7 +372,7 @@ fn simplify_app_name(raw: &str) -> String {
         "Apple Music".to_string()
     } else if lower.contains("chrome") {
         "Chrome".to_string()
-    } else if lower.contains("msedge") || lower.contains("edge") {
+    } else if lower.contains("msedge") {
         "Edge".to_string()
     } else if lower.contains("firefox") {
         "Firefox".to_string()
@@ -224,6 +380,10 @@ fn simplify_app_name(raw: &str) -> String {
         "Opera".to_string()
     } else if lower.contains("brave") {
         "Brave".to_string()
+    } else if lower.contains("vivaldi") {
+        "Vivaldi".to_string()
+    } else if lower.contains("arc") && lower.contains("browser") {
+        "Arc".to_string()
     } else {
         raw.split('!')
             .next()

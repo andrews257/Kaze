@@ -306,10 +306,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     rt.state.live = next;
                 }
+                rt.state
+                    .sync_media_clock(&prev_art_key, prev_media_playing);
                 if rt.state.live.media.art_key != prev_art_key {
-                    rt.state.media_pos_anchor = rt.state.live.media.position_secs;
-                    rt.state.media_pos_time = Instant::now();
-                    rt.state.media_last_raw_pos = rt.state.live.media.position_secs;
                     rt.state.lyric_offset_secs = rt
                         .state
                         .lyric_offsets
@@ -326,13 +325,6 @@ unsafe extern "system" fn wnd_proc(
                     {
                         rt.state.arm_lyrics_hold();
                     }
-                } else if rt.state.live.media.playing != prev_media_playing
-                    || (rt.state.live.media.position_secs - rt.state.current_playback_pos()).abs()
-                        > 0.55
-                {
-                    rt.state.media_pos_anchor = rt.state.live.media.position_secs;
-                    rt.state.media_pos_time = Instant::now();
-                    rt.state.media_last_raw_pos = rt.state.live.media.position_secs;
                 }
                 if !rt.state.live.media.active || rt.state.has_synced_lyrics() {
                     rt.state.lyrics_hold_until = None;

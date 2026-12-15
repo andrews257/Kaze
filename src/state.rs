@@ -463,7 +463,8 @@ pub struct AppState {
     pub lyrics_hold_until: Option<Instant>,
     pub media_pos_anchor: f64,
     pub media_pos_time: Instant,
-    pub media_last_raw_pos: f64,
+    pub media_playback_rate: f64,
+    pub media_clock_slew: f64,
     pub active_lyric_idx: Option<usize>,
     pub spring_lyric: Spring,
     pub lyric_scroll_pos: f32,
@@ -577,7 +578,8 @@ impl AppState {
             lyrics_hold_until: None,
             media_pos_anchor: 0.0,
             media_pos_time: Instant::now(),
-            media_last_raw_pos: 0.0,
+            media_playback_rate: 1.0,
+            media_clock_slew: 0.0,
             active_lyric_idx: None,
             spring_lyric: Spring::new(1.0),
             lyric_scroll_pos: -1.0,
@@ -661,14 +663,73 @@ impl AppState {
     }
 
     pub fn current_playback_pos(&self) -> f64 {
+        self.current_playback_pos_at(Instant::now())
+    }
+
+    pub fn current_playback_pos_at(&self, now: Instant) -> f64 {
         let mut pos = self.media_pos_anchor;
         if self.live.media.playing {
-            pos += self.media_pos_time.elapsed().as_secs_f64();
+            let elapsed = now
+                .saturating_duration_since(self.media_pos_time)
+                .as_secs_f64();
+            pos += elapsed * self.media_playback_rate;
         }
+        pos += self.media_clock_slew;
         if self.live.media.duration_secs > 0.5 {
             pos = pos.min(self.live.media.duration_secs);
         }
         pos.max(0.0)
+    }
+
+    /// Synchronizes the UI playback clock with a newly polled SMTC snapshot.
+    /// Snaps immediately on track change, play/pause, or large jumps (>0.40s);
+    /// smoothly slews smaller drift (0.08s..=0.40s) without visual jitter.
+    pub fn sync_media_clock(&mut self, prev_art_key: &str, prev_media_playing: bool) {
+        let now = Instant::now();
+        let rate = if self.live.media.playback_rate.is_finite()
+            && self.live.media.playback_rate > 0.05
+        {
+            self.live.media.playback_rate
+        } else {
+            1.0
+        };
+
+        let sample_age = self
+            .live
+            .media
+            .sampled_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.0, 2.0))
+            .unwrap_or(0.0);
+
+        let mut target_pos = self.live.media.position_secs;
+        if self.live.media.playing {
+            target_pos += sample_age * rate;
+        }
+        if self.live.media.duration_secs > 0.5 {
+            target_pos = target_pos.min(self.live.media.duration_secs);
+        }
+        target_pos = target_pos.max(0.0);
+
+        let track_changed = self.live.media.art_key != prev_art_key;
+        let play_toggled = self.live.media.playing != prev_media_playing;
+        let cur_pos = self.current_playback_pos_at(now);
+        let err = target_pos - cur_pos;
+
+        if track_changed || play_toggled || err.abs() > 0.40 {
+            self.media_pos_anchor = target_pos;
+            self.media_pos_time = now;
+            self.media_playback_rate = rate;
+            self.media_clock_slew = 0.0;
+        } else if err.abs() > 0.08 {
+            self.media_pos_anchor = target_pos;
+            self.media_pos_time = now;
+            self.media_playback_rate = rate;
+            self.media_clock_slew = cur_pos - target_pos;
+        } else if (self.media_playback_rate - rate).abs() > 0.001 {
+            self.media_pos_anchor = cur_pos;
+            self.media_pos_time = now;
+            self.media_playback_rate = rate;
+        }
     }
 
     pub fn app_default_lyric_offset(&self) -> f64 {
@@ -681,8 +742,7 @@ impl AppState {
         }
         let pos = self.current_playback_pos()
             + self.app_default_lyric_offset()
-            + self.lyric_offset_secs
-            + 0.15;
+            + self.lyric_offset_secs;
         let lines = &self.live.lyrics.lines;
         let mut found = None;
         for (i, line) in lines.iter().enumerate() {
@@ -840,6 +900,7 @@ impl AppState {
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
             || self.spring_lyric.is_moving(1.0, 0.004)
+            || self.media_clock_slew.abs() > 0.004
             || lyric_scrolling
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
@@ -917,9 +978,18 @@ impl AppState {
             .step(target_media, dt, 300.0, 33.0, 0.004);
         any_moved |= self.spring_tab.step(1.0, dt, 560.0, 46.0, 0.004);
         any_moved |= self.spring_lyric.step(1.0, dt, 500.0, 42.0, 0.004);
-        any_moved |= self
-            .spring_power_confirm
-            .step(target_power, dt, 380.0, 36.0, 0.004);
+        any_moved |= self.spring_power_confirm.step(target_power, dt, 380.0, 36.0, 0.004);
+
+        if self.media_clock_slew.abs() > 0.004 {
+            self.media_clock_slew *= (-6.5 * dt as f64).exp();
+            if self.media_clock_slew.abs() <= 0.004 {
+                self.media_clock_slew = 0.0;
+            } else {
+                any_moved = true;
+            }
+        } else {
+            self.media_clock_slew = 0.0;
+        }
 
         if self.lyrics_mode && self.has_synced_lyrics() {
             let (next_idx, _) = self.active_lyric_text();
@@ -1153,21 +1223,10 @@ impl AppState {
     }
 }
 
-/// Default per-player lyric offset applied silently behind the user's relative nudge.
-pub fn default_lyric_offset_for_app(app_id: &str) -> f64 {
-    let lower = app_id.trim().to_ascii_lowercase();
-    if lower.contains("apple music") || lower.contains("applemusic") {
-        1.75
-    } else if matches!(
-        lower.as_str(),
-        "chrome" | "edge" | "opera" | "firefox" | "brave" | "vivaldi" | "arc"
-    ) || lower.contains("youtube")
-        || lower.contains("yt music")
-    {
-        -0.25
-    } else {
-        0.0
-    }
+/// Default per-player lyric offset (neutralized in Phase 2 now that the playback clock
+/// tracks SMTC directly; kept as an explicit hook if a measurable player-specific fallback is needed).
+pub fn default_lyric_offset_for_app(_app_id: &str) -> f64 {
+    0.0
 }
 
 #[cfg(test)]
@@ -1180,11 +1239,44 @@ mod tests {
 
     #[test]
     fn resolves_per_app_lyric_defaults() {
-        assert_eq!(default_lyric_offset_for_app("Apple Music"), 1.75);
-        assert_eq!(default_lyric_offset_for_app("Opera"), -0.25);
-        assert_eq!(default_lyric_offset_for_app("Chrome"), -0.25);
-        assert_eq!(default_lyric_offset_for_app("YouTube Music"), -0.25);
+        assert_eq!(default_lyric_offset_for_app("Apple Music"), 0.0);
+        assert_eq!(default_lyric_offset_for_app("Opera"), 0.0);
+        assert_eq!(default_lyric_offset_for_app("Chrome"), 0.0);
+        assert_eq!(default_lyric_offset_for_app("YouTube Music"), 0.0);
         assert_eq!(default_lyric_offset_for_app("Spotify"), 0.0);
+    }
+
+    #[test]
+    fn sync_media_clock_slews_small_drift_and_snaps_large_jumps() {
+        let mut st = AppState::new(AppConfig::default());
+        st.live.media.active = true;
+        st.live.media.playing = true;
+        st.live.media.art_key = "track-1".into();
+        st.live.media.duration_secs = 200.0;
+        st.live.media.playback_rate = 1.5;
+
+        // Initial track sync snaps immediately
+        st.live.media.position_secs = 10.0;
+        st.live.media.sampled_at = Some(Instant::now());
+        st.sync_media_clock("", true);
+        assert!((st.current_playback_pos() - 10.0).abs() < 0.05);
+        assert_eq!(st.media_playback_rate, 1.5);
+        assert_eq!(st.media_clock_slew, 0.0);
+
+        // Small discrepancy (0.20s <= 0.35s) activates smooth slew without sudden jump
+        st.live.media.position_secs = st.current_playback_pos() + 0.20;
+        st.live.media.sampled_at = Some(Instant::now());
+        let before = st.current_playback_pos();
+        st.sync_media_clock("track-1", true);
+        assert!((st.current_playback_pos() - before).abs() < 0.03);
+        assert!(st.media_clock_slew < -0.15);
+
+        // Large seek (> 0.35s) snaps immediately and clears slew
+        st.live.media.position_secs = 55.0;
+        st.live.media.sampled_at = Some(Instant::now());
+        st.sync_media_clock("track-1", true);
+        assert!((st.current_playback_pos() - 55.0).abs() < 0.05);
+        assert_eq!(st.media_clock_slew, 0.0);
     }
 
     #[test]

@@ -86,6 +86,7 @@ pub enum SystemCommand {
     ClearShelf,
     PickShelfFiles,
     RefreshNow,
+    MediaWake,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,7 +140,11 @@ impl SystemWorker {
         thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-            let mut media_ctrl = MediaController::new();
+            let wake_tx = cmd_tx_for_thread.clone();
+            let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = wake_tx.send(SystemCommand::MediaWake);
+            });
+            let mut media_ctrl = MediaController::new(Some(wake_cb));
             let mut stats_collector = StatsCollector::new();
             let speed_test = SpeedTestHandle::new();
             let mut clip_store = ClipboardStore::load();
@@ -212,6 +217,8 @@ impl SystemWorker {
             let mut last_dev_name = String::new();
             let mut last_mic_name = String::new();
             let mut last_pos_sec = -1i64;
+            let mut last_playback_rate = 1.0f64;
+            let mut last_timeline_ticks = 0i64;
             let mut was_stats_open = false;
             let mut prev_speed_running = false;
             let mut last_speed_phase = SpeedTestPhase::Idle;
@@ -229,8 +236,14 @@ impl SystemWorker {
                 };
 
                 let mut force_refresh = false;
+                let mut media_wake = false;
                 match rx.recv_timeout(timeout) {
                     Ok(cmd) => {
+                        if matches!(cmd, SystemCommand::MediaWake) {
+                            media_wake = true;
+                        } else {
+                            force_refresh = true;
+                        }
                         Self::handle_cmd(
                             cmd,
                             &mut media_ctrl,
@@ -254,6 +267,11 @@ impl SystemWorker {
                             &snap_clone,
                         );
                         while let Ok(extra) = rx.try_recv() {
+                            if matches!(extra, SystemCommand::MediaWake) {
+                                media_wake = true;
+                            } else {
+                                force_refresh = true;
+                            }
                             Self::handle_cmd(
                                 extra,
                                 &mut media_ctrl,
@@ -277,7 +295,6 @@ impl SystemWorker {
                                 &snap_clone,
                             );
                         }
-                        force_refresh = true;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -514,7 +531,7 @@ impl SystemWorker {
                                     if let Ok(mut g) = slot_c.lock() {
                                         *g = Some((gen, key_c, cache_key, has_dur, lines));
                                     }
-                                    let _ = tx_c.send(SystemCommand::RefreshNow);
+                                    let _ = tx_c.send(SystemCommand::MediaWake);
                                 }
                             });
                         }
@@ -524,6 +541,7 @@ impl SystemWorker {
                 let has_art = media.art.is_some();
                 let pos_sec = media.position_secs.floor() as i64;
                 let changed = force_refresh
+                    || media_wake
                     || do_stats
                     || clip_captured
                     || weather_updated
@@ -537,6 +555,8 @@ impl SystemWorker {
                     || media.art_key != last_media_key
                     || has_art != last_had_art
                     || pos_sec != last_pos_sec
+                    || (media.playback_rate - last_playback_rate).abs() > 0.001
+                    || media.timeline_updated_ticks != last_timeline_ticks
                     || (audio.volume - last_vol).abs() > 0.005
                     || audio.muted != last_muted
                     || ((is_ui_open || media.playing) && (audio.peak - last_peak).abs() > 0.015)
@@ -551,6 +571,8 @@ impl SystemWorker {
                 last_media_key = media.art_key.clone();
                 last_had_art = has_art;
                 last_pos_sec = pos_sec;
+                last_playback_rate = media.playback_rate;
+                last_timeline_ticks = media.timeline_updated_ticks;
                 last_vol = audio.volume;
                 last_muted = audio.muted;
                 last_peak = audio.peak;
@@ -957,7 +979,7 @@ impl SystemWorker {
                     CoUninitialize();
                 });
             }
-            SystemCommand::RefreshNow => {}
+            SystemCommand::RefreshNow | SystemCommand::MediaWake => {}
         }
     }
 }
