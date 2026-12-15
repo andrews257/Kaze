@@ -26,6 +26,7 @@ pub struct MediaState {
     pub playing: bool,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub app_id: String,
     pub art_key: String,
     pub art: Option<Arc<DecodedThumb>>,
@@ -128,6 +129,10 @@ impl MediaController {
             .Artist()
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
+        let album = props
+            .AlbumTitle()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
 
         if title.trim().is_empty() && artist.trim().is_empty() {
             self.clear_art();
@@ -157,6 +162,7 @@ impl MediaController {
             playing,
             title,
             artist,
+            album,
             app_id,
             art_key,
             art: self.cached_art.clone(),

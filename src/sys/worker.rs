@@ -154,12 +154,14 @@ impl SystemWorker {
             let weather_slot: WeatherSlot = Arc::new(Mutex::new(None));
             let weather_inflight = Arc::new(AtomicBool::new(false));
             let weather_gen = Arc::new(AtomicU64::new(1));
-            let lyrics_slot: Arc<Mutex<Option<(u64, String, Vec<LyricLine>)>>> =
+            let lyrics_slot: Arc<Mutex<Option<(u64, String, String, bool, Vec<LyricLine>)>>> =
                 Arc::new(Mutex::new(None));
             let lyrics_gen = Arc::new(AtomicU64::new(0));
             let mut lyrics_cache: HashMap<String, Arc<Vec<LyricLine>>> = HashMap::new();
             let mut last_lyrics_key = String::new();
             let mut lyrics_wait_ticks = 0u8;
+            let mut lyrics_fetched = false;
+            let mut lyrics_fetched_with_duration = false;
             let mut current_lyrics = TrackLyrics::default();
 
             let init_key = weather_source.cache_key();
@@ -405,12 +407,14 @@ impl SystemWorker {
                 // Collect background lyrics fetch result and trigger lookup when track changes
                 let mut lyrics_updated = false;
                 if let Ok(mut slot) = lyrics_slot.lock() {
-                    if let Some((gen, key, lines)) = slot.take() {
+                    if let Some((gen, key, cache_key, has_dur, lines)) = slot.take() {
                         let shared_lines = Arc::new(lines);
-                        if lyrics_cache.len() >= 64 {
-                            lyrics_cache.clear();
+                        if has_dur {
+                            if lyrics_cache.len() >= 64 {
+                                lyrics_cache.clear();
+                            }
+                            lyrics_cache.insert(cache_key, Arc::clone(&shared_lines));
                         }
-                        lyrics_cache.insert(key.clone(), Arc::clone(&shared_lines));
                         if gen == lyrics_gen.load(Ordering::SeqCst) && key == last_lyrics_key {
                             current_lyrics = TrackLyrics {
                                 track_key: key,
@@ -425,48 +429,95 @@ impl SystemWorker {
                     if !last_lyrics_key.is_empty() || !current_lyrics.lines.is_empty() {
                         last_lyrics_key.clear();
                         lyrics_wait_ticks = 0;
+                        lyrics_fetched = false;
+                        lyrics_fetched_with_duration = false;
                         current_lyrics = TrackLyrics::default();
                         lyrics_gen.fetch_add(1, Ordering::SeqCst);
                         lyrics_updated = true;
                     }
-                } else if media.art_key != last_lyrics_key {
-                    // Wait briefly if SMTC hasn't populated track duration yet so LRCLIB matches exact version
-                    if media.duration_secs <= 1.0 && lyrics_wait_ticks < 6 {
-                        lyrics_wait_ticks += 1;
-                    } else {
-                        lyrics_wait_ticks = 0;
+                } else {
+                    if media.art_key != last_lyrics_key {
                         last_lyrics_key = media.art_key.clone();
+                        lyrics_wait_ticks = 0;
+                        lyrics_fetched = false;
+                        lyrics_fetched_with_duration = false;
+                        lyrics_gen.fetch_add(1, Ordering::SeqCst);
+                        current_lyrics = TrackLyrics {
+                            track_key: last_lyrics_key.clone(),
+                            loading: true,
+                            lines: Arc::new(Vec::new()),
+                        };
+                        lyrics_updated = true;
+                    }
+
+                    let has_dur = media.duration_secs > 5.0;
+                    let should_fetch = if !lyrics_fetched {
+                        // Wait briefly if SMTC hasn't populated track duration yet so LRCLIB matches exact version
+                        if !has_dur && lyrics_wait_ticks < 18 {
+                            lyrics_wait_ticks += 1;
+                            false
+                        } else {
+                            lyrics_fetched = true;
+                            lyrics_fetched_with_duration = has_dur;
+                            true
+                        }
+                    } else if !lyrics_fetched_with_duration && has_dur {
+                        // Re-query once duration arrives if initial lookup ran without duration
+                        lyrics_fetched_with_duration = true;
+                        true
+                    } else {
+                        false
+                    };
+
+                    if should_fetch {
                         let gen = lyrics_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                        if let Some(cached) = lyrics_cache.get(&last_lyrics_key) {
+                        let cache_key = lyrics_cache_key(
+                            &media.title,
+                            &media.artist,
+                            &media.album,
+                            media.duration_secs,
+                        );
+                        let cache_hit = if has_dur {
+                            lyrics_cache.get(&cache_key).cloned()
+                        } else {
+                            None
+                        };
+
+                        if let Some(cached) = cache_hit {
                             current_lyrics = TrackLyrics {
                                 track_key: last_lyrics_key.clone(),
                                 loading: false,
-                                lines: Arc::clone(cached),
+                                lines: cached,
                             };
+                            lyrics_updated = true;
                         } else {
-                            current_lyrics = TrackLyrics {
-                                track_key: last_lyrics_key.clone(),
-                                loading: true,
-                                lines: Arc::new(Vec::new()),
-                            };
+                            if current_lyrics.lines.is_empty() {
+                                current_lyrics = TrackLyrics {
+                                    track_key: last_lyrics_key.clone(),
+                                    loading: true,
+                                    lines: Arc::new(Vec::new()),
+                                };
+                                lyrics_updated = true;
+                            }
                             let slot_c = Arc::clone(&lyrics_slot);
                             let gen_c = Arc::clone(&lyrics_gen);
                             let tx_c = cmd_tx_for_thread.clone();
                             let key_c = last_lyrics_key.clone();
                             let title_c = media.title.clone();
                             let artist_c = media.artist.clone();
+                            let album_c = media.album.clone();
                             let dur_c = media.duration_secs;
                             thread::spawn(move || {
-                                let lines = fetch_synced_lyrics(&title_c, &artist_c, dur_c);
+                                let lines =
+                                    fetch_synced_lyrics(&title_c, &artist_c, &album_c, dur_c);
                                 if gen_c.load(Ordering::SeqCst) == gen {
                                     if let Ok(mut g) = slot_c.lock() {
-                                        *g = Some((gen, key_c, lines));
+                                        *g = Some((gen, key_c, cache_key, has_dur, lines));
                                     }
                                     let _ = tx_c.send(SystemCommand::RefreshNow);
                                 }
                             });
                         }
-                        lyrics_updated = true;
                     }
                 }
 
@@ -945,4 +996,37 @@ fn spawn_weather_fetch(
         }
         inflight_c.store(false, Ordering::SeqCst);
     });
+}
+
+fn lyrics_cache_key(title: &str, artist: &str, album: &str, duration_secs: f64) -> String {
+    let dur_bucket = if duration_secs > 5.0 {
+        duration_secs.round() as u64
+    } else {
+        0
+    };
+    format!(
+        "{}|{}|{}|{}",
+        title.trim().to_lowercase(),
+        artist.trim().to_lowercase(),
+        album.trim().to_lowercase(),
+        dur_bucket
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lyrics_cache_key;
+
+    #[test]
+    fn lyrics_cache_key_separates_duration_and_album() {
+        let album_ver = lyrics_cache_key("Song", "Artist", "Album A", 200.2);
+        let mv_ver = lyrics_cache_key("Song", "Artist", "Album A", 214.0);
+        let other_alb = lyrics_cache_key("Song", "Artist", "Album B", 200.2);
+        assert_ne!(album_ver, mv_ver);
+        assert_ne!(album_ver, other_alb);
+        assert_eq!(
+            lyrics_cache_key(" Song ", "Artist", "", 0.0),
+            "song|artist||0"
+        );
+    }
 }
