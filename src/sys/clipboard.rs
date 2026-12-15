@@ -1,7 +1,7 @@
 use crate::sys::media::DecodedThumb;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -95,19 +95,23 @@ impl ClipboardStore {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
 
-        // Populate hashes & load small thumbnails for recent image entries
+        // Populate hashes, sanitize persisted image paths, & load small thumbnails for recent image entries
         let mut loaded_thumbs = 0usize;
         for entry in &mut entries {
             if entry.hash == 0 && !entry.text.is_empty() {
                 entry.hash = fnv1a_hash(entry.text.as_bytes());
             }
-            if entry.kind == ClipboardKind::Image && loaded_thumbs < 24 {
-                if let (Some(ref d), Some(ref fname)) = (&dir, &entry.image_file) {
-                    let path = d.join(fname);
-                    if path.exists() {
+            if let Some(ref fname) = entry.image_file {
+                let valid_path = dir
+                    .as_deref()
+                    .and_then(|d| safe_clipboard_image_path(d, fname));
+                if let Some(path) = valid_path {
+                    if entry.kind == ClipboardKind::Image && loaded_thumbs < 24 && path.exists() {
                         entry.thumb = decode_png_thumb(&path, 80);
                         loaded_thumbs += 1;
                     }
+                } else {
+                    entry.image_file = None;
                 }
             }
         }
@@ -126,6 +130,10 @@ impl ClipboardStore {
 
     pub fn snapshot_entries(&self) -> Vec<ClipboardEntry> {
         self.entries.clone()
+    }
+
+    pub fn sync_sequence(&mut self) {
+        self.last_seq = unsafe { GetClipboardSequenceNumber() };
     }
 
     fn save(&self) {
@@ -193,7 +201,9 @@ impl ClipboardStore {
             // Delete newly written duplicate image file if one was created
             if let (Some(ref d), Some(ref new_f)) = (&self.dir, &entry.image_file) {
                 if existing.image_file.as_ref() != Some(new_f) {
-                    let _ = fs::remove_file(d.join(new_f));
+                    if let Some(safe) = safe_clipboard_image_path(d, new_f) {
+                        let _ = fs::remove_file(safe);
+                    }
                 }
             }
             self.insert_sorted_top(existing);
@@ -289,7 +299,9 @@ impl ClipboardStore {
                 true
             } else {
                 if let (Some(ref d), Some(ref f)) = (&dir, &e.image_file) {
-                    let _ = fs::remove_file(d.join(f));
+                    if let Some(safe) = safe_clipboard_image_path(d, f) {
+                        let _ = fs::remove_file(safe);
+                    }
                 }
                 false
             }
@@ -306,7 +318,11 @@ impl ClipboardStore {
             ClipboardKind::Text | ClipboardKind::Link => write_unicode_text_to_clipboard(&entry.text),
             ClipboardKind::Image => {
                 if let (Some(ref d), Some(ref f)) = (&self.dir, &entry.image_file) {
-                    write_png_as_dib_to_clipboard(&d.join(f))
+                    if let Some(safe) = safe_clipboard_image_path(d, f) {
+                        write_png_as_dib_to_clipboard(&safe)
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -343,7 +359,9 @@ impl ClipboardStore {
         };
         let removed = self.entries.remove(pos);
         if let (Some(ref d), Some(ref f)) = (&self.dir, &removed.image_file) {
-            let _ = fs::remove_file(d.join(f));
+            if let Some(safe) = safe_clipboard_image_path(d, f) {
+                let _ = fs::remove_file(safe);
+            }
         }
         self.save();
         true
@@ -356,7 +374,9 @@ impl ClipboardStore {
                 true
             } else {
                 if let (Some(ref d), Some(ref f)) = (&dir, &e.image_file) {
-                    let _ = fs::remove_file(d.join(f));
+                    if let Some(safe) = safe_clipboard_image_path(d, f) {
+                        let _ = fs::remove_file(safe);
+                    }
                 }
                 false
             }
@@ -367,6 +387,26 @@ impl ClipboardStore {
 
 fn clipboard_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Athena").join("clipboard"))
+}
+
+/// Validates that `filename` from persisted clipboard history is a plain single-segment filename
+/// inside `dir` (no path separators, parent traversal, drive prefixes, or hidden dotfiles).
+pub fn safe_clipboard_image_path(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed != filename
+        || trimmed.starts_with('.')
+        || trimmed.contains(['/', '\\', ':', '\0'])
+    {
+        return None;
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) if name.to_str() == Some(trimmed) => {
+            Some(dir.join(name))
+        }
+        _ => None,
+    }
 }
 
 fn now_unix() -> u64 {
@@ -740,5 +780,43 @@ fn write_png_as_dib_to_clipboard(path: &Path) -> bool {
         let ok = SetClipboardData(CF_DIB, windows::Win32::Foundation::HANDLE(hmem.0)).is_ok();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_clipboard_image_path;
+    use std::path::Path;
+
+    #[test]
+    fn validates_clipboard_image_filenames_against_traversal() {
+        let base = Path::new(r"C:\Users\demo\AppData\Roaming\Athena\clipboard");
+        assert_eq!(
+            safe_clipboard_image_path(base, "img_1700000000_1.png"),
+            Some(base.join("img_1700000000_1.png"))
+        );
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden.png",
+            "../secret.png",
+            "..\\secret.png",
+            "sub/img.png",
+            "sub\\img.png",
+            "C:\\Windows\\win.ini",
+            "C:relative.png",
+            "/etc/passwd",
+            "\\\\server\\share\\file.png",
+            " img.png",
+            "img.png\0.txt",
+        ] {
+            assert_eq!(
+                safe_clipboard_image_path(base, bad),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

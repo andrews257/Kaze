@@ -164,6 +164,133 @@ pub fn draw_clipboard_tab(
         (content.y + content.h - list_y).max(60.0),
     );
 
+    if !state.config.clipboard_enabled {
+        state.clip_max_scroll = 0.0;
+        state.clip_scroll_target = 0.0;
+        state.clip_scroll_anim = 0.0;
+        renderer.draw_glass_card(
+            list_rect,
+            12.0,
+            tokens.card_top,
+            tokens.card_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+
+        let first_run = !state.config.clipboard_prompt_dismissed;
+        let title = if first_run {
+            "Enable Clipboard History?"
+        } else {
+            "Clipboard History is Off"
+        };
+        let body = if first_run {
+            "When enabled, Athena stores copied text, links, and images locally on this computer (%APPDATA%\\Athena\\clipboard) so you can search and reuse them. Nothing is uploaded. You can change this anytime in Settings."
+        } else {
+            "Athena is not capturing copied text or images. Enable it below or in Settings to save clipboard items locally on this computer."
+        };
+
+        renderer.draw_text(
+            title,
+            &renderer.font_title,
+            RectF::new(list_rect.x + 28.0, list_rect.y + 30.0, list_rect.w - 56.0, 28.0),
+            tokens.text_primary,
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            body,
+            &renderer.font_body,
+            RectF::new(list_rect.x + 56.0, list_rect.y + 66.0, list_rect.w - 112.0, 76.0),
+            tokens.text_secondary,
+            TextAlign::Center,
+        )?;
+
+        let btn_y = list_rect.y + 154.0;
+        let btn_h = 34.0;
+        if first_run {
+            let en_w = 186.0;
+            let off_w = 104.0;
+            let gap = 12.0;
+            let start_x = list_rect.x + (list_rect.w - (en_w + gap + off_w)) * 0.5;
+            let en_rect = RectF::new(start_x, btn_y, en_w, btn_h);
+            let off_rect = RectF::new(start_x + en_w + gap, btn_y, off_w, btn_h);
+
+            let en_hover = state.hover_t(HitAction::EnableClipboardFromPrompt);
+            state.hit_regions.push(HitRegion {
+                rect: en_rect,
+                action: HitAction::EnableClipboardFromPrompt,
+            });
+            renderer.draw_rounded_card(
+                en_rect,
+                10.0,
+                lerp_color(tokens.accent, tokens.text_primary, en_hover * 0.2),
+                None,
+            )?;
+            renderer.draw_text(
+                "Enable Clipboard History",
+                &renderer.font_small,
+                en_rect,
+                tokens.accent_text_on,
+                TextAlign::Center,
+            )?;
+
+            state.hit_regions.push(HitRegion {
+                rect: off_rect,
+                action: HitAction::DismissClipboardPrompt,
+            });
+            renderer.draw_interactive_card(
+                state,
+                off_rect,
+                10.0,
+                false,
+                HitAction::DismissClipboardPrompt,
+                tokens,
+            )?;
+            renderer.draw_text(
+                "Keep Off",
+                &renderer.font_small,
+                off_rect,
+                tokens.text_secondary,
+                TextAlign::Center,
+            )?;
+        } else {
+            let en_w = 186.0;
+            let en_rect = RectF::new(list_rect.x + (list_rect.w - en_w) * 0.5, btn_y, en_w, btn_h);
+            let en_hover = state.hover_t(HitAction::EnableClipboardFromPrompt);
+            state.hit_regions.push(HitRegion {
+                rect: en_rect,
+                action: HitAction::EnableClipboardFromPrompt,
+            });
+            renderer.draw_rounded_card(
+                en_rect,
+                10.0,
+                lerp_color(tokens.accent, tokens.text_primary, en_hover * 0.2),
+                None,
+            )?;
+            renderer.draw_text(
+                "Enable Clipboard History",
+                &renderer.font_small,
+                en_rect,
+                tokens.accent_text_on,
+                TextAlign::Center,
+            )?;
+        }
+
+        if !state.live.clipboard.is_empty() {
+            renderer.draw_text(
+                &format!(
+                    "{} previously saved item(s) on disk — use Clear above to remove unpinned items",
+                    state.live.clipboard.len()
+                ),
+                &renderer.font_micro,
+                RectF::new(list_rect.x + 28.0, btn_y + 46.0, list_rect.w - 56.0, 18.0),
+                tokens.text_muted,
+                TextAlign::Center,
+            )?;
+        }
+
+        return Ok(());
+    }
+
     let q_lower = state.clip_search.trim().to_ascii_lowercase();
     let filtered: Vec<usize> = state
         .live

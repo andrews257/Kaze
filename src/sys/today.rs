@@ -1,8 +1,11 @@
+use crate::config::AppConfig;
+use crate::sys::lyrics::url_encode;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{BOOL, SYSTEMTIME};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{BOOL, FreeLibrary, SYSTEMTIME};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::{s, w, PCWSTR};
@@ -28,6 +31,54 @@ pub struct TodoItem {
     pub done: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WeatherSource {
+    Disabled,
+    Unconfigured,
+    Manual { city: String },
+    AutoIp,
+}
+
+impl WeatherSource {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self::from_parts(cfg.weather_enabled, cfg.weather_auto_location, &cfg.weather_city)
+    }
+
+    pub fn from_parts(enabled: bool, auto_location: bool, city: &str) -> Self {
+        if !enabled {
+            Self::Disabled
+        } else if auto_location {
+            Self::AutoIp
+        } else {
+            let trimmed = city.trim();
+            if trimmed.is_empty() {
+                Self::Unconfigured
+            } else {
+                Self::Manual {
+                    city: trimmed.to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Disabled => String::new(),
+            Self::Unconfigured => String::new(),
+            Self::Manual { city } => format!("manual:{}", city.to_ascii_lowercase()),
+            Self::AutoIp => "auto".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WeatherFetchOutcome {
+    pub info: WeatherInfo,
+    pub source_key: String,
+    pub resolved_coords: Option<(String, f64, f64)>,
+    pub fetched_unix: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TodaySnapshot {
     pub todos: Vec<TodoItem>,
@@ -41,6 +92,16 @@ struct PersistedToday {
     next_id: u64,
     temp_unit_f: bool,
     weather: WeatherInfo,
+    #[serde(default)]
+    cached_source_key: String,
+    #[serde(default)]
+    cached_city_name: String,
+    #[serde(default)]
+    cached_lat: Option<f64>,
+    #[serde(default)]
+    cached_lon: Option<f64>,
+    #[serde(default)]
+    last_fetched_unix: u64,
 }
 
 pub struct TodayStore {
@@ -48,6 +109,11 @@ pub struct TodayStore {
     next_id: u64,
     pub temp_unit_f: bool,
     pub weather: WeatherInfo,
+    pub cached_source_key: String,
+    pub cached_city_name: String,
+    pub cached_lat: Option<f64>,
+    pub cached_lon: Option<f64>,
+    pub last_fetched_unix: u64,
 }
 
 impl TodayStore {
@@ -58,6 +124,11 @@ impl TodayStore {
                 next_id: 1,
                 temp_unit_f: false,
                 weather: WeatherInfo::default(),
+                cached_source_key: String::new(),
+                cached_city_name: String::new(),
+                cached_lat: None,
+                cached_lon: None,
+                last_fetched_unix: 0,
             };
         };
         if let Ok(raw) = fs::read_to_string(&path) {
@@ -68,6 +139,11 @@ impl TodayStore {
                     next_id: p.next_id.max(max_id + 1),
                     temp_unit_f: p.temp_unit_f,
                     weather: p.weather,
+                    cached_source_key: p.cached_source_key,
+                    cached_city_name: p.cached_city_name,
+                    cached_lat: p.cached_lat,
+                    cached_lon: p.cached_lon,
+                    last_fetched_unix: p.last_fetched_unix,
                 };
             }
         }
@@ -76,6 +152,11 @@ impl TodayStore {
             next_id: 1,
             temp_unit_f: false,
             weather: WeatherInfo::default(),
+            cached_source_key: String::new(),
+            cached_city_name: String::new(),
+            cached_lat: None,
+            cached_lon: None,
+            last_fetched_unix: 0,
         }
     }
 
@@ -85,6 +166,38 @@ impl TodayStore {
             temp_unit_f: self.temp_unit_f,
             weather: self.weather.clone(),
         }
+    }
+
+    pub fn cached_coords_for(&self, source_key: &str) -> Option<(String, f64, f64)> {
+        if source_key.is_empty() || self.cached_source_key != source_key {
+            return None;
+        }
+        match (self.cached_lat, self.cached_lon) {
+            (Some(lat), Some(lon)) if !self.cached_city_name.is_empty() => {
+                Some((self.cached_city_name.clone(), lat, lon))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_weather_fresh(&self, source_key: &str) -> bool {
+        if source_key.is_empty() || self.cached_source_key != source_key {
+            return false;
+        }
+        if self.weather.temp_c.is_none() || self.last_fetched_unix == 0 {
+            return false;
+        }
+        now_unix().saturating_sub(self.last_fetched_unix) < 1800
+    }
+
+    pub fn clear_weather(&mut self) {
+        self.weather = WeatherInfo::default();
+        self.cached_source_key.clear();
+        self.cached_city_name.clear();
+        self.cached_lat = None;
+        self.cached_lon = None;
+        self.last_fetched_unix = 0;
+        self.save();
     }
 
     pub fn save(&self) {
@@ -99,6 +212,11 @@ impl TodayStore {
             next_id: self.next_id,
             temp_unit_f: self.temp_unit_f,
             weather: self.weather.clone(),
+            cached_source_key: self.cached_source_key.clone(),
+            cached_city_name: self.cached_city_name.clone(),
+            cached_lat: self.cached_lat,
+            cached_lon: self.cached_lon,
+            last_fetched_unix: self.last_fetched_unix,
         };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let _ = fs::write(path, json);
@@ -288,7 +406,7 @@ fn add_days(mut y: i32, mut m: i32, mut d: i32, delta: i32) -> (i32, i32, i32) {
     (y, m, d)
 }
 
-// --- Live Weather via WinINet + Open-Meteo ---
+// --- Live Weather via WinINet (HTTPS-only) + Open-Meteo ---
 
 type InternetOpenWFn =
     unsafe extern "system" fn(PCWSTR, u32, PCWSTR, PCWSTR, u32) -> *mut c_void;
@@ -297,86 +415,188 @@ type InternetOpenUrlWFn =
 type InternetReadFileFn =
     unsafe extern "system" fn(*mut c_void, *mut u8, u32, *mut u32) -> BOOL;
 type InternetCloseHandleFn = unsafe extern "system" fn(*mut c_void) -> BOOL;
+type InternetSetOptionWFn =
+    unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> BOOL;
+type HttpQueryInfoWFn =
+    unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, *mut u32) -> BOOL;
 
 const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
 const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
 const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000;
+const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2;
+const INTERNET_OPTION_RECEIVE_TIMEOUT: u32 = 6;
+const HTTP_QUERY_STATUS_CODE: u32 = 19;
+const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
-pub(crate) fn http_get_string(url: &str, secure: bool) -> Option<String> {
+pub(crate) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fetches a UTF-8 response body exclusively over HTTPS (`https://`) using Windows WinINet.
+/// Any non-HTTPS URL is rejected before opening a network handle.
+pub(crate) fn https_get_string(url: &str) -> Option<String> {
+    if !url.starts_with("https://") {
+        return None;
+    }
     let wide_url: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let hmod = LoadLibraryW(w!("wininet.dll")).ok()?;
-        let internet_open: InternetOpenWFn = std::mem::transmute(GetProcAddress(hmod, s!("InternetOpenW"))?);
-        let internet_open_url: InternetOpenUrlWFn =
-            std::mem::transmute(GetProcAddress(hmod, s!("InternetOpenUrlW"))?);
-        let internet_read: InternetReadFileFn =
-            std::mem::transmute(GetProcAddress(hmod, s!("InternetReadFile"))?);
-        let internet_close: InternetCloseHandleFn =
-            std::mem::transmute(GetProcAddress(hmod, s!("InternetCloseHandle"))?);
+        let res = (|| {
+            let internet_open: InternetOpenWFn =
+                std::mem::transmute(GetProcAddress(hmod, s!("InternetOpenW"))?);
+            let internet_open_url: InternetOpenUrlWFn =
+                std::mem::transmute(GetProcAddress(hmod, s!("InternetOpenUrlW"))?);
+            let internet_read: InternetReadFileFn =
+                std::mem::transmute(GetProcAddress(hmod, s!("InternetReadFile"))?);
+            let internet_close: InternetCloseHandleFn =
+                std::mem::transmute(GetProcAddress(hmod, s!("InternetCloseHandle"))?);
+            let internet_set_option: Option<InternetSetOptionWFn> = GetProcAddress(hmod, s!("InternetSetOptionW"))
+                .map(|p| std::mem::transmute(p));
+            let http_query_info: Option<HttpQueryInfoWFn> =
+                GetProcAddress(hmod, s!("HttpQueryInfoW")).map(|p| std::mem::transmute(p));
 
-        let h_net = internet_open(w!("AthenaWeather/1.0"), 0, PCWSTR::null(), PCWSTR::null(), 0);
-        if h_net.is_null() {
-            return None;
-        }
-        let mut flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
-        if secure {
-            flags |= INTERNET_FLAG_SECURE;
-        }
-        let h_url = internet_open_url(h_net, PCWSTR(wide_url.as_ptr()), PCWSTR::null(), 0, flags, 0);
-        if h_url.is_null() {
+            let h_net = internet_open(w!("Athena/0.1 (Windows)"), 0, PCWSTR::null(), PCWSTR::null(), 0);
+            if h_net.is_null() {
+                return None;
+            }
+            if let Some(set_opt) = internet_set_option {
+                let connect_ms: u32 = 5000;
+                let recv_ms: u32 = 8000;
+                let _ = set_opt(
+                    h_net,
+                    INTERNET_OPTION_CONNECT_TIMEOUT,
+                    (&connect_ms as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = set_opt(
+                    h_net,
+                    INTERNET_OPTION_RECEIVE_TIMEOUT,
+                    (&recv_ms as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+
+            let flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_CACHE_WRITE;
+            let h_url = internet_open_url(h_net, PCWSTR(wide_url.as_ptr()), PCWSTR::null(), 0, flags, 0);
+            if h_url.is_null() {
+                let _ = internet_close(h_net);
+                return None;
+            }
+
+            if let Some(query_info) = http_query_info {
+                let mut status: u32 = 0;
+                let mut len = std::mem::size_of::<u32>() as u32;
+                if query_info(
+                    h_url,
+                    HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                    (&mut status as *mut u32).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                )
+                .as_bool()
+                    && !(200..300).contains(&status)
+                {
+                    let _ = internet_close(h_url);
+                    let _ = internet_close(h_net);
+                    return None;
+                }
+            }
+
+            let mut out = Vec::with_capacity(8192);
+            let mut buf = [0u8; 4096];
+            loop {
+                let mut read = 0u32;
+                let ok = internet_read(h_url, buf.as_mut_ptr(), buf.len() as u32, &mut read).as_bool();
+                if !ok || read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+                if out.len() > 2 * 1024 * 1024 {
+                    break;
+                }
+            }
+            let _ = internet_close(h_url);
             let _ = internet_close(h_net);
-            return None;
-        }
-
-        let mut out = Vec::with_capacity(8192);
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut read = 0u32;
-            let ok = internet_read(h_url, buf.as_mut_ptr(), buf.len() as u32, &mut read).as_bool();
-            if !ok || read == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > 2 * 1024 * 1024 {
-                break;
-            }
-        }
-        let _ = internet_close(h_url);
-        let _ = internet_close(h_net);
-        String::from_utf8(out).ok()
+            String::from_utf8(out).ok()
+        })();
+        let _ = FreeLibrary(hmod);
+        res
     }
 }
 
-pub fn fetch_live_weather() -> Result<WeatherInfo, String> {
-    // 1. Resolve approximate city & coordinates by IP
-    let mut geo: Option<(f64, f64, String)> = None;
-    if let Some(raw) = http_get_string("https://ipwho.is/", true) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let (Some(lat), Some(lon)) = (v["latitude"].as_f64(), v["longitude"].as_f64()) {
-                let city = v["city"].as_str().unwrap_or("Local").to_string();
-                geo = Some((lat, lon, city));
+pub fn fetch_live_weather(
+    source: &WeatherSource,
+    cached_coords: Option<(String, f64, f64)>,
+) -> Result<WeatherFetchOutcome, String> {
+    let source_key = source.cache_key();
+    let (city, lat, lon, resolved_coords) = match source {
+        WeatherSource::Disabled => return Err("Weather disabled".to_string()),
+        WeatherSource::Unconfigured => return Err("No location set".to_string()),
+        WeatherSource::Manual { city } => {
+            if let Some((cached_city, clat, clon)) = cached_coords {
+                (cached_city.clone(), clat, clon, Some((cached_city, clat, clon)))
+            } else {
+                let geo_url = format!(
+                    "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
+                    url_encode(city)
+                );
+                let raw = https_get_string(&geo_url)
+                    .ok_or_else(|| "City lookup failed".to_string())?;
+                let v: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|_| "Invalid city response".to_string())?;
+                let first = v["results"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .ok_or_else(|| "City not found".to_string())?;
+                let lat = first["latitude"]
+                    .as_f64()
+                    .ok_or_else(|| "City coordinates missing".to_string())?;
+                let lon = first["longitude"]
+                    .as_f64()
+                    .ok_or_else(|| "City coordinates missing".to_string())?;
+                let resolved_name = first["name"]
+                    .as_str()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(city)
+                    .to_string();
+                let coords = (resolved_name.clone(), lat, lon);
+                (resolved_name, lat, lon, Some(coords))
             }
         }
-    }
-    if geo.is_none() {
-        if let Some(raw) = http_get_string("http://ip-api.com/json/?fields=lat,lon,city", false) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let (Some(lat), Some(lon)) = (v["lat"].as_f64(), v["lon"].as_f64()) {
-                    let city = v["city"].as_str().unwrap_or("Local").to_string();
-                    geo = Some((lat, lon, city));
-                }
+        WeatherSource::AutoIp => {
+            let raw = https_get_string("https://ipwho.is/")
+                .ok_or_else(|| "Location lookup failed".to_string())?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|_| "Location lookup failed".to_string())?;
+            if v["success"].as_bool() == Some(false) {
+                return Err("Location lookup failed".to_string());
             }
+            let lat = v["latitude"]
+                .as_f64()
+                .ok_or_else(|| "Location lookup failed".to_string())?;
+            let lon = v["longitude"]
+                .as_f64()
+                .ok_or_else(|| "Location lookup failed".to_string())?;
+            let city = v["city"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Local")
+                .to_string();
+            (city, lat, lon, None)
         }
-    }
+    };
 
-    let (lat, lon, city) = geo.ok_or_else(|| "Location lookup failed".to_string())?;
-
-    // 2. Query Open-Meteo current weather
+    // Query Open-Meteo current weather exclusively over HTTPS
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
         lat, lon
     );
-    let raw = http_get_string(&url, true).ok_or_else(|| "Weather fetch failed".to_string())?;
+    let raw = https_get_string(&url).ok_or_else(|| "Weather fetch failed".to_string())?;
     let v: serde_json::Value =
         serde_json::from_str(&raw).map_err(|_| "Invalid weather response".to_string())?;
     let cur = &v["current"];
@@ -390,15 +610,20 @@ pub fn fetch_live_weather() -> Result<WeatherInfo, String> {
         return Err("Weather data missing".to_string());
     }
 
-    Ok(WeatherInfo {
-        city,
-        temp_c,
-        feels_like_c,
-        wind_kmh,
-        wmo_code,
-        condition: wmo_description(wmo_code).to_string(),
-        loading: false,
-        error: None,
+    Ok(WeatherFetchOutcome {
+        info: WeatherInfo {
+            city,
+            temp_c,
+            feels_like_c,
+            wind_kmh,
+            wmo_code,
+            condition: wmo_description(wmo_code).to_string(),
+            loading: false,
+            error: None,
+        },
+        source_key,
+        resolved_coords,
+        fetched_unix: now_unix(),
     })
 }
 
@@ -413,5 +638,40 @@ fn wmo_description(code: u16) -> &'static str {
         71 | 73 | 75 | 77 | 85 | 86 => "Snow",
         95 | 96 | 99 => "Thunderstorm",
         _ => "Cloudy",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{https_get_string, WeatherSource};
+
+    #[test]
+    fn rejects_insecure_http_urls() {
+        assert_eq!(https_get_string("http://ip-api.com/json/"), None);
+        assert_eq!(https_get_string("http://example.com"), None);
+        assert_eq!(https_get_string("file:///C:/test.txt"), None);
+        assert_eq!(https_get_string(""), None);
+    }
+
+    #[test]
+    fn weather_source_respects_disabled_auto_and_manual_city() {
+        assert_eq!(
+            WeatherSource::from_parts(false, true, "Tokyo"),
+            WeatherSource::Disabled
+        );
+        assert_eq!(
+            WeatherSource::from_parts(true, false, "   "),
+            WeatherSource::Unconfigured
+        );
+        assert_eq!(
+            WeatherSource::from_parts(true, false, "  London "),
+            WeatherSource::Manual {
+                city: "London".to_string()
+            }
+        );
+        assert_eq!(
+            WeatherSource::from_parts(true, true, "London"),
+            WeatherSource::AutoIp
+        );
     }
 }

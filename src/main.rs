@@ -22,6 +22,7 @@ use crate::sys::tray::{
     TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
     CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
+use crate::sys::today::WeatherSource;
 use crate::sys::worker::{SystemCommand, SystemWorker, WM_SYSTEM_UPDATE};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,6 +202,8 @@ unsafe extern "system" fn wnd_proc(
         WM_CREATE => {
             let cfg = AppConfig::load();
             sync_startup_registration(cfg.launch_on_startup);
+            let init_weather = WeatherSource::from_config(&cfg);
+            let init_clip = cfg.clipboard_enabled;
             let mut state = AppState::new(cfg);
             state.spectrum = AudioSpectrum::spawn();
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -215,7 +218,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(-1);
             };
             let tray = Some(TrayIcon::new(hwnd));
-            let worker = SystemWorker::start(hwnd);
+            let worker = SystemWorker::start(hwnd, init_weather, init_clip);
             let _ = AddClipboardFormatListener(hwnd);
 
             let shelf_dragging_out = Arc::new(AtomicBool::new(false));
@@ -525,7 +528,9 @@ unsafe extern "system" fn wnd_proc(
         WM_CLIPBOARDUPDATE => {
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow().as_ref() {
-                    let _ = rt.worker.tx.send(SystemCommand::CaptureClipboard);
+                    if rt.state.config.clipboard_enabled {
+                        let _ = rt.worker.tx.send(SystemCommand::CaptureClipboard);
+                    }
                 }
             });
             LRESULT(0)
@@ -629,6 +634,14 @@ unsafe extern "system" fn wnd_proc(
                             present_now(rt);
                         }
                     }
+                } else if rt.state.city_input_active {
+                    if let Some(c) = ch {
+                        if !c.is_control() && rt.state.city_buffer.chars().count() < 64 {
+                            rt.state.city_buffer.push(c);
+                            rt.state.dirty = true;
+                            present_now(rt);
+                        }
+                    }
                 } else if rt.state.clip_search_active {
                     if let Some(c) = ch {
                         if !c.is_control() && rt.state.clip_search.chars().count() < 64 {
@@ -689,6 +702,30 @@ unsafe extern "system" fn wnd_proc(
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.hex_input_active = false;
                         rt.state.hex_error = false;
+                        set_no_activate(rt.hwnd, true);
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    }
+                } else if rt.state.city_input_active {
+                    if vk == VK_BACK.0 {
+                        rt.state.city_buffer.pop();
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_RETURN.0 {
+                        let city = rt.state.city_buffer.trim().to_string();
+                        rt.state.config.weather_city = city;
+                        if !rt.state.config.weather_city.is_empty() {
+                            rt.state.config.weather_auto_location = false;
+                        }
+                        rt.state.config.save();
+                        rt.state.city_input_active = false;
+                        set_no_activate(rt.hwnd, true);
+                        let src = WeatherSource::from_config(&rt.state.config);
+                        let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_ESCAPE.0 {
+                        rt.state.city_input_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
                         present_now(rt);
@@ -1049,6 +1086,7 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.clip_search_active = false;
     rt.state.todo_input_active = false;
     rt.state.apps_search_active = false;
+    rt.state.city_input_active = false;
     rt.state.hex_error = false;
     rt.state.active_drag = None;
     rt.shelf_drag_pending = None;
@@ -1127,6 +1165,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.tab_dir = if rt.state.settings_open { 1.0 } else { -1.0 };
             if !rt.state.settings_open {
                 rt.state.hex_input_active = false;
+                rt.state.city_input_active = false;
                 set_no_activate(rt.hwnd, true);
             } else {
                 rt.state.clip_search_active = false;
@@ -1182,6 +1221,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::OpenCustomHexPrompt => {
+            rt.state.city_input_active = false;
             rt.state.hex_input_active = true;
             rt.state.hex_buffer = rt
                 .state
@@ -1194,6 +1234,83 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
+        }
+        HitAction::ToggleWeatherEnabled => {
+            rt.state.config.weather_enabled = !rt.state.config.weather_enabled;
+            rt.state.config.save();
+            let src = WeatherSource::from_config(&rt.state.config);
+            let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::ToggleWeatherAutoLocation => {
+            rt.state.config.weather_auto_location = !rt.state.config.weather_auto_location;
+            rt.state.config.save();
+            let src = WeatherSource::from_config(&rt.state.config);
+            let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::FocusCityInput => {
+            rt.state.hex_input_active = false;
+            rt.state.city_input_active = true;
+            rt.state.city_buffer = rt.state.config.weather_city.clone();
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ClearManualCity => {
+            rt.state.config.weather_city.clear();
+            rt.state.city_buffer.clear();
+            rt.state.city_input_active = false;
+            rt.state.config.save();
+            set_no_activate(rt.hwnd, true);
+            let src = WeatherSource::from_config(&rt.state.config);
+            let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::OpenWeatherSettings => {
+            rt.state.settings_open = true;
+            rt.state.spring_tab.set(0.0);
+            rt.state.tab_dir = 1.0;
+            rt.state.clip_search_active = false;
+            rt.state.todo_input_active = false;
+            rt.state.apps_search_active = false;
+            set_no_activate(rt.hwnd, true);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleClipboardEnabled => {
+            let next = !rt.state.config.clipboard_enabled;
+            rt.state.config.clipboard_enabled = next;
+            rt.state.config.clipboard_prompt_dismissed = true;
+            rt.state.config.save();
+            let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(next));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::EnableClipboardFromPrompt => {
+            rt.state.config.clipboard_enabled = true;
+            rt.state.config.clipboard_prompt_dismissed = true;
+            rt.state.config.save();
+            let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(true));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::DismissClipboardPrompt => {
+            rt.state.config.clipboard_enabled = false;
+            rt.state.config.clipboard_prompt_dismissed = true;
+            rt.state.config.save();
+            let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(false));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
         }
         HitAction::ToggleWifi => {
             let _ = rt.worker.tx.send(SystemCommand::ToggleWifi);

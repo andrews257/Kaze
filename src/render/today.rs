@@ -74,120 +74,183 @@ pub fn draw_today_tab(
         );
     }
 
-    // Weather side (Temp unit toggle + Refresh button)
+    // Weather side (Temp unit toggle + Refresh button + Open-Meteo attribution)
     let wx = div_x + 12.0;
     let ww = dw_card.x + dw_card.w - wx - 10.0;
     let weather = &state.live.today.weather;
     let unit_f = state.live.today.temp_unit_f;
+    let weather_enabled = state.config.weather_enabled;
+    let location_configured =
+        state.config.weather_auto_location || !state.config.weather_city.trim().is_empty();
 
-    let temp_hit = RectF::new(wx, dw_card.y + 12.0, ww - 28.0, 34.0);
-    let temp_hover = state.hover_t(HitAction::ToggleTempUnit);
-    state.hit_regions.push(HitRegion {
-        rect: temp_hit,
-        action: HitAction::ToggleTempUnit,
-    });
-    if temp_hover > 0.01 {
-        let mut bg = tokens.nav_pill_hover;
-        bg.a *= temp_hover;
-        renderer.draw_rounded_card(temp_hit, 8.0, bg, None)?;
-    }
+    if !weather_enabled || !location_configured {
+        let cfg_rect = RectF::new(wx, dw_card.y + 8.0, ww, dw_card.h - 16.0);
+        let cfg_hover = state.hover_t(HitAction::OpenWeatherSettings);
+        state.hit_regions.push(HitRegion {
+            rect: cfg_rect,
+            action: HitAction::OpenWeatherSettings,
+        });
+        if cfg_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= cfg_hover;
+            renderer.draw_rounded_card(cfg_rect, 9.0, bg, None)?;
+        }
 
-    icons::draw_weather(
-        renderer,
-        wx + 14.0,
-        dw_card.y + 29.0,
-        weather.wmo_code,
-        tokens.text_primary,
-        tokens.accent,
-    )?;
-
-    let temp_str = match weather.temp_c {
-        Some(c) => {
-            if unit_f {
-                format!("{:.0}°F", c * 9.0 / 5.0 + 32.0)
+        icons::draw_weather(
+            renderer,
+            wx + 14.0,
+            dw_card.y + 24.0,
+            0,
+            tokens.text_muted,
+            tokens.accent,
+        )?;
+        renderer.draw_text(
+            if !weather_enabled { "Off" } else { "--°" },
+            &renderer.font_big,
+            RectF::new(wx + 32.0, dw_card.y + 8.0, ww - 36.0, 30.0),
+            tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            if !weather_enabled {
+                "Weather disabled"
             } else {
-                format!("{:.0}°C", c)
-            }
-        }
-        None => {
-            if weather.loading {
-                "...".to_string()
+                "No location set"
+            },
+            &renderer.font_small,
+            RectF::new(wx, dw_card.y + 42.0, ww, 17.0),
+            tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            if !weather_enabled {
+                "Enable in Settings"
             } else {
-                "--°".to_string()
-            }
-        }
-    };
-    renderer.draw_text(
-        &temp_str,
-        &renderer.font_big,
-        RectF::new(wx + 32.0, dw_card.y + 14.0, ww - 60.0, 30.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-
-    let ref_rect = RectF::new(dw_card.x + dw_card.w - 34.0, dw_card.y + 14.0, 24.0, 24.0);
-    let ref_hover = state.hover_action == Some(HitAction::RefreshWeather);
-    state.hit_regions.push(HitRegion {
-        rect: ref_rect,
-        action: HitAction::RefreshWeather,
-    });
-    if ref_hover {
-        renderer.draw_rounded_card(ref_rect, 7.0, tokens.nav_pill_hover, None)?;
-    }
-    icons::draw_restart(
-        renderer,
-        ref_rect.x + ref_rect.w * 0.5,
-        ref_rect.y + ref_rect.h * 0.5,
-        if weather.loading || ref_hover {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        },
-    )?;
-
-    let cond_line = if weather.loading && weather.temp_c.is_none() {
-        "Fetching weather...".to_string()
-    } else if let Some(ref err) = weather.error {
-        if weather.temp_c.is_some() {
-            format!("{} · {}", weather.condition, weather.city)
-        } else {
-            err.clone()
-        }
-    } else if !weather.condition.is_empty() {
-        if weather.city.is_empty() {
-            weather.condition.clone()
-        } else {
-            format!("{} · {}", weather.condition, weather.city)
-        }
+                "Set city/Auto IP in Settings"
+            },
+            &renderer.font_micro,
+            RectF::new(wx, dw_card.y + 62.0, ww, 16.0),
+            tokens.accent,
+            TextAlign::LeftCenter,
+        )?;
     } else {
-        "Click refresh".to_string()
-    };
-    renderer.draw_text(
-        &cond_line,
-        &renderer.font_small,
-        RectF::new(wx, dw_card.y + 49.0, ww, 18.0),
-        tokens.text_secondary,
-        TextAlign::LeftCenter,
-    )?;
-
-    let extra_line = match (weather.feels_like_c, weather.wind_kmh) {
-        (Some(f), Some(w)) => {
-            let feels = if unit_f {
-                format!("{:.0}°F", f * 9.0 / 5.0 + 32.0)
-            } else {
-                format!("{:.0}°C", f)
-            };
-            format!("Feels {} · Wind {:.0} km/h", feels, w)
+        let temp_hit = RectF::new(wx, dw_card.y + 8.0, ww - 28.0, 30.0);
+        let temp_hover = state.hover_t(HitAction::ToggleTempUnit);
+        state.hit_regions.push(HitRegion {
+            rect: temp_hit,
+            action: HitAction::ToggleTempUnit,
+        });
+        if temp_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= temp_hover;
+            renderer.draw_rounded_card(temp_hit, 8.0, bg, None)?;
         }
-        _ => "Tap °C/°F to switch".to_string(),
-    };
-    renderer.draw_text(
-        &extra_line,
-        &renderer.font_small,
-        RectF::new(wx, dw_card.y + 68.0, ww, 16.0),
-        tokens.text_muted,
-        TextAlign::LeftCenter,
-    )?;
+
+        icons::draw_weather(
+            renderer,
+            wx + 14.0,
+            dw_card.y + 23.0,
+            weather.wmo_code,
+            tokens.text_primary,
+            tokens.accent,
+        )?;
+
+        let temp_str = match weather.temp_c {
+            Some(c) => {
+                if unit_f {
+                    format!("{:.0}°F", c * 9.0 / 5.0 + 32.0)
+                } else {
+                    format!("{:.0}°C", c)
+                }
+            }
+            None => {
+                if weather.loading {
+                    "...".to_string()
+                } else {
+                    "--°".to_string()
+                }
+            }
+        };
+        renderer.draw_text(
+            &temp_str,
+            &renderer.font_big,
+            RectF::new(wx + 32.0, dw_card.y + 8.0, ww - 60.0, 30.0),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+
+        let ref_rect = RectF::new(dw_card.x + dw_card.w - 34.0, dw_card.y + 10.0, 24.0, 24.0);
+        let ref_hover = state.hover_action == Some(HitAction::RefreshWeather);
+        state.hit_regions.push(HitRegion {
+            rect: ref_rect,
+            action: HitAction::RefreshWeather,
+        });
+        if ref_hover {
+            renderer.draw_rounded_card(ref_rect, 7.0, tokens.nav_pill_hover, None)?;
+        }
+        icons::draw_restart(
+            renderer,
+            ref_rect.x + ref_rect.w * 0.5,
+            ref_rect.y + ref_rect.h * 0.5,
+            if weather.loading || ref_hover {
+                tokens.accent
+            } else {
+                tokens.text_muted
+            },
+        )?;
+
+        let cond_line = if weather.loading && weather.temp_c.is_none() {
+            "Fetching weather...".to_string()
+        } else if let Some(ref err) = weather.error {
+            if weather.temp_c.is_some() {
+                format!("{} · {}", weather.condition, weather.city)
+            } else {
+                err.clone()
+            }
+        } else if !weather.condition.is_empty() {
+            if weather.city.is_empty() {
+                weather.condition.clone()
+            } else {
+                format!("{} · {}", weather.condition, weather.city)
+            }
+        } else {
+            "Click refresh".to_string()
+        };
+        renderer.draw_text(
+            &cond_line,
+            &renderer.font_small,
+            RectF::new(wx, dw_card.y + 40.0, ww, 17.0),
+            tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )?;
+
+        let extra_line = match (weather.feels_like_c, weather.wind_kmh) {
+            (Some(f), Some(w)) => {
+                let feels = if unit_f {
+                    format!("{:.0}°F", f * 9.0 / 5.0 + 32.0)
+                } else {
+                    format!("{:.0}°C", f)
+                };
+                format!("Feels {} · Wind {:.0} km/h", feels, w)
+            }
+            _ => "Tap °C/°F to switch".to_string(),
+        };
+        renderer.draw_text(
+            &extra_line,
+            &renderer.font_small,
+            RectF::new(wx, dw_card.y + 58.0, ww, 16.0),
+            tokens.text_muted,
+            TextAlign::LeftCenter,
+        )?;
+
+        renderer.draw_text(
+            "Weather by Open-Meteo.com",
+            &renderer.font_micro,
+            RectF::new(wx, dw_card.y + 75.0, ww, 14.0),
+            tokens.text_muted,
+            TextAlign::LeftCenter,
+        )?;
+    }
 
     // 2. Middle-Left: Weekly Calendar Card
     let cal_y = dw_card.y + dw_h + 10.0;

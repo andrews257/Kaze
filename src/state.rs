@@ -226,6 +226,14 @@ pub enum HitAction {
     FrostSlider,
     SelectAccent(RgbColor),
     OpenCustomHexPrompt,
+    ToggleWeatherEnabled,
+    ToggleWeatherAutoLocation,
+    FocusCityInput,
+    ClearManualCity,
+    OpenWeatherSettings,
+    ToggleClipboardEnabled,
+    EnableClipboardFromPrompt,
+    DismissClipboardPrompt,
 
     // Section 2: Controls & Media
     ToggleWifi,
@@ -443,10 +451,12 @@ pub struct AppState {
     pub shelf_scroll_anim: f32,
     pub shelf_max_scroll: f32,
 
-    // Custom hex input mode inside Settings
+    // Custom hex & manual city input mode inside Settings
     pub hex_input_active: bool,
     pub hex_buffer: String,
     pub hex_error: bool,
+    pub city_input_active: bool,
+    pub city_buffer: String,
 
     // Synced compact-notch lyrics & live timeline interpolation
     pub lyrics_mode: bool,
@@ -561,6 +571,8 @@ impl AppState {
             hex_input_active: false,
             hex_buffer: String::new(),
             hex_error: false,
+            city_input_active: false,
+            city_buffer: String::new(),
             lyrics_mode: false,
             lyrics_hold_until: None,
             media_pos_anchor: 0.0,
@@ -703,7 +715,7 @@ impl AppState {
         if !self.expanded {
             self.compact_target_size()
         } else if self.settings_open {
-            (684.0, 396.0)
+            (720.0, 470.0)
         } else if self.active_tab == TabId::Controls {
             match self.controls_view {
                 ControlsSubView::Main => TabId::Controls.expanded_size(),
@@ -749,6 +761,7 @@ impl AppState {
         self.todo_input_active = false;
         self.apps_search_active = false;
         self.hex_input_active = false;
+        self.city_input_active = false;
         self.dirty = true;
     }
 

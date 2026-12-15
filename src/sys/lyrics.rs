@@ -1,4 +1,4 @@
-use crate::sys::today::http_get_string;
+use crate::sys::today::https_get_string;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -34,7 +34,7 @@ pub fn fetch_synced_lyrics(title: &str, artist: &str, duration_secs: f64) -> Vec
         if duration_secs > 5.0 {
             url.push_str(&format!("&duration={}", duration_secs.round() as u64));
         }
-        if let Some(body) = http_get_string(&url, true) {
+        if let Some(body) = https_get_string(&url) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                 if let Some(lrc) = v["syncedLyrics"].as_str() {
                     let parsed = parse_lrc(lrc);
@@ -78,7 +78,7 @@ pub fn fetch_synced_lyrics(title: &str, artist: &str, duration_secs: f64) -> Vec
 }
 
 fn search_lrclib_url(search_url: &str, duration_secs: f64) -> Option<Vec<LyricLine>> {
-    let body = http_get_string(search_url, true)?;
+    let body = https_get_string(search_url)?;
     let serde_json::Value::Array(items) = serde_json::from_str(&body).ok()? else {
         return None;
     };
@@ -238,7 +238,7 @@ fn clean_track_text(input: &str) -> String {
     trimmed.to_string()
 }
 
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.as_bytes() {
         match *b {

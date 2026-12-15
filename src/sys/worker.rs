@@ -14,7 +14,9 @@ use crate::sys::media::{MediaController, MediaState};
 use crate::sys::power::{execute_power_action, read_power_status, PowerAction, PowerStatusInfo};
 use crate::sys::shelf::{pick_shelf_files_dialog, ShelfItem, ShelfStore};
 use crate::sys::stats::{SpeedTestHandle, SpeedTestPhase, StatsCollector, StatsSnapshot, StatsSort};
-use crate::sys::today::{fetch_live_weather, TodaySnapshot, TodayStore, WeatherInfo};
+use crate::sys::today::{
+    fetch_live_weather, TodaySnapshot, TodayStore, WeatherFetchOutcome, WeatherSource,
+};
 use crate::sys::wallpaper::{pick_folder_dialog, WallpaperCatalog, WallpaperItem};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_AP
 use windows::core::w;
 
 pub const WM_SYSTEM_UPDATE: u32 = WM_APP + 2;
+
+type WeatherSlot = Arc<Mutex<Option<(u64, Result<WeatherFetchOutcome, String>)>>>;
 
 #[derive(Debug, Clone)]
 pub enum SystemCommand {
@@ -69,6 +73,8 @@ pub enum SystemCommand {
     ClearDoneTodos,
     ToggleTempUnit,
     RefreshWeather,
+    SetWeatherSource(WeatherSource),
+    SetClipboardEnabled(bool),
     RefreshApps,
     LaunchApp(u64),
     RefreshWallpapers,
@@ -110,7 +116,11 @@ pub struct SystemWorker {
 }
 
 impl SystemWorker {
-    pub fn start(hwnd: HWND) -> Self {
+    pub fn start(
+        hwnd: HWND,
+        init_weather: WeatherSource,
+        init_clipboard_enabled: bool,
+    ) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveSnapshot::default()));
         let (tx, rx) = mpsc::channel::<SystemCommand>();
         let active_ui = Arc::new(AtomicBool::new(false));
@@ -133,15 +143,17 @@ impl SystemWorker {
             let mut stats_collector = StatsCollector::new();
             let speed_test = SpeedTestHandle::new();
             let mut clip_store = ClipboardStore::load();
+            let mut clipboard_enabled = init_clipboard_enabled;
             let mut today_store = TodayStore::load();
+            let mut weather_source = init_weather;
             let mut apps_catalog = AppsCatalog::new();
             apps_catalog.scan_start_menu();
             let mut wp_catalog = WallpaperCatalog::new();
             wp_catalog.scan();
             let mut shelf_store = ShelfStore::load();
-            let weather_slot: Arc<Mutex<Option<Result<WeatherInfo, String>>>> =
-                Arc::new(Mutex::new(None));
+            let weather_slot: WeatherSlot = Arc::new(Mutex::new(None));
             let weather_inflight = Arc::new(AtomicBool::new(false));
+            let weather_gen = Arc::new(AtomicU64::new(1));
             let lyrics_slot: Arc<Mutex<Option<(u64, String, Vec<LyricLine>)>>> =
                 Arc::new(Mutex::new(None));
             let lyrics_gen = Arc::new(AtomicU64::new(0));
@@ -149,6 +161,15 @@ impl SystemWorker {
             let mut last_lyrics_key = String::new();
             let mut lyrics_wait_ticks = 0u8;
             let mut current_lyrics = TrackLyrics::default();
+
+            let init_key = weather_source.cache_key();
+            if init_key.is_empty() {
+                if today_store.weather.temp_c.is_some() || today_store.weather.error.is_some() {
+                    today_store.clear_weather();
+                }
+            } else if today_store.cached_source_key != init_key {
+                today_store.clear_weather();
+            }
 
             if let Ok(mut g) = snap_clone.lock() {
                 g.clipboard = Arc::new(clip_store.snapshot_entries());
@@ -158,9 +179,18 @@ impl SystemWorker {
                 g.shelf = Arc::new(shelf_store.items.clone());
             }
 
-            // Trigger an initial background weather refresh shortly after boot
-            spawn_weather_fetch(&weather_slot, &weather_inflight, &mut today_store);
+            // Only fetch weather at boot if enabled, a location source is configured, and cached data is stale
+            if !init_key.is_empty() && !today_store.is_weather_fresh(&init_key) {
+                spawn_weather_fetch(
+                    &weather_source,
+                    &weather_slot,
+                    &weather_inflight,
+                    &weather_gen,
+                    &mut today_store,
+                );
+            }
             let mut last_weather_fetch = Instant::now();
+            let mut last_manual_weather_refresh: Option<Instant> = None;
             let mut stats_sort = StatsSort::Ram;
             let mut keep_awake = false;
             let mut last_slow_poll = Instant::now() - Duration::from_secs(10);
@@ -207,14 +237,18 @@ impl SystemWorker {
                             &mut stats_sort,
                             &speed_test,
                             &mut clip_store,
+                            &mut clipboard_enabled,
                             &mut today_store,
+                            &mut weather_source,
                             &mut apps_catalog,
                             &mut wp_catalog,
                             &mut shelf_store,
                             &cmd_tx_for_thread,
                             &weather_slot,
                             &weather_inflight,
+                            &weather_gen,
                             &mut last_weather_fetch,
+                            &mut last_manual_weather_refresh,
                             &snap_clone,
                         );
                         while let Ok(extra) = rx.try_recv() {
@@ -226,14 +260,18 @@ impl SystemWorker {
                                 &mut stats_sort,
                                 &speed_test,
                                 &mut clip_store,
+                                &mut clipboard_enabled,
                                 &mut today_store,
+                                &mut weather_source,
                                 &mut apps_catalog,
                                 &mut wp_catalog,
                                 &mut shelf_store,
                                 &cmd_tx_for_thread,
                                 &weather_slot,
                                 &weather_inflight,
+                                &weather_gen,
                                 &mut last_weather_fetch,
+                                &mut last_manual_weather_refresh,
                                 &snap_clone,
                             );
                         }
@@ -283,34 +321,56 @@ impl SystemWorker {
                     last_stats.speed = sp.clone();
                 }
 
-                let clip_captured = clip_store.capture_from_system();
+                let clip_captured = if clipboard_enabled {
+                    clip_store.capture_from_system()
+                } else {
+                    false
+                };
                 if clip_captured {
                     if let Ok(mut guard) = snap_clone.lock() {
                         guard.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
 
-                // Collect background weather result if ready, or auto-refresh every 30 min
+                // Collect background weather result if ready, or auto-refresh every 30 min when configured
                 let mut weather_updated = false;
                 if let Ok(mut slot) = weather_slot.lock() {
-                    if let Some(res) = slot.take() {
-                        match res {
-                            Ok(w) => {
-                                today_store.weather = w;
-                                today_store.save();
+                    if let Some((gen, res)) = slot.take() {
+                        if gen == weather_gen.load(Ordering::SeqCst) {
+                            match res {
+                                Ok(outcome) => {
+                                    today_store.weather = outcome.info;
+                                    today_store.cached_source_key = outcome.source_key;
+                                    today_store.last_fetched_unix = outcome.fetched_unix;
+                                    if let Some((cname, lat, lon)) = outcome.resolved_coords {
+                                        today_store.cached_city_name = cname;
+                                        today_store.cached_lat = Some(lat);
+                                        today_store.cached_lon = Some(lon);
+                                    }
+                                    today_store.save();
+                                }
+                                Err(err) => {
+                                    today_store.weather.loading = false;
+                                    today_store.weather.error = Some(err);
+                                }
                             }
-                            Err(err) => {
-                                today_store.weather.loading = false;
-                                today_store.weather.error = Some(err);
-                            }
+                            weather_updated = true;
                         }
-                        weather_updated = true;
                     }
                 }
-                if last_weather_fetch.elapsed() >= Duration::from_secs(1800) {
-                    spawn_weather_fetch(&weather_slot, &weather_inflight, &mut today_store);
+                let src_key = weather_source.cache_key();
+                if !src_key.is_empty() && last_weather_fetch.elapsed() >= Duration::from_secs(1800) {
+                    if !today_store.is_weather_fresh(&src_key) {
+                        spawn_weather_fetch(
+                            &weather_source,
+                            &weather_slot,
+                            &weather_inflight,
+                            &weather_gen,
+                            &mut today_store,
+                        );
+                        weather_updated = true;
+                    }
                     last_weather_fetch = Instant::now();
-                    weather_updated = true;
                 }
                 if weather_updated {
                     if let Ok(mut guard) = snap_clone.lock() {
@@ -490,14 +550,18 @@ impl SystemWorker {
         stats_sort: &mut StatsSort,
         speed_test: &SpeedTestHandle,
         clip_store: &mut ClipboardStore,
+        clipboard_enabled: &mut bool,
         today_store: &mut TodayStore,
+        weather_source: &mut WeatherSource,
         apps_catalog: &mut AppsCatalog,
         wp_catalog: &mut WallpaperCatalog,
         shelf_store: &mut ShelfStore,
         self_tx: &mpsc::Sender<SystemCommand>,
-        weather_slot: &Arc<Mutex<Option<Result<WeatherInfo, String>>>>,
+        weather_slot: &WeatherSlot,
         weather_inflight: &Arc<AtomicBool>,
+        weather_gen: &Arc<AtomicU64>,
         last_weather_fetch: &mut Instant,
+        last_manual_weather_refresh: &mut Option<Instant>,
         snap: &Arc<Mutex<LiveSnapshot>>,
     ) {
         match cmd {
@@ -655,11 +719,17 @@ impl SystemWorker {
                 }
             }
             SystemCommand::CaptureClipboard => {
-                if clip_store.capture_from_system() {
+                if *clipboard_enabled && clip_store.capture_from_system() {
                     if let Ok(mut g) = snap.lock() {
                         g.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
+            }
+            SystemCommand::SetClipboardEnabled(enabled) => {
+                if enabled && !*clipboard_enabled {
+                    clip_store.sync_sequence();
+                }
+                *clipboard_enabled = enabled;
             }
             SystemCommand::CopyClip(id) => {
                 if clip_store.copy_to_system(id) {
@@ -719,8 +789,47 @@ impl SystemWorker {
                 }
             }
             SystemCommand::RefreshWeather => {
-                spawn_weather_fetch(weather_slot, weather_inflight, today_store);
-                *last_weather_fetch = Instant::now();
+                if !weather_source.cache_key().is_empty() {
+                    let cooled_down = last_manual_weather_refresh
+                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if cooled_down {
+                        *last_manual_weather_refresh = Some(Instant::now());
+                        *last_weather_fetch = Instant::now();
+                        spawn_weather_fetch(
+                            weather_source,
+                            weather_slot,
+                            weather_inflight,
+                            weather_gen,
+                            today_store,
+                        );
+                        if let Ok(mut g) = snap.lock() {
+                            g.today = today_store.snapshot();
+                        }
+                    }
+                }
+            }
+            SystemCommand::SetWeatherSource(next_source) => {
+                *weather_source = next_source;
+                weather_gen.fetch_add(1, Ordering::SeqCst);
+                weather_inflight.store(false, Ordering::SeqCst);
+                *last_manual_weather_refresh = None;
+                let key = weather_source.cache_key();
+                if key.is_empty() {
+                    today_store.clear_weather();
+                } else if today_store.cached_source_key != key || !today_store.is_weather_fresh(&key) {
+                    if today_store.cached_source_key != key {
+                        today_store.clear_weather();
+                    }
+                    *last_weather_fetch = Instant::now();
+                    spawn_weather_fetch(
+                        weather_source,
+                        weather_slot,
+                        weather_inflight,
+                        weather_gen,
+                        today_store,
+                    );
+                }
                 if let Ok(mut g) = snap.lock() {
                     g.today = today_store.snapshot();
                 }
@@ -803,24 +912,36 @@ impl SystemWorker {
 }
 
 fn spawn_weather_fetch(
-    slot: &Arc<Mutex<Option<Result<WeatherInfo, String>>>>,
+    source: &WeatherSource,
+    slot: &WeatherSlot,
     inflight: &Arc<AtomicBool>,
+    gen_counter: &Arc<AtomicU64>,
     today_store: &mut TodayStore,
 ) {
+    let key = source.cache_key();
+    if key.is_empty() {
+        return;
+    }
     if inflight
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
     }
+    let gen = gen_counter.load(Ordering::SeqCst);
+    let cached_coords = today_store.cached_coords_for(&key);
     today_store.weather.loading = true;
     today_store.weather.error = None;
+    let source_c = source.clone();
     let slot_c = Arc::clone(slot);
     let inflight_c = Arc::clone(inflight);
+    let gen_c = Arc::clone(gen_counter);
     thread::spawn(move || {
-        let res = fetch_live_weather();
-        if let Ok(mut guard) = slot_c.lock() {
-            *guard = Some(res);
+        let res = fetch_live_weather(&source_c, cached_coords);
+        if gen_c.load(Ordering::SeqCst) == gen {
+            if let Ok(mut guard) = slot_c.lock() {
+                *guard = Some((gen, res));
+            }
         }
         inflight_c.store(false, Ordering::SeqCst);
     });

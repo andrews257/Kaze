@@ -103,6 +103,16 @@ pub struct AppConfig {
     pub hover_trigger_width: f32,
     /// Whether Athena launches automatically when the user signs in to Windows.
     pub launch_on_startup: bool,
+    /// Whether live weather fetching & display is enabled.
+    pub weather_enabled: bool,
+    /// Whether automatic IP-based location detection (HTTPS via ipwho.is) is enabled when no manual city is set.
+    pub weather_auto_location: bool,
+    /// Optional manual city/location name (geocoded over HTTPS via Open-Meteo).
+    pub weather_city: String,
+    /// Whether local clipboard history capture is enabled (off by default on new installations).
+    pub clipboard_enabled: bool,
+    /// Whether the user has made/dismissed the first-run clipboard history choice.
+    pub clipboard_prompt_dismissed: bool,
 }
 
 impl Default for AppConfig {
@@ -114,6 +124,11 @@ impl Default for AppConfig {
             accent: ACCENT_PRESETS[0].1,
             hover_trigger_width: 340.0,
             launch_on_startup: true,
+            weather_enabled: true,
+            weather_auto_location: false,
+            weather_city: String::new(),
+            clipboard_enabled: false,
+            clipboard_prompt_dismissed: false,
         }
     }
 }

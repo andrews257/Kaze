@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::core::Result;
 
-/// Clean glassmorphism Settings view: Visibility, Posture, single Glass Frost slider, and Accent.
+/// Clean glassmorphism Settings view: Visibility, Posture, Glass Frost, Accent, Clipboard, and Weather Privacy.
 pub fn draw_settings_view(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -20,7 +20,7 @@ pub fn draw_settings_view(
     let left_x = content.x;
     let right_x = content.x + left_w + col_gap;
 
-    // --- Left Column: Visibility & Fullscreen Behavior ---
+    // --- Left Column: Visibility, Startup & Clipboard History ---
     renderer.draw_text(
         "Visibility & Fullscreen Behavior",
         &renderer.font_label,
@@ -34,9 +34,9 @@ pub fn draw_settings_view(
         VisibilityMode::AlwaysVisible,
         VisibilityMode::AutoHideTopHover,
     ];
-    let mut y = content.y + 26.0;
+    let mut y = content.y + 24.0;
     for mode in modes {
-        let card = RectF::new(left_x, y, left_w, 64.0);
+        let card = RectF::new(left_x, y, left_w, 56.0);
         let active = state.config.visibility_mode == mode;
         let action = HitAction::SetVisibility(mode);
 
@@ -46,7 +46,7 @@ pub fn draw_settings_view(
         renderer.draw_text(
             mode.label(),
             &renderer.font_label,
-            RectF::new(card.x + 12.0, card.y + 8.0, card.w - 24.0, 18.0),
+            RectF::new(card.x + 12.0, card.y + 6.0, card.w - 24.0, 17.0),
             if active {
                 tokens.accent
             } else {
@@ -57,17 +57,17 @@ pub fn draw_settings_view(
 
         renderer.draw_text(
             mode.description(),
-            &renderer.font_small,
-            RectF::new(card.x + 12.0, card.y + 27.0, card.w - 24.0, 32.0),
+            &renderer.font_micro,
+            RectF::new(card.x + 12.0, card.y + 24.0, card.w - 24.0, 28.0),
             tokens.text_secondary,
             TextAlign::LeftTop,
         )?;
 
-        y += 71.0;
+        y += 62.0;
     }
 
     // Live fullscreen detector indicator
-    let fs_pill = RectF::new(left_x, y + 3.0, left_w, 30.0);
+    let fs_pill = RectF::new(left_x, y, left_w, 28.0);
     renderer.draw_glass_card(
         fs_pill,
         9.0,
@@ -93,7 +93,7 @@ pub fn draw_settings_view(
     )?;
 
     // Launch on Windows startup toggle
-    let startup_card = RectF::new(left_x, y + 40.0, left_w, 36.0);
+    let startup_card = RectF::new(left_x, fs_pill.y + 34.0, left_w, 34.0);
     let startup_on = state.config.launch_on_startup;
     state.hit_regions.push(HitRegion {
         rect: startup_card,
@@ -136,7 +136,103 @@ pub fn draw_settings_view(
         TextAlign::RightCenter,
     )?;
 
-    // --- Right Column: Posture, Glass Frost Slider & Accent Personality ---
+    // Clipboard History card (opt-in local storage control)
+    let clip_y = startup_card.y + 42.0;
+    let clip_h = (content.y + content.h - clip_y).max(96.0);
+    let clip_card = RectF::new(left_x, clip_y, left_w, clip_h);
+    renderer.draw_glass_card(
+        clip_card,
+        12.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    let clip_on = state.config.clipboard_enabled;
+    renderer.draw_text(
+        "Clipboard History",
+        &renderer.font_label,
+        RectF::new(clip_card.x + 12.0, clip_card.y + 8.0, clip_card.w - 88.0, 22.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    let clip_tog = RectF::new(clip_card.x + clip_card.w - 64.0, clip_card.y + 8.0, 52.0, 22.0);
+    state.hit_regions.push(HitRegion {
+        rect: clip_tog,
+        action: HitAction::ToggleClipboardEnabled,
+    });
+    renderer.draw_interactive_card(
+        state,
+        clip_tog,
+        7.0,
+        clip_on,
+        HitAction::ToggleClipboardEnabled,
+        tokens,
+    )?;
+    renderer.draw_text(
+        if clip_on { "On" } else { "Off" },
+        &renderer.font_small,
+        clip_tog,
+        if clip_on {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::Center,
+    )?;
+
+    renderer.draw_text(
+        "Saves copied text & images locally on this PC",
+        &renderer.font_micro,
+        RectF::new(clip_card.x + 12.0, clip_card.y + 33.0, clip_card.w - 24.0, 15.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        "in %APPDATA%\\Athena\\clipboard. Off by default.",
+        &renderer.font_micro,
+        RectF::new(clip_card.x + 12.0, clip_card.y + 47.0, clip_card.w - 24.0, 15.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let clr_clip = RectF::new(clip_card.x + 12.0, clip_card.y + clip_card.h - 32.0, 108.0, 24.0);
+    let clr_hover = state.hover_t(HitAction::ClearUnpinnedClips);
+    state.hit_regions.push(HitRegion {
+        rect: clr_clip,
+        action: HitAction::ClearUnpinnedClips,
+    });
+    renderer.draw_interactive_card(
+        state,
+        clr_clip,
+        7.0,
+        false,
+        HitAction::ClearUnpinnedClips,
+        tokens,
+    )?;
+    renderer.draw_text(
+        "Clear History",
+        &renderer.font_micro,
+        clr_clip,
+        lerp_color(tokens.text_secondary, tokens.danger, clr_hover),
+        TextAlign::Center,
+    )?;
+
+    renderer.draw_text(
+        &format!("{} saved", state.live.clipboard.len()),
+        &renderer.font_micro,
+        RectF::new(
+            clr_clip.x + clr_clip.w + 8.0,
+            clr_clip.y,
+            clip_card.x + clip_card.w - (clr_clip.x + clr_clip.w + 20.0),
+            24.0,
+        ),
+        tokens.text_muted,
+        TextAlign::RightCenter,
+    )?;
+
+    // --- Right Column: Posture, Glass Frost, Accent, and Weather & Location Privacy ---
     renderer.draw_text(
         "Posture & Frosted Glass",
         &renderer.font_label,
@@ -149,9 +245,9 @@ pub fn draw_settings_view(
     for (idx, posture) in [Posture::Notch, Posture::FloatingPill].iter().enumerate() {
         let btn = RectF::new(
             right_x + idx as f32 * (half_w + 8.0),
-            content.y + 26.0,
+            content.y + 24.0,
             half_w,
-            32.0,
+            30.0,
         );
         let active = state.config.posture == *posture;
         let action = HitAction::SetPosture(*posture);
@@ -172,7 +268,7 @@ pub fn draw_settings_view(
 
     // Single clean Glass Frost slider
     let frost_pct = (state.config.glass_frost * 100.0).round() as i32;
-    let slider_card = RectF::new(right_x, content.y + 66.0, right_w, 60.0);
+    let slider_card = RectF::new(right_x, content.y + 60.0, right_w, 56.0);
     renderer.draw_glass_card(
         slider_card,
         12.0,
@@ -185,7 +281,7 @@ pub fn draw_settings_view(
     renderer.draw_text(
         "Glass Frost",
         &renderer.font_small,
-        RectF::new(slider_card.x + 12.0, slider_card.y + 8.0, 120.0, 18.0),
+        RectF::new(slider_card.x + 12.0, slider_card.y + 7.0, 120.0, 17.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
@@ -194,9 +290,9 @@ pub fn draw_settings_view(
         &renderer.font_mono,
         RectF::new(
             slider_card.x + slider_card.w - 64.0,
-            slider_card.y + 8.0,
+            slider_card.y + 7.0,
             52.0,
-            18.0,
+            17.0,
         ),
         tokens.accent,
         TextAlign::RightCenter,
@@ -204,7 +300,7 @@ pub fn draw_settings_view(
 
     let track = RectF::new(
         slider_card.x + 14.0,
-        slider_card.y + 35.0,
+        slider_card.y + 33.0,
         slider_card.w - 28.0,
         10.0,
     );
@@ -252,12 +348,12 @@ pub fn draw_settings_view(
     renderer.draw_text(
         "Accent Personality",
         &renderer.font_label,
-        RectF::new(right_x, content.y + 140.0, right_w, 20.0),
+        RectF::new(right_x, content.y + 124.0, right_w, 18.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
 
-    let swatch_card = RectF::new(right_x, content.y + 165.0, right_w, 102.0);
+    let swatch_card = RectF::new(right_x, content.y + 146.0, right_w, 84.0);
     renderer.draw_glass_card(
         swatch_card,
         12.0,
@@ -267,10 +363,10 @@ pub fn draw_settings_view(
         tokens.card_rim_bottom,
     )?;
 
-    let swatch_r = 11.0;
+    let swatch_r = 10.5;
     let gap = 8.0;
     let start_x = swatch_card.x + 14.0;
-    let row_y = swatch_card.y + 26.0;
+    let row_y = swatch_card.y + 22.0;
 
     for (i, (_name, color)) in ACCENT_PRESETS.iter().enumerate() {
         let cx = start_x + swatch_r + i as f32 * (swatch_r * 2.0 + gap);
@@ -315,9 +411,9 @@ pub fn draw_settings_view(
     // Custom hex input glass button
     let hex_btn = RectF::new(
         swatch_card.x + 12.0,
-        swatch_card.y + 56.0,
+        swatch_card.y + 46.0,
         swatch_card.w - 24.0,
-        32.0,
+        28.0,
     );
     state.hit_regions.push(HitRegion {
         rect: hex_btn,
@@ -363,6 +459,220 @@ pub fn draw_settings_view(
             tokens.text_primary
         },
         TextAlign::Center,
+    )?;
+
+    // Weather & Location Privacy card
+    let w_y = swatch_card.y + swatch_card.h + 8.0;
+    let w_h = (content.y + content.h - w_y).max(120.0);
+    let w_card = RectF::new(right_x, w_y, right_w, w_h);
+    renderer.draw_glass_card(
+        w_card,
+        12.0,
+        tokens.card_top,
+        tokens.card_bottom,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+    )?;
+
+    let w_on = state.config.weather_enabled;
+    renderer.draw_text(
+        "Weather & Location",
+        &renderer.font_label,
+        RectF::new(w_card.x + 12.0, w_card.y + 8.0, w_card.w - 84.0, 22.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    let w_tog = RectF::new(w_card.x + w_card.w - 64.0, w_card.y + 8.0, 52.0, 22.0);
+    state.hit_regions.push(HitRegion {
+        rect: w_tog,
+        action: HitAction::ToggleWeatherEnabled,
+    });
+    renderer.draw_interactive_card(
+        state,
+        w_tog,
+        7.0,
+        w_on,
+        HitAction::ToggleWeatherEnabled,
+        tokens,
+    )?;
+    renderer.draw_text(
+        if w_on { "On" } else { "Off" },
+        &renderer.font_small,
+        w_tog,
+        if w_on {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::Center,
+    )?;
+
+    let auto_on = state.config.weather_auto_location;
+    renderer.draw_text(
+        "Auto IP Location",
+        &renderer.font_small,
+        RectF::new(w_card.x + 12.0, w_card.y + 34.0, w_card.w - 84.0, 22.0),
+        if w_on {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::LeftCenter,
+    )?;
+    let auto_tog = RectF::new(w_card.x + w_card.w - 64.0, w_card.y + 34.0, 52.0, 22.0);
+    state.hit_regions.push(HitRegion {
+        rect: auto_tog,
+        action: HitAction::ToggleWeatherAutoLocation,
+    });
+    renderer.draw_interactive_card(
+        state,
+        auto_tog,
+        7.0,
+        w_on && auto_on,
+        HitAction::ToggleWeatherAutoLocation,
+        tokens,
+    )?;
+    renderer.draw_text(
+        if auto_on { "On" } else { "Off" },
+        &renderer.font_small,
+        auto_tog,
+        if w_on && auto_on {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::Center,
+    )?;
+
+    let (privacy_l1, privacy_l2) = if !w_on {
+        (
+            "Weather is off. No location or weather",
+            "requests are sent over the network.",
+        )
+    } else if auto_on {
+        (
+            "Sends your IP to ipwho.is (HTTPS) and",
+            "approximate coords to Open-Meteo (HTTPS).",
+        )
+    } else {
+        (
+            "Auto IP is off. Sends only your manual city",
+            "name to Open-Meteo Geocoding (HTTPS).",
+        )
+    };
+    renderer.draw_text(
+        privacy_l1,
+        &renderer.font_micro,
+        RectF::new(w_card.x + 12.0, w_card.y + 59.0, w_card.w - 24.0, 14.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        privacy_l2,
+        &renderer.font_micro,
+        RectF::new(w_card.x + 12.0, w_card.y + 72.0, w_card.w - 24.0, 14.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+
+    // Manual City input box (+ inline Clear button if a city is saved)
+    let has_city = !state.config.weather_city.trim().is_empty();
+    let clr_w = if has_city { 48.0 } else { 0.0 };
+    let city_box = RectF::new(
+        w_card.x + 12.0,
+        w_card.y + 90.0,
+        w_card.w - 24.0 - if has_city { clr_w + 6.0 } else { 0.0 },
+        28.0,
+    );
+    let city_hover = state.hover_t(HitAction::FocusCityInput);
+    state.hit_regions.push(HitRegion {
+        rect: city_box,
+        action: HitAction::FocusCityInput,
+    });
+    if state.city_input_active {
+        renderer.draw_glass_card(
+            city_box,
+            8.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            tokens.accent_stroke,
+            tokens.card_rim_bottom,
+        )?;
+    } else if city_hover > 0.01 {
+        renderer.draw_rounded_card(
+            city_box,
+            8.0,
+            lerp_color(tokens.surface_sunken, tokens.card_hover_top, city_hover * 0.45),
+            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, city_hover)),
+        )?;
+    } else {
+        renderer.draw_sunken_field(city_box, 8.0, tokens)?;
+    }
+
+    let city_label = if state.city_input_active {
+        if state.city_buffer.is_empty() {
+            "Type city & press Enter...".to_string()
+        } else {
+            format!("{}|", state.city_buffer)
+        }
+    } else if has_city {
+        format!("City: {} (click to edit)", state.config.weather_city)
+    } else {
+        "Manual city (click to set)...".to_string()
+    };
+    renderer.draw_text(
+        &city_label,
+        &renderer.font_small,
+        RectF::new(city_box.x + 10.0, city_box.y, city_box.w - 20.0, city_box.h),
+        if state.city_input_active || has_city {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::LeftCenter,
+    )?;
+
+    if has_city {
+        let clr_btn = RectF::new(city_box.x + city_box.w + 6.0, city_box.y, clr_w, 28.0);
+        let clr_h = state.hover_t(HitAction::ClearManualCity);
+        state.hit_regions.push(HitRegion {
+            rect: clr_btn,
+            action: HitAction::ClearManualCity,
+        });
+        renderer.draw_interactive_card(
+            state,
+            clr_btn,
+            8.0,
+            false,
+            HitAction::ClearManualCity,
+            tokens,
+        )?;
+        renderer.draw_text(
+            "Clear",
+            &renderer.font_micro,
+            clr_btn,
+            lerp_color(tokens.text_secondary, tokens.danger, clr_h),
+            TextAlign::Center,
+        )?;
+    }
+
+    let w_status = if !w_on {
+        "Weather by Open-Meteo.com".to_string()
+    } else if let Some(ref err) = state.live.today.weather.error {
+        format!("{} · Open-Meteo.com", err)
+    } else {
+        "Weather data by Open-Meteo.com".to_string()
+    };
+    renderer.draw_text(
+        &w_status,
+        &renderer.font_micro,
+        RectF::new(w_card.x + 12.0, w_card.y + w_card.h - 22.0, w_card.w - 24.0, 16.0),
+        if w_on && state.live.today.weather.error.is_some() {
+            tokens.danger
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::LeftCenter,
     )?;
 
     Ok(())
