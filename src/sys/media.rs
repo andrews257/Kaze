@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -27,7 +28,7 @@ pub struct MediaState {
     pub artist: String,
     pub app_id: String,
     pub art_key: String,
-    pub art: Option<DecodedThumb>,
+    pub art: Option<Arc<DecodedThumb>>,
     pub position_secs: f64,
     pub duration_secs: f64,
 }
@@ -35,7 +36,7 @@ pub struct MediaState {
 pub struct MediaController {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
     last_art_key: String,
-    cached_art: Option<DecodedThumb>,
+    cached_art: Option<Arc<DecodedThumb>>,
     art_retry_count: u8,
 }
 
@@ -147,7 +148,8 @@ impl MediaController {
             self.cached_art = props
                 .Thumbnail()
                 .ok()
-                .and_then(|t| decode_thumbnail_96(&t));
+                .and_then(|t| decode_thumbnail_96(&t))
+                .map(Arc::new);
         }
 
         MediaState {

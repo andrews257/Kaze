@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -70,6 +70,8 @@ struct Runtime {
     tray: Option<TrayIcon>,
     worker: SystemWorker,
     dpi_scale: f32,
+    monitor_rect: RECT,
+    presented_this_frame: bool,
     anim_timer_active: bool,
     mouse_tracking: bool,
     prev_lbutton_down: bool,
@@ -147,6 +149,11 @@ fn main() {
             });
 
             if should_drive {
+                RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow_mut().as_mut() {
+                        rt.presented_this_frame = false;
+                    }
+                });
                 let mut quit = false;
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -239,6 +246,8 @@ unsafe extern "system" fn wnd_proc(
                     tray,
                     worker,
                     dpi_scale,
+                    monitor_rect: mon,
+                    presented_this_frame: false,
                     anim_timer_active: false,
                     mouse_tracking: false,
                     prev_lbutton_down: false,
@@ -276,6 +285,8 @@ unsafe extern "system" fn wnd_proc(
                 let prev_media_playing = rt.state.live.media.playing;
                 let prev_art_key = rt.state.live.media.art_key.clone();
                 let prev_has_lyrics = rt.state.has_synced_lyrics();
+                let prev_lyrics_sticky = rt.state.is_lyrics_sticky();
+                let prev_should_hide = rt.state.should_hide();
                 if let Ok(snap) = rt.worker.snapshot.lock() {
                     let mut next = snap.clone();
                     // Preserve smooth drag feedback while user is actively dragging sliders
@@ -306,6 +317,12 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.lyric_scroll_pos = -1.0;
                     rt.state.lyric_display_width = 160.0;
                     rt.state.spring_lyric.set(0.0);
+                    if rt.state.lyrics_mode
+                        && rt.state.live.media.active
+                        && (prev_lyrics_sticky || !prev_should_hide)
+                    {
+                        rt.state.arm_lyrics_hold();
+                    }
                 } else if rt.state.live.media.playing != prev_media_playing
                     || (rt.state.live.media.position_secs - rt.state.current_playback_pos()).abs()
                         > 0.55
@@ -313,6 +330,9 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.media_pos_anchor = rt.state.live.media.position_secs;
                     rt.state.media_pos_time = Instant::now();
                     rt.state.media_last_raw_pos = rt.state.live.media.position_secs;
+                }
+                if !rt.state.live.media.active || rt.state.has_synced_lyrics() {
+                    rt.state.lyrics_hold_until = None;
                 }
                 if !prev_has_lyrics && rt.state.has_synced_lyrics() {
                     rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
@@ -323,6 +343,7 @@ unsafe extern "system" fn wnd_proc(
                     || rt.state.live.media.playing != prev_media_playing
                     || rt.state.live.media.art_key != prev_art_key
                     || rt.state.has_synced_lyrics() != prev_has_lyrics
+                    || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
                 {
@@ -775,6 +796,9 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(rt) = borrow.as_mut() {
+                    let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
+                    rt.dpi_scale = dpi / 96.0;
+                    rt.monitor_rect = primary_monitor_rect();
                     rt.state.dirty = true;
                     if rt.window_visible {
                         present_now(rt);
@@ -865,24 +889,30 @@ unsafe fn present_now(rt: &mut Runtime) {
     if !rt.window_visible {
         return;
     }
-    let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
-    rt.dpi_scale = dpi / 96.0;
-    let mon = primary_monitor_rect();
+    rt.presented_this_frame = true;
     let _ = rt
         .renderer
-        .render_and_present(rt.hwnd, &mut rt.state, mon, rt.dpi_scale);
+        .render_and_present(rt.hwnd, &mut rt.state, rt.monitor_rect, rt.dpi_scale);
 }
 
 unsafe fn tick_animation(rt: &mut Runtime) {
-    if rt.state.step_animations() || (rt.window_visible && rt.state.live.media.playing) {
+    let stepped = rt.state.step_animations();
+    let want_present = stepped
+        || (!rt.presented_this_frame
+            && (rt.state.dirty || (rt.window_visible && rt.state.live.media.playing)));
+    if want_present {
         present_now(rt);
+    } else {
+        sync_window_visibility(rt);
     }
-    sync_window_visibility(rt);
     stop_anim_timer_if_idle(rt);
 }
 
 unsafe fn tick_monitor(rt: &mut Runtime) {
     let mon = primary_monitor_rect();
+    rt.monitor_rect = mon;
+    let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
+    rt.dpi_scale = dpi / 96.0;
 
     // 1. Update fullscreen state
     let fs = is_fullscreen_app_active(rt.hwnd);
@@ -895,9 +925,15 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         ensure_anim_timer(rt);
     }
 
+    // 1b. Expire temporary lyrics-loading hold if no synced lyrics arrived
+    if rt.state.refresh_lyrics_hold() {
+        rt.state.dirty = true;
+        ensure_anim_timer(rt);
+    }
+
     // 2. Top-edge hover peek logic when hidden
     let needs_peek_check = !rt.state.expanded
-        && !(rt.state.lyrics_mode && rt.state.has_synced_lyrics())
+        && !rt.state.is_lyrics_sticky()
         && matches!(
             rt.state.config.visibility_mode,
             VisibilityMode::SmartFullscreenHide | VisibilityMode::AutoHideTopHover
@@ -972,8 +1008,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
     let auto_lyrics = !settings
         && !rt.state.shelf_drag_hover
-        && rt.state.lyrics_mode
-        && rt.state.has_synced_lyrics();
+        && rt.state.is_lyrics_sticky();
     rt.state.expanded = true;
     rt.state.settings_open = settings;
     if auto_lyrics {
@@ -982,7 +1017,7 @@ unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
         rt.state.spring_tab.set(1.0);
         rt.state.tab_pill_init = false;
         rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
-    } else if rt.state.active_tab == TabId::Lyrics && !rt.state.has_synced_lyrics() {
+    } else if rt.state.active_tab == TabId::Lyrics && !rt.state.is_lyrics_sticky() {
         rt.state.active_tab = TabId::Controls;
         rt.state.prev_tab = None;
         rt.state.spring_tab.set(1.0);
@@ -998,9 +1033,7 @@ unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
 
 unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.expanded = false;
-    if rt.state.active_tab == TabId::Lyrics
-        && !(rt.state.lyrics_mode && rt.state.has_synced_lyrics())
-    {
+    if rt.state.active_tab == TabId::Lyrics && !rt.state.is_lyrics_sticky() {
         rt.state.active_tab = TabId::Controls;
         rt.state.prev_tab = None;
         rt.state.tab_pill_init = false;
@@ -1285,9 +1318,15 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::MediaPlayPause);
         }
         HitAction::MediaNext => {
+            if rt.state.lyrics_mode {
+                rt.state.arm_lyrics_hold();
+            }
             let _ = rt.worker.tx.send(SystemCommand::MediaNext);
         }
         HitAction::MediaPrev => {
+            if rt.state.lyrics_mode {
+                rt.state.arm_lyrics_hold();
+            }
             let _ = rt.worker.tx.send(SystemCommand::MediaPrev);
         }
         HitAction::ToggleLyrics => {
@@ -1296,8 +1335,14 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.spring_lyric.set(0.0);
             if rt.state.lyrics_mode {
                 rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
-            } else if rt.state.active_tab == TabId::Lyrics {
-                rt.state.select_tab(TabId::Controls);
+                if !rt.state.has_synced_lyrics() {
+                    rt.state.arm_lyrics_hold();
+                }
+            } else {
+                rt.state.lyrics_hold_until = None;
+                if rt.state.active_tab == TabId::Lyrics {
+                    rt.state.select_tab(TabId::Controls);
+                }
             }
             rt.state.dirty = true;
             if !rt.state.should_hide() {

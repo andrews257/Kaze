@@ -8,7 +8,9 @@ use crate::theme::metrics;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const LYRICS_HOLD_DURATION: Duration = Duration::from_secs(7);
 
 /// Damped harmonic spring for natural, smooth UI motion across any refresh rate.
 #[derive(Debug, Clone, Copy)]
@@ -448,6 +450,7 @@ pub struct AppState {
 
     // Synced compact-notch lyrics & live timeline interpolation
     pub lyrics_mode: bool,
+    pub lyrics_hold_until: Option<Instant>,
     pub media_pos_anchor: f64,
     pub media_pos_time: Instant,
     pub media_last_raw_pos: f64,
@@ -559,6 +562,7 @@ impl AppState {
             hex_buffer: String::new(),
             hex_error: false,
             lyrics_mode: false,
+            lyrics_hold_until: None,
             media_pos_anchor: 0.0,
             media_pos_time: Instant::now(),
             media_last_raw_pos: 0.0,
@@ -585,9 +589,44 @@ impl AppState {
             && (self.live.lyrics.loading || self.live.lyrics.track_key != self.live.media.art_key)
     }
 
+    pub fn arm_lyrics_hold(&mut self) {
+        if self.lyrics_mode && self.live.media.active {
+            self.lyrics_hold_until = Some(Instant::now() + LYRICS_HOLD_DURATION);
+        }
+    }
+
+    pub fn lyrics_hold_active(&self) -> bool {
+        self.lyrics_mode
+            && self.live.media.active
+            && self
+                .lyrics_hold_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Clears an expired or inapplicable lyrics hold window; returns true if state changed.
+    pub fn refresh_lyrics_hold(&mut self) -> bool {
+        let Some(until) = self.lyrics_hold_until else {
+            return false;
+        };
+        if !self.lyrics_mode || !self.live.media.active || self.has_synced_lyrics() {
+            self.lyrics_hold_until = None;
+            return false;
+        }
+        if Instant::now() >= until {
+            self.lyrics_hold_until = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn is_lyrics_sticky(&self) -> bool {
+        self.lyrics_mode
+            && self.live.media.active
+            && (self.has_synced_lyrics() || self.lyrics_hold_active())
+    }
+
     pub fn lyrics_tab_visible(&self) -> bool {
-        (self.lyrics_mode && self.has_synced_lyrics())
-            || (self.expanded && self.active_tab == TabId::Lyrics)
+        self.is_lyrics_sticky() || (self.expanded && self.active_tab == TabId::Lyrics)
     }
 
     pub fn visible_tabs(&self) -> Vec<TabId> {
@@ -653,7 +692,7 @@ impl AppState {
         } else if self.lyrics_mode && self.has_synced_lyrics() {
             let total_w = (192.0 + self.lyric_display_width).clamp(360.0, 640.0);
             (total_w, metrics::COMPACT_MEDIA_HEIGHT)
-        } else if self.has_synced_lyrics() {
+        } else if self.has_synced_lyrics() || self.is_lyrics_sticky() {
             (372.0, metrics::COMPACT_MEDIA_HEIGHT)
         } else {
             (metrics::COMPACT_MEDIA_WIDTH, metrics::COMPACT_MEDIA_HEIGHT)
@@ -677,7 +716,7 @@ impl AppState {
     }
 
     pub fn should_hide(&self) -> bool {
-        if self.expanded || (self.lyrics_mode && self.has_synced_lyrics()) {
+        if self.expanded || self.is_lyrics_sticky() {
             return false;
         }
         match self.config.visibility_mode {
@@ -835,8 +874,10 @@ impl AppState {
 
     pub fn step_animations(&mut self) -> bool {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.033);
+        let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
+
+        let hold_expired = self.refresh_lyrics_hold();
 
         let (tw, th) = self.target_size();
         let target_hide = if self.should_hide() { 1.0 } else { 0.0 };
@@ -845,7 +886,7 @@ impl AppState {
         let target_media = if self.live.media.active { 1.0 } else { 0.0 };
         let target_power = if self.pending_power.is_some() { 1.0 } else { 0.0 };
 
-        let mut any_moved = false;
+        let mut any_moved = hold_expired;
 
         // Snappy organic spring physics for shell geometry & transitions
         any_moved |= self.spring_w.step(tw, dt, 380.0, 34.0, 0.35);
@@ -1121,6 +1162,8 @@ mod tests {
     use super::{default_lyric_offset_for_app, AppState, TabId};
     use crate::config::AppConfig;
     use crate::sys::lyrics::{LyricLine, TrackLyrics};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn resolves_per_app_lyric_defaults() {
@@ -1142,7 +1185,7 @@ mod tests {
         st.live.lyrics = TrackLyrics {
             track_key: "track-1".into(),
             loading: false,
-            lines: vec![
+            lines: Arc::new(vec![
                 LyricLine {
                     time_secs: 5.0,
                     text: "Line one".into(),
@@ -1151,7 +1194,7 @@ mod tests {
                     time_secs: 10.0,
                     text: "Line two".into(),
                 },
-            ],
+            ]),
         };
         assert!(!st.lyrics_tab_visible());
         assert!(!st.visible_tabs().contains(&TabId::Lyrics));
@@ -1186,7 +1229,7 @@ mod tests {
         st.live.lyrics = TrackLyrics {
             track_key: "track-2".into(),
             loading: false,
-            lines: Vec::new(),
+            lines: Arc::new(Vec::new()),
         };
         assert!(!st.is_lyrics_loading());
         assert!(!st.has_synced_lyrics());
@@ -1198,5 +1241,42 @@ mod tests {
         st.select_tab(TabId::Controls);
         assert!(!st.lyrics_tab_visible());
         assert!(!st.visible_tabs().contains(&TabId::Lyrics));
+    }
+
+    #[test]
+    fn lyrics_hold_keeps_notch_sticky_across_track_skip_then_auto_hides() {
+        let mut st = AppState::new(AppConfig::default());
+        st.fullscreen_active = true;
+        st.live.media.active = true;
+        st.live.media.art_key = "track-1".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-1".into(),
+            loading: false,
+            lines: Arc::new(vec![LyricLine {
+                time_secs: 1.0,
+                text: "Hello".into(),
+            }]),
+        };
+        st.lyrics_mode = true;
+        assert!(!st.should_hide());
+
+        // User skips to next track while lyrics are still loading
+        st.arm_lyrics_hold();
+        st.live.media.art_key = "track-2".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-2".into(),
+            loading: true,
+            lines: Arc::new(Vec::new()),
+        };
+        assert!(!st.has_synced_lyrics());
+        assert!(st.is_lyrics_sticky());
+        assert!(!st.should_hide());
+
+        // Lyrics still fail to arrive and hold window expires -> auto-hides
+        st.live.lyrics.loading = false;
+        st.lyrics_hold_until = Some(Instant::now() - Duration::from_millis(50));
+        assert!(st.refresh_lyrics_hold());
+        assert!(!st.is_lyrics_sticky());
+        assert!(st.should_hide());
     }
 }

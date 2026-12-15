@@ -98,6 +98,7 @@ pub fn draw_compact_notch(
 
     let has_lyrics = state.has_synced_lyrics();
     let lyrics_active = state.lyrics_mode && has_lyrics;
+    let show_lyrics_btn = has_lyrics || state.is_lyrics_sticky();
 
     // Right-side controls: [Lyrics?] [Prev] [Play/Pause] [Next] [Equalizer]
     let bars_x = body.x + body.w - 29.0;
@@ -151,22 +152,23 @@ pub fn draw_compact_notch(
         ),
     )?;
 
-    // Optional Lyrics button when synced lyrics are available for the playing track
-    let text_right_limit = if has_lyrics {
+    // Optional Lyrics button when synced lyrics are available or lyrics hold is active
+    let text_right_limit = if show_lyrics_btn {
         let lyr_rect = RectF::new(prev_rect.x - 26.0, btn_y, 22.0, 22.0);
+        let lyr_lit = lyrics_active || state.is_lyrics_sticky();
         draw_compact_btn_bg(
             renderer,
             state,
             &mt,
             lyr_rect,
-            lyrics_active,
+            lyr_lit,
             HitAction::ToggleLyrics,
         )?;
         icons::draw_lyrics(
             renderer,
             lyr_rect.x + lyr_rect.w * 0.5,
             lyr_rect.y + lyr_rect.h * 0.5,
-            if lyrics_active {
+            if lyr_lit {
                 mt.accent
             } else {
                 lerp_color(

@@ -90,13 +90,13 @@ pub struct LiveSnapshot {
     pub controls: ControlsSnapshot,
     pub power: PowerStatusInfo,
     pub stats: StatsSnapshot,
-    pub clipboard: Vec<ClipboardEntry>,
+    pub clipboard: Arc<Vec<ClipboardEntry>>,
     pub today: TodaySnapshot,
-    pub apps: Vec<AppItem>,
-    pub wallpapers: Vec<WallpaperItem>,
-    pub shelf: Vec<ShelfItem>,
-    pub wifi_networks: Vec<WifiNetwork>,
-    pub bt_devices: Vec<BluetoothDeviceItem>,
+    pub apps: Arc<Vec<AppItem>>,
+    pub wallpapers: Arc<Vec<WallpaperItem>>,
+    pub shelf: Arc<Vec<ShelfItem>>,
+    pub wifi_networks: Arc<Vec<WifiNetwork>>,
+    pub bt_devices: Arc<Vec<BluetoothDeviceItem>>,
     pub picker_scanning: bool,
 }
 
@@ -145,17 +145,17 @@ impl SystemWorker {
             let lyrics_slot: Arc<Mutex<Option<(u64, String, Vec<LyricLine>)>>> =
                 Arc::new(Mutex::new(None));
             let lyrics_gen = Arc::new(AtomicU64::new(0));
-            let mut lyrics_cache: HashMap<String, Vec<LyricLine>> = HashMap::new();
+            let mut lyrics_cache: HashMap<String, Arc<Vec<LyricLine>>> = HashMap::new();
             let mut last_lyrics_key = String::new();
             let mut lyrics_wait_ticks = 0u8;
             let mut current_lyrics = TrackLyrics::default();
 
             if let Ok(mut g) = snap_clone.lock() {
-                g.clipboard = clip_store.snapshot_entries();
+                g.clipboard = Arc::new(clip_store.snapshot_entries());
                 g.today = today_store.snapshot();
-                g.apps = apps_catalog.items.clone();
-                g.wallpapers = wp_catalog.items.clone();
-                g.shelf = shelf_store.items.clone();
+                g.apps = Arc::new(apps_catalog.items.clone());
+                g.wallpapers = Arc::new(wp_catalog.items.clone());
+                g.shelf = Arc::new(shelf_store.items.clone());
             }
 
             // Trigger an initial background weather refresh shortly after boot
@@ -174,6 +174,7 @@ impl SystemWorker {
             let mut last_active = false;
             let mut last_vol = -1.0f32;
             let mut last_muted = false;
+            let mut last_peak = -1.0f32;
             let mut last_mic_vol = -1.0f32;
             let mut last_mic_muted = false;
             let mut last_dev_name = String::new();
@@ -285,7 +286,7 @@ impl SystemWorker {
                 let clip_captured = clip_store.capture_from_system();
                 if clip_captured {
                     if let Ok(mut guard) = snap_clone.lock() {
-                        guard.clipboard = clip_store.snapshot_entries();
+                        guard.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
 
@@ -321,7 +322,7 @@ impl SystemWorker {
                     let extracted = apps_catalog.extract_next_batch(8);
                     if extracted {
                         if let Ok(mut guard) = snap_clone.lock() {
-                            guard.apps = apps_catalog.items.clone();
+                            guard.apps = Arc::new(apps_catalog.items.clone());
                         }
                     }
                     extracted
@@ -333,7 +334,7 @@ impl SystemWorker {
                     let extracted = wp_catalog.extract_next_batch(4);
                     if extracted {
                         if let Ok(mut guard) = snap_clone.lock() {
-                            guard.wallpapers = wp_catalog.items.clone();
+                            guard.wallpapers = Arc::new(wp_catalog.items.clone());
                         }
                     }
                     extracted
@@ -345,15 +346,16 @@ impl SystemWorker {
                 let mut lyrics_updated = false;
                 if let Ok(mut slot) = lyrics_slot.lock() {
                     if let Some((gen, key, lines)) = slot.take() {
+                        let shared_lines = Arc::new(lines);
                         if lyrics_cache.len() >= 64 {
                             lyrics_cache.clear();
                         }
-                        lyrics_cache.insert(key.clone(), lines.clone());
+                        lyrics_cache.insert(key.clone(), Arc::clone(&shared_lines));
                         if gen == lyrics_gen.load(Ordering::SeqCst) && key == last_lyrics_key {
                             current_lyrics = TrackLyrics {
                                 track_key: key,
                                 loading: false,
-                                lines,
+                                lines: shared_lines,
                             };
                             lyrics_updated = true;
                         }
@@ -379,13 +381,13 @@ impl SystemWorker {
                             current_lyrics = TrackLyrics {
                                 track_key: last_lyrics_key.clone(),
                                 loading: false,
-                                lines: cached.clone(),
+                                lines: Arc::clone(cached),
                             };
                         } else {
                             current_lyrics = TrackLyrics {
                                 track_key: last_lyrics_key.clone(),
                                 loading: true,
-                                lines: Vec::new(),
+                                lines: Arc::new(Vec::new()),
                             };
                             let slot_c = Arc::clone(&lyrics_slot);
                             let gen_c = Arc::clone(&lyrics_gen);
@@ -426,12 +428,12 @@ impl SystemWorker {
                     || pos_sec != last_pos_sec
                     || (audio.volume - last_vol).abs() > 0.005
                     || audio.muted != last_muted
+                    || ((is_ui_open || media.playing) && (audio.peak - last_peak).abs() > 0.015)
                     || (audio.mic_volume - last_mic_vol).abs() > 0.005
                     || audio.mic_muted != last_mic_muted
                     || audio.device_name != last_dev_name
                     || audio.mic_device_name != last_mic_name
-                    || (is_ui_open && audio.mic_available && audio.mic_peak > 0.02)
-                    || (media.playing && (is_ui_open || media.active));
+                    || (is_ui_open && audio.mic_available && audio.mic_peak > 0.02);
 
                 last_active = media.active;
                 last_playing = media.playing;
@@ -440,6 +442,7 @@ impl SystemWorker {
                 last_pos_sec = pos_sec;
                 last_vol = audio.volume;
                 last_muted = audio.muted;
+                last_peak = audio.peak;
                 last_mic_vol = audio.mic_volume;
                 last_mic_muted = audio.mic_muted;
                 last_dev_name = audio.device_name.clone();
@@ -564,11 +567,11 @@ impl SystemWorker {
                 if let Some(on) = toggle_radio(RadioKind::WiFi) {
                     controls.wifi_on = Some(on);
                     if let Ok(mut g) = snap.lock() {
-                        g.wifi_networks = if on {
+                        g.wifi_networks = Arc::new(if on {
                             scan_wifi_networks(true)
                         } else {
                             Vec::new()
-                        };
+                        });
                     }
                 }
             }
@@ -576,11 +579,11 @@ impl SystemWorker {
                 if let Some(on) = toggle_radio(RadioKind::Bluetooth) {
                     controls.bluetooth_on = Some(on);
                     if let Ok(mut g) = snap.lock() {
-                        g.bt_devices = if on {
+                        g.bt_devices = Arc::new(if on {
                             scan_bluetooth_devices(false)
                         } else {
                             Vec::new()
-                        };
+                        });
                     }
                 }
             }
@@ -602,7 +605,7 @@ impl SystemWorker {
             SystemCommand::ScanWifi(rescan) => {
                 let nets = scan_wifi_networks(rescan);
                 if let Ok(mut g) = snap.lock() {
-                    g.wifi_networks = nets;
+                    g.wifi_networks = Arc::new(nets);
                     g.picker_scanning = false;
                 }
             }
@@ -614,13 +617,13 @@ impl SystemWorker {
                 std::thread::sleep(Duration::from_millis(250));
                 let nets = scan_wifi_networks(false);
                 if let Ok(mut g) = snap.lock() {
-                    g.wifi_networks = nets;
+                    g.wifi_networks = Arc::new(nets);
                 }
             }
             SystemCommand::ScanBluetooth(inquiry) => {
                 let devs = scan_bluetooth_devices(inquiry);
                 if let Ok(mut g) = snap.lock() {
-                    g.bt_devices = devs;
+                    g.bt_devices = Arc::new(devs);
                     g.picker_scanning = false;
                 }
             }
@@ -633,7 +636,7 @@ impl SystemWorker {
                 std::thread::sleep(Duration::from_millis(250));
                 let devs = scan_bluetooth_devices(false);
                 if let Ok(mut g) = snap.lock() {
-                    g.bt_devices = devs;
+                    g.bt_devices = Arc::new(devs);
                 }
             }
             SystemCommand::ExecutePower(action) => {
@@ -654,35 +657,35 @@ impl SystemWorker {
             SystemCommand::CaptureClipboard => {
                 if clip_store.capture_from_system() {
                     if let Ok(mut g) = snap.lock() {
-                        g.clipboard = clip_store.snapshot_entries();
+                        g.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
             }
             SystemCommand::CopyClip(id) => {
                 if clip_store.copy_to_system(id) {
                     if let Ok(mut g) = snap.lock() {
-                        g.clipboard = clip_store.snapshot_entries();
+                        g.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
             }
             SystemCommand::TogglePinClip(id) => {
                 if clip_store.toggle_pin(id) {
                     if let Ok(mut g) = snap.lock() {
-                        g.clipboard = clip_store.snapshot_entries();
+                        g.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
             }
             SystemCommand::DeleteClip(id) => {
                 if clip_store.delete_entry(id) {
                     if let Ok(mut g) = snap.lock() {
-                        g.clipboard = clip_store.snapshot_entries();
+                        g.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
                 }
             }
             SystemCommand::ClearUnpinnedClips => {
                 clip_store.clear_unpinned();
                 if let Ok(mut g) = snap.lock() {
-                    g.clipboard = clip_store.snapshot_entries();
+                    g.clipboard = Arc::new(clip_store.snapshot_entries());
                 }
             }
             SystemCommand::AddTodo(text) => {
@@ -726,7 +729,7 @@ impl SystemWorker {
                 apps_catalog.scan_start_menu();
                 let _ = apps_catalog.extract_next_batch(16);
                 if let Ok(mut g) = snap.lock() {
-                    g.apps = apps_catalog.items.clone();
+                    g.apps = Arc::new(apps_catalog.items.clone());
                 }
             }
             SystemCommand::LaunchApp(id) => {
@@ -736,13 +739,13 @@ impl SystemWorker {
                 wp_catalog.scan();
                 let _ = wp_catalog.extract_next_batch(6);
                 if let Ok(mut g) = snap.lock() {
-                    g.wallpapers = wp_catalog.items.clone();
+                    g.wallpapers = Arc::new(wp_catalog.items.clone());
                 }
             }
             SystemCommand::SetWallpaper(id) => {
                 if wp_catalog.set_wallpaper(id) {
                     if let Ok(mut g) = snap.lock() {
-                        g.wallpapers = wp_catalog.items.clone();
+                        g.wallpapers = Arc::new(wp_catalog.items.clone());
                     }
                 }
             }
@@ -760,27 +763,27 @@ impl SystemWorker {
                 wp_catalog.set_custom_folder(folder);
                 let _ = wp_catalog.extract_next_batch(6);
                 if let Ok(mut g) = snap.lock() {
-                    g.wallpapers = wp_catalog.items.clone();
+                    g.wallpapers = Arc::new(wp_catalog.items.clone());
                 }
             }
             SystemCommand::AddShelfPaths(paths) => {
                 if shelf_store.add_paths(paths, true) {
                     if let Ok(mut g) = snap.lock() {
-                        g.shelf = shelf_store.items.clone();
+                        g.shelf = Arc::new(shelf_store.items.clone());
                     }
                 }
             }
             SystemCommand::RemoveShelfItem(id) => {
                 if shelf_store.remove(id) {
                     if let Ok(mut g) = snap.lock() {
-                        g.shelf = shelf_store.items.clone();
+                        g.shelf = Arc::new(shelf_store.items.clone());
                     }
                 }
             }
             SystemCommand::ClearShelf => {
                 shelf_store.clear();
                 if let Ok(mut g) = snap.lock() {
-                    g.shelf = shelf_store.items.clone();
+                    g.shelf = Arc::new(shelf_store.items.clone());
                 }
             }
             SystemCommand::PickShelfFiles => {

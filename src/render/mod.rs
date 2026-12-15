@@ -25,11 +25,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_INTERSECT,
-    D2D1_DASH_STYLE_SOLID, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_OPTIONS,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RoundedRectangleGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_OPTIONS,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_1_0,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
@@ -55,7 +56,8 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOZORDER,
+    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER,
 };
 use windows::core::{s, w, Result};
 
@@ -108,10 +110,18 @@ pub struct GlassRenderer {
 
     cached_art_key: String,
     cached_art_bmp: Option<ID2D1Bitmap>,
+    cached_art_brush: Option<ID2D1BitmapBrush>,
     pub cached_art_glow: Option<D2D1_COLOR_F>,
     pub cached_art_palette: Option<ArtLiquidPalette>,
     cached_art_avg: Option<RgbColor>,
-    cached_clip_bmps: RefCell<HashMap<u64, ID2D1Bitmap>>,
+    cached_clip_bmps: RefCell<HashMap<u64, (ID2D1Bitmap, ID2D1BitmapBrush)>>,
+    cached_lin2_brushes: RefCell<HashMap<[u32; 8], ID2D1LinearGradientBrush>>,
+    cached_lin3_brushes: RefCell<HashMap<[u32; 12], ID2D1LinearGradientBrush>>,
+    cached_rad2_brushes: RefCell<HashMap<[u32; 8], ID2D1RadialGradientBrush>>,
+    cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
+    last_measured_lyric: String,
+    last_measured_lyric_w: f32,
+    utf16_scratch: RefCell<Vec<u16>>,
 }
 
 impl GlassRenderer {
@@ -366,10 +376,18 @@ impl GlassRenderer {
                 topmost_applied: false,
                 cached_art_key: String::new(),
                 cached_art_bmp: None,
+                cached_art_brush: None,
                 cached_art_glow: None,
                 cached_art_palette: None,
                 cached_art_avg: None,
                 cached_clip_bmps: RefCell::new(HashMap::new()),
+                cached_lin2_brushes: RefCell::new(HashMap::with_capacity(64)),
+                cached_lin3_brushes: RefCell::new(HashMap::with_capacity(32)),
+                cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
+                cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
+                last_measured_lyric: String::new(),
+                last_measured_lyric_w: 136.0,
+                utf16_scratch: RefCell::new(Vec::with_capacity(128)),
             })
         }
     }
@@ -452,11 +470,17 @@ impl GlassRenderer {
             state.media_avg_accent = self.cached_art_avg;
         }
         if state.lyrics_mode && state.has_synced_lyrics() {
-            let line = state.active_lyric_text().1.to_string();
+            let line = state.active_lyric_text().1;
             let measured = if line.is_empty() {
                 136.0
+            } else if line == self.last_measured_lyric {
+                self.last_measured_lyric_w
             } else {
-                self.measure_text_width(&line, &self.font_label)
+                let w = self.measure_text_width(line, &self.font_label);
+                self.last_measured_lyric.clear();
+                self.last_measured_lyric.push_str(line);
+                self.last_measured_lyric_w = w;
+                w
             };
             if (measured - state.lyric_display_width).abs() > 1.0 {
                 state.lyric_display_width = measured;
@@ -469,6 +493,12 @@ impl GlassRenderer {
         unsafe {
             if bounds != self.last_bounds {
                 let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+                if self.last_bounds.2 == px_w && self.last_bounds.3 == px_h {
+                    flags |= SWP_NOSIZE;
+                }
+                if self.last_bounds.0 == dst_x && self.last_bounds.1 == dst_y {
+                    flags |= SWP_NOMOVE;
+                }
                 let z_after = if self.topmost_applied {
                     flags |= SWP_NOZORDER;
                     HWND::default()
@@ -779,29 +809,7 @@ impl GlassRenderer {
         outer: D2D1_COLOR_F,
     ) -> Result<()> {
         unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: inner,
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: outer,
-                },
-            ];
-            let collection = self.rt.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_1_0,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: D2D_POINT_2F { x: cx, y: cy },
-                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                radiusX: rx.max(1.0),
-                radiusY: ry.max(1.0),
-            };
-            let brush: ID2D1RadialGradientBrush =
-                self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
+            let brush = self.radial_gradient_brush(cx, cy, rx, ry, inner, outer)?;
             self.rt.FillEllipse(
                 &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
@@ -828,35 +836,8 @@ impl GlassRenderer {
         outer: D2D1_COLOR_F,
     ) -> Result<()> {
         unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: inner,
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: outer,
-                },
-            ];
-            let collection = self.rt.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_1_0,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: D2D_POINT_2F { x: cx, y: cy },
-                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                radiusX: rx.max(1.0),
-                radiusY: ry.max(1.0),
-            };
-            let brush: ID2D1RadialGradientBrush =
-                self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rect),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            let geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr)?;
+            let brush = self.radial_gradient_brush(cx, cy, rx, ry, inner, outer)?;
+            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
             self.rt.FillGeometry(&geom, &brush, None);
         }
         Ok(())
@@ -885,12 +866,7 @@ impl GlassRenderer {
                 endPoint: p1,
             };
             let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rect),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            let geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr)?;
+            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
             self.rt.FillGeometry(&geom, &brush, None);
         }
         Ok(())
@@ -913,36 +889,20 @@ impl GlassRenderer {
         if r <= 0.005 {
             return Ok(());
         }
+        let fill_h = (rect.h * r).max(2.0);
+        let fill_rect = RectF::new(rect.x, rect.y + rect.h - fill_h, rect.w, fill_h);
+        let geom = self.cached_rounded_rect_geometry(rect, radius)?;
+        let brush = self.vertical_gradient_brush(
+            fill_rect.y,
+            rect.y + rect.h,
+            fill_top,
+            fill_bottom,
+        )?;
+        self.push_clip(fill_rect);
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rect),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            let pill_geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr)?;
-            let fill_h = (rect.h * r).max(2.0);
-            let fill_rect = RectF::new(rect.x, rect.y + rect.h - fill_h, rect.w, fill_h);
-            let rect_geom = self.d2d_factory.CreateRectangleGeometry(&to_d2d_rect(fill_rect))?;
-
-            let combined = self.d2d_factory.CreatePathGeometry()?;
-            let sink = combined.Open()?;
-            pill_geom.CombineWithGeometry(
-                &rect_geom,
-                D2D1_COMBINE_MODE_INTERSECT,
-                None,
-                0.25,
-                &sink,
-            )?;
-            sink.Close()?;
-
-            let brush = self.vertical_gradient_brush(
-                fill_rect.y,
-                rect.y + rect.h,
-                fill_top,
-                fill_bottom,
-            )?;
-            self.rt.FillGeometry(&combined, &brush, None);
+            self.rt.FillGeometry(&geom, &brush, None);
         }
+        self.pop_clip();
         Ok(())
     }
 
@@ -1055,6 +1015,18 @@ impl GlassRenderer {
         edge: D2D1_COLOR_F,
         center: D2D1_COLOR_F,
     ) -> Result<ID2D1LinearGradientBrush> {
+        let key = color3_key(edge, center, edge);
+        let mut cache = self.cached_lin3_brushes.borrow_mut();
+        if let Some(brush) = cache.get(&key) {
+            unsafe {
+                brush.SetStartPoint(D2D_POINT_2F { x: x0, y: 0.0 });
+                brush.SetEndPoint(D2D_POINT_2F { x: x1, y: 0.0 });
+            }
+            return Ok(brush.clone());
+        }
+        if cache.len() >= 192 {
+            cache.clear();
+        }
         unsafe {
             let stops = [
                 D2D1_GRADIENT_STOP {
@@ -1079,17 +1051,21 @@ impl GlassRenderer {
                 startPoint: D2D_POINT_2F { x: x0, y: 0.0 },
                 endPoint: D2D_POINT_2F { x: x1, y: 0.0 },
             };
-            self.rt.CreateLinearGradientBrush(&props, None, &collection)
+            let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
+            cache.insert(key, brush.clone());
+            Ok(brush)
         }
     }
 
     pub fn sync_album_art(&mut self, media: &MediaState) {
         if !media.active {
             if self.cached_art_bmp.is_some()
+                || self.cached_art_brush.is_some()
                 || self.cached_art_avg.is_some()
                 || self.cached_art_palette.is_some()
             {
                 self.cached_art_bmp = None;
+                self.cached_art_brush = None;
                 self.cached_art_glow = None;
                 self.cached_art_palette = None;
                 self.cached_art_avg = None;
@@ -1101,10 +1077,10 @@ impl GlassRenderer {
             return;
         }
         self.cached_art_key = media.art_key.clone();
-        self.cached_art_glow = media.art.as_ref().and_then(extract_ambient_color);
-        self.cached_art_palette = media.art.as_ref().and_then(extract_liquid_palette);
-        self.cached_art_avg = media.art.as_ref().and_then(extract_average_accent);
-        self.cached_art_bmp = media.art.as_ref().and_then(|thumb| unsafe {
+        self.cached_art_glow = media.art.as_deref().and_then(extract_ambient_color);
+        self.cached_art_palette = media.art.as_deref().and_then(extract_liquid_palette);
+        self.cached_art_avg = media.art.as_deref().and_then(extract_average_accent);
+        self.cached_art_bmp = media.art.as_deref().and_then(|thumb| unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1125,11 +1101,19 @@ impl GlassRenderer {
                 )
                 .ok()
         });
+        self.cached_art_brush = self.cached_art_bmp.as_ref().and_then(|bmp| unsafe {
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            self.rt.CreateBitmapBrush(bmp, Some(&props), None).ok()
+        });
     }
 
     /// Draws cached album art inside a rounded rectangle. Returns false if no art is available.
     pub fn draw_album_art(&self, rect: RectF, radius: f32) -> Result<bool> {
-        let Some(ref bmp) = self.cached_art_bmp else {
+        let (Some(ref bmp), Some(ref brush)) = (&self.cached_art_bmp, &self.cached_art_brush) else {
             return Ok(false);
         };
         unsafe {
@@ -1137,12 +1121,6 @@ impl GlassRenderer {
             if sz.width <= 0.0 || sz.height <= 0.0 {
                 return Ok(false);
             }
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            };
-            let brush = self.rt.CreateBitmapBrush(bmp, Some(&props), None)?;
             let mtx = windows::Foundation::Numerics::Matrix3x2 {
                 M11: rect.w / sz.width,
                 M12: 0.0,
@@ -1157,12 +1135,12 @@ impl GlassRenderer {
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.rt.FillRoundedRectangle(&rr, &brush);
+            self.rt.FillRoundedRectangle(&rr, brush);
         }
         Ok(true)
     }
 
-    /// Draws a cached `DecodedThumb` (e.g. clipboard image) inside `rect`, creating its D2D bitmap once.
+    /// Draws a cached `DecodedThumb` (e.g. clipboard image) inside `rect`, creating its D2D bitmap & brush once.
     pub fn draw_decoded_thumb(
         &self,
         key: u64,
@@ -1174,8 +1152,8 @@ impl GlassRenderer {
         if map.len() > 160 {
             map.clear();
         }
-        let bmp = if let Some(existing) = map.get(&key) {
-            existing.clone()
+        let (bmp, brush) = if let Some((existing_bmp, existing_brush)) = map.get(&key) {
+            (existing_bmp.clone(), existing_brush.clone())
         } else {
             unsafe {
                 let props = D2D1_BITMAP_PROPERTIES {
@@ -1197,8 +1175,17 @@ impl GlassRenderer {
                 ) else {
                     return Ok(false);
                 };
-                map.insert(key, created.clone());
-                created
+                let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                };
+                let Ok(created_brush) = self.rt.CreateBitmapBrush(&created, Some(&brush_props), None)
+                else {
+                    return Ok(false);
+                };
+                map.insert(key, (created.clone(), created_brush.clone()));
+                (created, created_brush)
             }
         };
 
@@ -1207,12 +1194,6 @@ impl GlassRenderer {
             if sz.width <= 0.0 || sz.height <= 0.0 {
                 return Ok(false);
             }
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            };
-            let brush = self.rt.CreateBitmapBrush(&bmp, Some(&props), None)?;
             let mtx = windows::Foundation::Numerics::Matrix3x2 {
                 M11: rect.w / sz.width,
                 M12: 0.0,
@@ -1259,6 +1240,18 @@ impl GlassRenderer {
         top: D2D1_COLOR_F,
         bottom: D2D1_COLOR_F,
     ) -> Result<ID2D1LinearGradientBrush> {
+        let key = color2_key(top, bottom);
+        let mut cache = self.cached_lin2_brushes.borrow_mut();
+        if let Some(brush) = cache.get(&key) {
+            unsafe {
+                brush.SetStartPoint(D2D_POINT_2F { x: 0.0, y: y0 });
+                brush.SetEndPoint(D2D_POINT_2F { x: 0.0, y: y1 });
+            }
+            return Ok(brush.clone());
+        }
+        if cache.len() >= 256 {
+            cache.clear();
+        }
         unsafe {
             let stops = [
                 D2D1_GRADIENT_STOP {
@@ -1279,8 +1272,91 @@ impl GlassRenderer {
                 startPoint: D2D_POINT_2F { x: 0.0, y: y0 },
                 endPoint: D2D_POINT_2F { x: 0.0, y: y1 },
             };
-            self.rt.CreateLinearGradientBrush(&props, None, &collection)
+            let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
+            cache.insert(key, brush.clone());
+            Ok(brush)
         }
+    }
+
+    fn radial_gradient_brush(
+        &self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        inner: D2D1_COLOR_F,
+        outer: D2D1_COLOR_F,
+    ) -> Result<ID2D1RadialGradientBrush> {
+        let rx = rx.max(1.0);
+        let ry = ry.max(1.0);
+        let key = color2_key(inner, outer);
+        let mut cache = self.cached_rad2_brushes.borrow_mut();
+        if let Some(brush) = cache.get(&key) {
+            unsafe {
+                brush.SetCenter(D2D_POINT_2F { x: cx, y: cy });
+                brush.SetRadiusX(rx);
+                brush.SetRadiusY(ry);
+            }
+            return Ok(brush.clone());
+        }
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: inner,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: outer,
+                },
+            ];
+            let collection = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F { x: cx, y: cy },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            let brush = self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
+            cache.insert(key, brush.clone());
+            Ok(brush)
+        }
+    }
+
+    fn cached_rounded_rect_geometry(
+        &self,
+        rect: RectF,
+        radius: f32,
+    ) -> Result<ID2D1RoundedRectangleGeometry> {
+        let key = [
+            rect.x.to_bits(),
+            rect.y.to_bits(),
+            rect.w.to_bits(),
+            rect.h.to_bits(),
+            radius.to_bits(),
+        ];
+        let mut cache = self.cached_rr_geoms.borrow_mut();
+        if let Some(geom) = cache.get(&key) {
+            return Ok(geom.clone());
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(rect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let geom = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr)? };
+        cache.insert(key, geom.clone());
+        Ok(geom)
     }
 
     pub fn draw_rounded_card(
@@ -1307,7 +1383,9 @@ impl GlassRenderer {
     }
 
     pub fn measure_text_width(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
         if wide.is_empty() {
             return 0.0;
         }
@@ -1335,7 +1413,9 @@ impl GlassRenderer {
         color: D2D1_COLOR_F,
         align: TextAlign,
     ) -> Result<()> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
         unsafe {
             match align {
                 TextAlign::LeftCenter => {
@@ -1368,6 +1448,38 @@ impl GlassRenderer {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn color2_key(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> [u32; 8] {
+    [
+        a.r.to_bits(),
+        a.g.to_bits(),
+        a.b.to_bits(),
+        a.a.to_bits(),
+        b.r.to_bits(),
+        b.g.to_bits(),
+        b.b.to_bits(),
+        b.a.to_bits(),
+    ]
+}
+
+#[inline]
+fn color3_key(a: D2D1_COLOR_F, b: D2D1_COLOR_F, c: D2D1_COLOR_F) -> [u32; 12] {
+    [
+        a.r.to_bits(),
+        a.g.to_bits(),
+        a.b.to_bits(),
+        a.a.to_bits(),
+        b.r.to_bits(),
+        b.g.to_bits(),
+        b.b.to_bits(),
+        b.a.to_bits(),
+        c.r.to_bits(),
+        c.g.to_bits(),
+        c.b.to_bits(),
+        c.a.to_bits(),
+    ]
 }
 
 #[derive(Debug, Clone, Copy)]

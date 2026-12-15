@@ -1,4 +1,5 @@
 use crate::sys::today::http_get_string;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct LyricLine {
@@ -11,7 +12,7 @@ pub struct TrackLyrics {
     pub track_key: String,
     #[allow(dead_code)]
     pub loading: bool,
-    pub lines: Vec<LyricLine>,
+    pub lines: Arc<Vec<LyricLine>>,
 }
 
 /// Fetches synced LRC lyrics for `(title, artist, duration_secs)` from LRCLIB.
