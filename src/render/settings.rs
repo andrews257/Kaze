@@ -376,7 +376,7 @@ pub fn draw_settings_view(
             action: HitAction::SelectAccent(*color),
         });
 
-        let selected = state.config.accent == *color;
+        let selected = !state.config.accent_from_wallpaper && state.config.accent == *color;
         let hovered = state.hover_action == Some(HitAction::SelectAccent(*color));
         unsafe {
             let fill = renderer.solid_brush(rgb_with_alpha(*color, 1.0))?;
@@ -407,6 +407,56 @@ pub fn draw_settings_view(
             }
         }
     }
+
+    // "Wallpaper" auto-accent toggle pill on the right of the swatch row
+    let wp_btn = RectF::new(
+        swatch_card.x + swatch_card.w - 108.0,
+        row_y - 12.0,
+        96.0,
+        24.0,
+    );
+    let wp_active = state.config.accent_from_wallpaper;
+    state.hit_regions.push(HitRegion {
+        rect: wp_btn,
+        action: HitAction::UseWallpaperAccent,
+    });
+    renderer.draw_interactive_card(
+        state,
+        wp_btn,
+        8.0,
+        wp_active,
+        HitAction::UseWallpaperAccent,
+        tokens,
+    )?;
+    let wp_dot_color = state
+        .live
+        .active_wallpaper_accent
+        .unwrap_or(state.config.accent);
+    unsafe {
+        let dot_brush = renderer.solid_brush(rgb_with_alpha(wp_dot_color, 1.0))?;
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: wp_btn.x + 12.0,
+                    y: row_y,
+                },
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &dot_brush,
+        );
+    }
+    renderer.draw_text(
+        "Wallpaper",
+        &renderer.font_micro,
+        RectF::new(wp_btn.x + 21.0, wp_btn.y, wp_btn.w - 26.0, wp_btn.h),
+        if wp_active {
+            tokens.accent
+        } else {
+            tokens.text_secondary
+        },
+        TextAlign::LeftCenter,
+    )?;
 
     // Custom hex input glass button
     let hex_btn = RectF::new(
@@ -446,6 +496,12 @@ pub fn draw_settings_view(
 
     let hex_label = if state.hex_input_active {
         format!("Type hex: #{} (Enter to apply)", state.hex_buffer)
+    } else if state.config.accent_from_wallpaper {
+        if let Some(wp_c) = state.live.active_wallpaper_accent {
+            format!("Wallpaper: {} (click for custom hex)", wp_c.to_hex())
+        } else {
+            "Wallpaper Auto (click for custom hex)".to_string()
+        }
     } else {
         format!("Custom Hex: {} (click to edit)", state.config.accent.to_hex())
     };

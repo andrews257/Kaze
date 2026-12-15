@@ -1,3 +1,5 @@
+use crate::config::RgbColor;
+use crate::render::extract_average_accent;
 use crate::sys::apps::{AppItem, AppsCatalog};
 use crate::sys::audio::{
     read_audio_state, set_default_audio_device, set_master_volume, set_mic_volume, toggle_mic_mute,
@@ -17,7 +19,10 @@ use crate::sys::stats::{SpeedTestHandle, SpeedTestPhase, StatsCollector, StatsSn
 use crate::sys::today::{
     fetch_live_weather, TodaySnapshot, TodayStore, WeatherFetchOutcome, WeatherSource,
 };
-use crate::sys::wallpaper::{pick_folder_dialog, WallpaperCatalog, WallpaperItem};
+use crate::sys::wallpaper::{
+    current_wallpaper_fingerprint, decode_active_wallpaper_thumb, pick_folder_dialog,
+    read_current_wallpaper, WallpaperCatalog, WallpaperItem,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -85,6 +90,7 @@ pub enum SystemCommand {
     RefreshApps,
     LaunchApp(u64),
     RefreshWallpapers,
+    RefreshActiveWallpaper,
     SetWallpaper(u64),
     PickWallpaperFolder,
     SetWallpaperFolder(String),
@@ -108,6 +114,7 @@ pub struct LiveSnapshot {
     pub today: TodaySnapshot,
     pub apps: Arc<Vec<AppItem>>,
     pub wallpapers: Arc<Vec<WallpaperItem>>,
+    pub active_wallpaper_accent: Option<RgbColor>,
     pub shelf: Arc<Vec<ShelfItem>>,
     pub wifi_networks: Arc<Vec<WifiNetwork>>,
     pub bt_devices: Arc<Vec<BluetoothDeviceItem>>,
@@ -162,6 +169,13 @@ impl SystemWorker {
             apps_catalog.scan_start_menu();
             let mut wp_catalog = WallpaperCatalog::new();
             wp_catalog.scan();
+            let mut last_wp_fp = String::new();
+            let mut active_wp_accent: Option<RgbColor> = None;
+            let init_wp_updated = sync_active_wallpaper_accent(
+                &mut wp_catalog,
+                &mut last_wp_fp,
+                &mut active_wp_accent,
+            );
             let mut shelf_store = ShelfStore::load();
             let weather_slot: WeatherSlot = Arc::new(Mutex::new(None));
             let weather_inflight = Arc::new(AtomicBool::new(false));
@@ -193,7 +207,12 @@ impl SystemWorker {
                 g.today = today_store.snapshot();
                 g.apps = Arc::new(apps_catalog.items.clone());
                 g.wallpapers = Arc::new(wp_catalog.items.clone());
+                g.active_wallpaper_accent = active_wp_accent;
                 g.shelf = Arc::new(shelf_store.items.clone());
+            }
+            if init_wp_updated {
+                let target = HWND(hwnd_raw as *mut _);
+                let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
             }
 
             // Only fetch weather at boot if enabled, a location source is configured, and cached data is stale
@@ -267,6 +286,8 @@ impl SystemWorker {
                             &mut weather_source,
                             &mut apps_catalog,
                             &mut wp_catalog,
+                            &mut last_wp_fp,
+                            &mut active_wp_accent,
                             &mut shelf_store,
                             &cmd_tx_for_thread,
                             &weather_slot,
@@ -295,6 +316,8 @@ impl SystemWorker {
                                 &mut weather_source,
                                 &mut apps_catalog,
                                 &mut wp_catalog,
+                                &mut last_wp_fp,
+                                &mut active_wp_accent,
                                 &mut shelf_store,
                                 &cmd_tx_for_thread,
                                 &weather_slot,
@@ -336,9 +359,15 @@ impl SystemWorker {
 
                 let mut audio = read_audio_state(do_slow);
 
+                let mut wp_accent_updated = false;
                 if do_slow {
                     last_controls = read_controls_snapshot(keep_awake);
                     last_power = read_power_status();
+                    wp_accent_updated = sync_active_wallpaper_accent(
+                        &mut wp_catalog,
+                        &mut last_wp_fp,
+                        &mut active_wp_accent,
+                    );
                     last_slow_poll = Instant::now();
                 }
 
@@ -665,6 +694,7 @@ impl SystemWorker {
                     || lyrics_updated
                     || apps_icons_updated
                     || wp_thumbs_updated
+                    || wp_accent_updated
                     || speed_running
                     || speed_changed
                     || media.active != last_active
@@ -709,6 +739,10 @@ impl SystemWorker {
                     guard.controls = last_controls.clone();
                     guard.power = last_power.clone();
                     guard.stats = last_stats.clone();
+                    if wp_accent_updated {
+                        guard.wallpapers = Arc::new(wp_catalog.items.clone());
+                        guard.active_wallpaper_accent = active_wp_accent;
+                    }
                 }
 
                 if changed {
@@ -745,6 +779,8 @@ impl SystemWorker {
         weather_source: &mut WeatherSource,
         apps_catalog: &mut AppsCatalog,
         wp_catalog: &mut WallpaperCatalog,
+        last_wp_fp: &mut String,
+        active_wp_accent: &mut Option<RgbColor>,
         shelf_store: &mut ShelfStore,
         self_tx: &mpsc::Sender<SystemCommand>,
         weather_slot: &WeatherSlot,
@@ -1037,14 +1073,49 @@ impl SystemWorker {
             SystemCommand::RefreshWallpapers => {
                 wp_catalog.scan();
                 let _ = wp_catalog.extract_next_batch(6);
+                *last_wp_fp = String::new();
+                let _ = sync_active_wallpaper_accent(wp_catalog, last_wp_fp, active_wp_accent);
                 if let Ok(mut g) = snap.lock() {
                     g.wallpapers = Arc::new(wp_catalog.items.clone());
+                    g.active_wallpaper_accent = *active_wp_accent;
+                }
+            }
+            SystemCommand::RefreshActiveWallpaper => {
+                *last_wp_fp = String::new();
+                if sync_active_wallpaper_accent(wp_catalog, last_wp_fp, active_wp_accent) {
+                    if let Ok(mut g) = snap.lock() {
+                        g.wallpapers = Arc::new(wp_catalog.items.clone());
+                        g.active_wallpaper_accent = *active_wp_accent;
+                    }
                 }
             }
             SystemCommand::SetWallpaper(id) => {
                 if wp_catalog.set_wallpaper(id) {
+                    let selected_path = wp_catalog
+                        .items
+                        .iter()
+                        .find(|w| w.id == id)
+                        .map(|w| w.path.clone());
+                    let next_accent = wp_catalog
+                        .items
+                        .iter()
+                        .find(|w| w.id == id)
+                        .and_then(|w| w.thumb.as_ref())
+                        .and_then(extract_average_accent)
+                        .or_else(|| {
+                            selected_path
+                                .as_deref()
+                                .and_then(decode_active_wallpaper_thumb)
+                                .as_ref()
+                                .and_then(extract_average_accent)
+                        });
+                    *active_wp_accent = next_accent;
+                    *last_wp_fp = read_current_wallpaper()
+                        .map(|p| current_wallpaper_fingerprint(&p))
+                        .unwrap_or_default();
                     if let Ok(mut g) = snap.lock() {
                         g.wallpapers = Arc::new(wp_catalog.items.clone());
+                        g.active_wallpaper_accent = *active_wp_accent;
                     }
                 }
             }
@@ -1099,6 +1170,48 @@ impl SystemWorker {
             SystemCommand::RefreshNow | SystemCommand::MediaWake => {}
         }
     }
+}
+
+fn sync_active_wallpaper_accent(
+    wp_catalog: &mut WallpaperCatalog,
+    last_wp_fp: &mut String,
+    active_wp_accent: &mut Option<RgbColor>,
+) -> bool {
+    let Some(path) = read_current_wallpaper() else {
+        if last_wp_fp.is_empty() && active_wp_accent.is_none() {
+            return false;
+        }
+        last_wp_fp.clear();
+        *active_wp_accent = None;
+        for item in &mut wp_catalog.items {
+            item.is_active = false;
+        }
+        return true;
+    };
+
+    let fp = current_wallpaper_fingerprint(&path);
+    if fp == *last_wp_fp {
+        return false;
+    }
+    *last_wp_fp = fp;
+
+    let mut cached_thumb = None;
+    for item in &mut wp_catalog.items {
+        let is_match = item.path.eq_ignore_ascii_case(&path);
+        item.is_active = is_match;
+        if is_match && cached_thumb.is_none() {
+            cached_thumb = item.thumb.as_ref();
+        }
+    }
+
+    *active_wp_accent = if let Some(t) = cached_thumb {
+        extract_average_accent(t)
+    } else {
+        decode_active_wallpaper_thumb(&path)
+            .as_ref()
+            .and_then(extract_average_accent)
+    };
+    true
 }
 
 fn spawn_weather_fetch(

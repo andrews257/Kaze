@@ -114,6 +114,8 @@ pub struct AppConfig {
     /// Controls frosted glass density over live background blur (0.0 = very clear glass, 1.0 = deep smoked frost).
     pub glass_frost: f32,
     pub accent: RgbColor,
+    /// When true (default), accent falls back to the active desktop wallpaper's color when no song is in the player.
+    pub accent_from_wallpaper: bool,
     /// Horizontal width of the top-edge hover zone (in DIPs) when hidden.
     pub hover_trigger_width: f32,
     /// Whether Athena launches automatically when the user signs in to Windows.
@@ -139,6 +141,7 @@ impl Default for AppConfig {
             posture: Posture::Notch,
             glass_frost: 0.28,
             accent: ACCENT_PRESETS[0].1,
+            accent_from_wallpaper: true,
             hover_trigger_width: 340.0,
             launch_on_startup: true,
             weather_enabled: true,

@@ -53,10 +53,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongW, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE,
-    IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNA, WM_CHAR,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -296,6 +297,7 @@ unsafe extern "system" fn wnd_proc(
                 let prev_media_active = rt.state.live.media.active;
                 let prev_media_playing = rt.state.live.media.playing;
                 let prev_art_key = rt.state.live.media.art_key.clone();
+                let prev_wp_accent = rt.state.live.active_wallpaper_accent;
                 let prev_dur_bucket =
                     LyricOffsetStore::duration_bucket(rt.state.live.media.duration_secs);
                 let prev_has_lyrics = rt.state.has_synced_lyrics();
@@ -316,6 +318,15 @@ unsafe extern "system" fn wnd_proc(
                         next.controls.brightness = rt.state.live.controls.brightness;
                     }
                     rt.state.live = next;
+                }
+                if !rt.state.wallpaper_accent_seeded
+                    && rt.state.live.active_wallpaper_accent.is_some()
+                {
+                    rt.state.wallpaper_accent_seeded = true;
+                    if rt.state.config.accent_from_wallpaper && !rt.state.live.media.active {
+                        let target = rt.state.target_accent_rgb();
+                        rt.state.accent_rgb = [target.r as f32, target.g as f32, target.b as f32];
+                    }
                 }
                 rt.state
                     .sync_media_clock(&prev_art_key, prev_media_playing);
@@ -344,6 +355,7 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.live.media.active != prev_media_active
                     || rt.state.live.media.playing != prev_media_playing
                     || rt.state.live.media.art_key != prev_art_key
+                    || rt.state.live.active_wallpaper_accent != prev_wp_accent
                     || rt.state.has_synced_lyrics() != prev_has_lyrics
                     || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
                     || rt.state.live.media.playing
@@ -689,6 +701,7 @@ unsafe extern "system" fn wnd_proc(
                     } else if vk == VK_RETURN.0 {
                         if let Some(color) = RgbColor::from_hex(&rt.state.hex_buffer) {
                             rt.state.config.accent = color;
+                            rt.state.config.accent_from_wallpaper = false;
                             rt.state.config.save();
                             rt.state.hex_input_active = false;
                             rt.state.hex_error = false;
@@ -842,6 +855,16 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        let _ = rt.worker.tx.send(SystemCommand::RefreshActiveWallpaper);
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             let _ = RevokeDragDrop(hwnd);
@@ -1235,6 +1258,15 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::SelectAccent(color) => {
             rt.state.config.accent = color;
+            rt.state.config.accent_from_wallpaper = false;
+            rt.state.config.save();
+            rt.state.hex_input_active = false;
+            set_no_activate(rt.hwnd, true);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::UseWallpaperAccent => {
+            rt.state.config.accent_from_wallpaper = true;
             rt.state.config.save();
             rt.state.hex_input_active = false;
             set_no_activate(rt.hwnd, true);
@@ -1246,8 +1278,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.hex_input_active = true;
             rt.state.hex_buffer = rt
                 .state
-                .config
-                .accent
+                .default_accent_rgb()
                 .to_hex()
                 .trim_start_matches('#')
                 .to_string();

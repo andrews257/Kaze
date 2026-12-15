@@ -109,6 +109,7 @@ pub struct GlassRenderer {
     topmost_applied: bool,
 
     cached_art_key: String,
+    cached_art_has_art: bool,
     cached_art_bmp: Option<ID2D1Bitmap>,
     cached_art_brush: Option<ID2D1BitmapBrush>,
     pub cached_art_glow: Option<D2D1_COLOR_F>,
@@ -394,6 +395,7 @@ impl GlassRenderer {
                 last_dpi_scale: 1.0,
                 topmost_applied: false,
                 cached_art_key: String::new(),
+                cached_art_has_art: false,
                 cached_art_bmp: None,
                 cached_art_brush: None,
                 cached_art_glow: None,
@@ -1133,13 +1135,16 @@ impl GlassRenderer {
                 self.cached_art_palette = None;
                 self.cached_art_avg = None;
                 self.cached_art_key.clear();
+                self.cached_art_has_art = false;
             }
             return;
         }
-        if media.art_key == self.cached_art_key {
+        let has_art = media.art.is_some();
+        if media.art_key == self.cached_art_key && has_art == self.cached_art_has_art {
             return;
         }
         self.cached_art_key = media.art_key.clone();
+        self.cached_art_has_art = has_art;
         self.cached_art_glow = media.art.as_deref().and_then(extract_ambient_color);
         self.cached_art_palette = media.art.as_deref().and_then(extract_liquid_palette);
         self.cached_art_avg = media.art.as_deref().and_then(extract_average_accent);
@@ -1738,7 +1743,7 @@ fn extract_ambient_color(thumb: &DecodedThumb) -> Option<D2D1_COLOR_F> {
     best
 }
 
-fn extract_average_accent(thumb: &DecodedThumb) -> Option<RgbColor> {
+pub fn extract_average_accent(thumb: &DecodedThumb) -> Option<RgbColor> {
     if thumb.bgra.len() < 4 {
         return None;
     }

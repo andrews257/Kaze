@@ -213,6 +213,29 @@ pub fn read_current_wallpaper() -> Option<String> {
     }
 }
 
+/// Returns a change-detection key combining path, byte length, and modified timestamp
+/// so in-place overwrites (such as Windows' `TranscodedWallpaper`) are detected.
+pub fn current_wallpaper_fingerprint(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}|{}|{}", lower, len, mtime)
+    } else {
+        lower
+    }
+}
+
+/// Decodes the given wallpaper image into a `DecodedThumb` (32bpp PBGRA) for accent extraction.
+pub fn decode_active_wallpaper_thumb(path: &str) -> Option<DecodedThumb> {
+    decode_wallpaper_thumb(path, 192, 108).map(|(thumb, _, _)| thumb)
+}
+
 pub fn pick_folder_dialog() -> Option<String> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;

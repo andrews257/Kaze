@@ -226,6 +226,7 @@ pub enum HitAction {
     ToggleLaunchOnStartup,
     FrostSlider,
     SelectAccent(RgbColor),
+    UseWallpaperAccent,
     OpenCustomHexPrompt,
     ToggleWeatherEnabled,
     ToggleWeatherAutoLocation,
@@ -390,6 +391,7 @@ pub struct AppState {
     pub liquid_pulse: f32,
     pub pulse_phase: f32,
     pub media_avg_accent: Option<RgbColor>,
+    pub wallpaper_accent_seeded: bool,
     pub accent_rgb: [f32; 3],
 
     // Per-control hover & click-press micro-animations
@@ -529,6 +531,7 @@ impl AppState {
             liquid_pulse: 0.0,
             pulse_phase: 0.0,
             media_avg_accent: None,
+            wallpaper_accent_seeded: false,
             accent_rgb: init_accent,
             hover_anim: HashMap::with_capacity(16),
             press_anim: None,
@@ -910,13 +913,24 @@ impl AppState {
         self.last_tick = Instant::now();
     }
 
+    /// Default accent when no song is loaded in the player: active wallpaper color (when enabled)
+    /// or the user's manual Settings color as fallback.
+    pub fn default_accent_rgb(&self) -> RgbColor {
+        if self.config.accent_from_wallpaper {
+            if let Some(wp_avg) = self.live.active_wallpaper_accent {
+                return wp_avg;
+            }
+        }
+        self.config.accent
+    }
+
     pub fn target_accent_rgb(&self) -> RgbColor {
-        if self.live.media.active && self.live.media.playing {
+        if self.live.media.active {
             if let Some(avg) = self.media_avg_accent {
                 return avg;
             }
         }
-        self.config.accent
+        self.default_accent_rgb()
     }
 
     pub fn current_accent(&self) -> RgbColor {
@@ -1526,5 +1540,51 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let round_trip: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(round_trip.lyrics_layout, LyricsLayout::Split);
+    }
+
+    #[test]
+    fn accent_keeps_song_when_paused_and_uses_wallpaper_default_when_idle() {
+        use crate::config::RgbColor;
+
+        let manual = RgbColor::new(0x11, 0x22, 0x33);
+        let wallpaper = RgbColor::new(0x44, 0x88, 0xCC);
+        let song = RgbColor::new(0xEE, 0x55, 0x22);
+
+        // Legacy configs without `accent_from_wallpaper` default to true
+        let parsed: AppConfig = serde_json::from_str(r#"{"accent":{"r":17,"g":34,"b":51}}"#).unwrap();
+        assert!(parsed.accent_from_wallpaper);
+        assert_eq!(parsed.accent, manual);
+
+        let mut st = AppState::new(parsed);
+        // No wallpaper decoded yet -> falls back to config.accent
+        assert_eq!(st.target_accent_rgb(), manual);
+
+        // Wallpaper accent decoded -> becomes default when nothing is in the player
+        st.live.active_wallpaper_accent = Some(wallpaper);
+        assert_eq!(st.target_accent_rgb(), wallpaper);
+
+        // Song playing -> uses song thumbnail accent
+        st.live.media.active = true;
+        st.live.media.playing = true;
+        st.media_avg_accent = Some(song);
+        assert_eq!(st.target_accent_rgb(), song);
+
+        // Song paused -> keeps song thumbnail accent instead of reverting
+        st.live.media.playing = false;
+        assert_eq!(st.target_accent_rgb(), song);
+
+        // Song cleared from player -> reverts to wallpaper default
+        st.live.media.active = false;
+        st.media_avg_accent = None;
+        assert_eq!(st.target_accent_rgb(), wallpaper);
+
+        // Manual Settings selection overrides wallpaper when idle, but song still wins while active
+        st.config.accent_from_wallpaper = false;
+        assert_eq!(st.target_accent_rgb(), manual);
+
+        st.live.media.active = true;
+        st.live.media.playing = false;
+        st.media_avg_accent = Some(song);
+        assert_eq!(st.target_accent_rgb(), song);
     }
 }
