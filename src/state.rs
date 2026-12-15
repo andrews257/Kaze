@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, Posture, RgbColor, VisibilityMode};
 use crate::sys::clipboard::ClipboardFilter;
+use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::PowerAction;
 use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::stats::StatsSort;
@@ -10,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const LYRICS_HOLD_DURATION: Duration = Duration::from_secs(7);
+const LYRICS_HOLD_DURATION: Duration = Duration::from_secs(12);
 
 /// Damped harmonic spring for natural, smooth UI motion across any refresh rate.
 #[derive(Debug, Clone, Copy)]
@@ -470,7 +471,8 @@ pub struct AppState {
     pub lyric_scroll_pos: f32,
     pub lyric_display_width: f32,
     pub lyric_offset_secs: f64,
-    pub lyric_offsets: HashMap<String, f64>,
+    pub lyric_nudged_for_track: bool,
+    pub lyric_offsets: LyricOffsetStore,
 
     pub last_tick: Instant,
     pub dirty: bool,
@@ -585,7 +587,8 @@ impl AppState {
             lyric_scroll_pos: -1.0,
             lyric_display_width: 160.0,
             lyric_offset_secs: 0.0,
-            lyric_offsets: HashMap::new(),
+            lyric_nudged_for_track: false,
+            lyric_offsets: LyricOffsetStore::in_memory(),
             last_tick: Instant::now(),
             dirty: true,
             peek_grace_until: None,
@@ -734,6 +737,60 @@ impl AppState {
 
     pub fn app_default_lyric_offset(&self) -> f64 {
         default_lyric_offset_for_app(&self.live.media.app_id)
+    }
+
+    /// Resolves the saved per-track lyric offset relative to `app_default_lyric_offset()`.
+    /// Stored JSON values represent the effective total offset (e.g. `1.5` for Apple Music `-0.5s`),
+    /// so pre-existing `+2.0` Apple Music saves naturally resolve to `0.0` UI delta without doubling.
+    pub fn sync_lyric_offset(&mut self, prev_art_key: &str, prev_dur_bucket: u64) {
+        let track_changed = self.live.media.art_key != prev_art_key;
+        let cur_dur_bucket = LyricOffsetStore::duration_bucket(self.live.media.duration_secs);
+        let app_default = self.app_default_lyric_offset();
+        if track_changed {
+            self.lyric_nudged_for_track = false;
+            self.lyric_offset_secs = if self.live.media.active {
+                self.lyric_offsets
+                    .get(
+                        &self.live.media.title,
+                        &self.live.media.artist,
+                        self.live.media.duration_secs,
+                        &self.live.media.app_id,
+                    )
+                    .map(|total| ((total - app_default).clamp(-10.0, 10.0) * 2.0).round() / 2.0)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+        } else if !self.lyric_nudged_for_track && prev_dur_bucket == 0 && cur_dur_bucket > 0 {
+            if let Some(saved_total) = self.lyric_offsets.get(
+                &self.live.media.title,
+                &self.live.media.artist,
+                self.live.media.duration_secs,
+                &self.live.media.app_id,
+            ) {
+                self.lyric_offset_secs =
+                    ((saved_total - app_default).clamp(-10.0, 10.0) * 2.0).round() / 2.0;
+            }
+        }
+    }
+
+    pub fn nudge_lyric_offset(&mut self, dir: i8) {
+        let next = ((self.lyric_offset_secs + dir as f64 * 0.5).clamp(-10.0, 10.0) * 2.0).round()
+            / 2.0;
+        self.lyric_offset_secs = next;
+        self.lyric_nudged_for_track = true;
+        if self.live.media.active {
+            let app_default = self.app_default_lyric_offset();
+            let total = app_default + next;
+            self.lyric_offsets.set(
+                &self.live.media.title,
+                &self.live.media.artist,
+                self.live.media.duration_secs,
+                &self.live.media.app_id,
+                total,
+                app_default,
+            );
+        }
     }
 
     pub fn active_lyric_text(&self) -> (Option<usize>, &str) {
@@ -1223,10 +1280,16 @@ impl AppState {
     }
 }
 
-/// Default per-player lyric offset (neutralized in Phase 2 now that the playback clock
-/// tracks SMTC directly; kept as an explicit hook if a measurable player-specific fallback is needed).
-pub fn default_lyric_offset_for_app(_app_id: &str) -> f64 {
-    0.0
+/// Default per-player lyric offset: Apple Music for Windows reports SMTC `Position` ~2.0s behind
+/// audible playback on most tracks; other sources track SMTC directly (`0.0`).
+pub fn default_lyric_offset_for_app(app_id: &str) -> f64 {
+    if app_id.eq_ignore_ascii_case("Apple Music")
+        || app_id.to_ascii_lowercase().contains("applemusic")
+    {
+        2.0
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -1239,7 +1302,7 @@ mod tests {
 
     #[test]
     fn resolves_per_app_lyric_defaults() {
-        assert_eq!(default_lyric_offset_for_app("Apple Music"), 0.0);
+        assert_eq!(default_lyric_offset_for_app("Apple Music"), 2.0);
         assert_eq!(default_lyric_offset_for_app("Opera"), 0.0);
         assert_eq!(default_lyric_offset_for_app("Chrome"), 0.0);
         assert_eq!(default_lyric_offset_for_app("YouTube Music"), 0.0);
@@ -1383,5 +1446,54 @@ mod tests {
         assert!(st.refresh_lyrics_hold());
         assert!(!st.is_lyrics_sticky());
         assert!(st.should_hide());
+    }
+
+    #[test]
+    fn sync_lyric_offset_applies_saved_nudge_even_when_duration_arrives_late() {
+        let mut st = AppState::new(AppConfig::default());
+        // Saved total 1.5s for Apple Music (hardcoded +2.0s baseline => -0.5s UI delta)
+        st.lyric_offsets
+            .set("Starboy", "The Weeknd", 230.0, "Apple Music", 1.5, 2.0);
+
+        // Track starts before SMTC reports duration_secs
+        st.live.media.active = true;
+        st.live.media.title = "Starboy".into();
+        st.live.media.artist = "The Weeknd".into();
+        st.live.media.app_id = "Apple Music".into();
+        st.live.media.art_key = "Starboy|The Weeknd|Apple Music".into();
+        st.live.media.duration_secs = 0.0;
+        st.sync_lyric_offset("", 0);
+        assert_eq!(st.lyric_offset_secs, 0.0);
+
+        // Duration arrives a poll later -> saved total 1.5s resolves to -0.5s relative UI offset
+        st.live.media.duration_secs = 230.4;
+        st.sync_lyric_offset("Starboy|The Weeknd|Apple Music", 0);
+        assert_eq!(st.lyric_offset_secs, -0.5);
+        assert_eq!(
+            st.app_default_lyric_offset() + st.lyric_offset_secs,
+            1.5
+        );
+
+        // Pre-existing saved +2.0s for Apple Music resolves to 0.0s UI delta (no doubling!)
+        st.lyric_offsets
+            .set("Old Song", "Artist", 200.0, "Apple Music", 2.0, 0.0);
+        st.live.media.title = "Old Song".into();
+        st.live.media.artist = "Artist".into();
+        st.live.media.art_key = "Old Song|Artist|Apple Music".into();
+        st.live.media.duration_secs = 200.0;
+        st.sync_lyric_offset("Starboy|The Weeknd|Apple Music", 230);
+        assert_eq!(st.lyric_offset_secs, 0.0);
+        assert_eq!(
+            st.app_default_lyric_offset() + st.lyric_offset_secs,
+            2.0
+        );
+
+        // Nudging -1 step (-0.5s) from 0.0 saves total 1.5s in store
+        st.nudge_lyric_offset(-1);
+        assert_eq!(st.lyric_offset_secs, -0.5);
+        assert_eq!(
+            st.lyric_offsets.get("Old Song", "Artist", 200.0, "Apple Music"),
+            Some(1.5)
+        );
     }
 }

@@ -1,5 +1,168 @@
-use crate::sys::today::https_get_string;
+use crate::sys::today::{https_get_outcome, now_unix, HttpGetOutcome};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+const MAX_SAVED_LYRIC_OFFSETS: usize = 500;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedLyricOffset {
+    offset_secs: f64,
+    updated_unix: u64,
+}
+
+/// Persistent LRU-capped store of per-track manual lyric timing nudges (`%APPDATA%\Athena\lyric_offsets.json`).
+#[derive(Debug, Clone, Default)]
+pub struct LyricOffsetStore {
+    entries: HashMap<String, SavedLyricOffset>,
+    path: Option<PathBuf>,
+}
+
+impl LyricOffsetStore {
+    pub fn in_memory() -> Self {
+        Self {
+            entries: HashMap::new(),
+            path: None,
+        }
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA")
+            .map(|dir| PathBuf::from(dir).join("Athena").join("lyric_offsets.json"))
+    }
+
+    pub fn load_default() -> Self {
+        let Some(path) = Self::default_path() else {
+            return Self::in_memory();
+        };
+        Self::load_from_path(path)
+    }
+
+    pub fn load_from_path(path: PathBuf) -> Self {
+        let entries = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<HashMap<String, SavedLyricOffset>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            entries,
+            path: Some(path),
+        }
+    }
+
+    pub fn duration_bucket(duration_secs: f64) -> u64 {
+        if duration_secs > 5.0 && duration_secs.is_finite() {
+            duration_secs.round() as u64
+        } else {
+            0
+        }
+    }
+
+    fn key_parts(title: &str, artist: &str, app_id: &str) -> (String, String, String) {
+        let norm_or_lower = |s: &str| {
+            let n = normalize_match_text(s);
+            if n.is_empty() {
+                s.trim().to_lowercase()
+            } else {
+                n
+            }
+        };
+        (
+            norm_or_lower(title),
+            norm_or_lower(artist),
+            norm_or_lower(app_id),
+        )
+    }
+
+    fn format_key(t: &str, a: &str, dur_bucket: u64, app: &str) -> String {
+        format!("{t}|{a}|{dur_bucket}|{app}")
+    }
+
+    pub fn get(&self, title: &str, artist: &str, duration_secs: f64, app_id: &str) -> Option<f64> {
+        let (t, a, app) = Self::key_parts(title, artist, app_id);
+        if t.is_empty() && a.is_empty() {
+            return None;
+        }
+        let dur = Self::duration_bucket(duration_secs);
+        let exact = Self::format_key(&t, &a, dur, &app);
+        if let Some(hit) = self.entries.get(&exact) {
+            return Some(hit.offset_secs);
+        }
+        if dur > 0 {
+            for delta in [dur.saturating_sub(1), dur + 1, 0] {
+                let k = Self::format_key(&t, &a, delta, &app);
+                if let Some(hit) = self.entries.get(&k) {
+                    return Some(hit.offset_secs);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn set(
+        &mut self,
+        title: &str,
+        artist: &str,
+        duration_secs: f64,
+        app_id: &str,
+        total_offset_secs: f64,
+        default_offset_secs: f64,
+    ) {
+        let (t, a, app) = Self::key_parts(title, artist, app_id);
+        if t.is_empty() && a.is_empty() {
+            return;
+        }
+        let dur = Self::duration_bucket(duration_secs);
+        let key = Self::format_key(&t, &a, dur, &app);
+        let snapped_total = ((total_offset_secs.clamp(-12.0, 12.0)) * 2.0).round() / 2.0;
+
+        // Only remove from disk when the effective total matches this app's hardcoded default
+        if (snapped_total - default_offset_secs).abs() <= 0.05 {
+            self.entries.remove(&key);
+            if dur > 0 {
+                self.entries.remove(&Self::format_key(&t, &a, 0, &app));
+            }
+        } else {
+            if dur > 0 {
+                self.entries.remove(&Self::format_key(&t, &a, 0, &app));
+            }
+            self.entries.insert(
+                key,
+                SavedLyricOffset {
+                    offset_secs: snapped_total,
+                    updated_unix: now_unix(),
+                },
+            );
+            while self.entries.len() > MAX_SAVED_LYRIC_OFFSETS {
+                if let Some(oldest_k) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_unix)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_k);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.save();
+    }
+
+    pub fn save(&self) {
+        let Some(ref path) = self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LyricLine {
@@ -22,19 +185,43 @@ struct MatchContext {
     album: String,
     duration_secs: f64,
     qualifiers: Vec<&'static str>,
+    allow_noisy_artist_fallback: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum LyricsFetchOutcome {
+    Found(Vec<LyricLine>),
+    NotFound,
+    TransientError,
 }
 
 /// Fetches synced LRC lyrics for `(title, artist, album, duration_secs)` from LRCLIB.
 /// Returns an empty `Vec` if no validated synced lyrics match the recording.
+#[allow(dead_code)]
 pub fn fetch_synced_lyrics(
     title: &str,
     artist: &str,
     album: &str,
     duration_secs: f64,
 ) -> Vec<LyricLine> {
+    match fetch_synced_lyrics_outcome(title, artist, album, duration_secs, "") {
+        LyricsFetchOutcome::Found(lines) => lines,
+        LyricsFetchOutcome::NotFound | LyricsFetchOutcome::TransientError => Vec::new(),
+    }
+}
+
+/// Fetches synced LRC lyrics from LRCLIB while distinguishing a clean miss from transient
+/// network/rate-limit errors so callers never permanently cache transient failures.
+pub fn fetch_synced_lyrics_outcome(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+    app_id: &str,
+) -> LyricsFetchOutcome {
     let raw_title = title.trim();
     if raw_title.is_empty() {
-        return Vec::new();
+        return LyricsFetchOutcome::NotFound;
     }
 
     let (full_artist, primary_artist, extracted_album) = split_artist_and_album(artist, album);
@@ -52,46 +239,62 @@ pub fn fetch_synced_lyrics(
         if !norm.is_empty() && !artist_candidates.contains(&norm) {
             artist_candidates.push(norm);
         }
-    }
-
-    let mut qualifiers = extract_version_qualifiers(raw_title);
-    for q in extract_version_qualifiers(&extracted_album) {
-        if !qualifiers.contains(&q) {
-            qualifiers.push(q);
+        let split_camel = normalize_match_text(&split_camel_case(cand));
+        if !split_camel.is_empty() && !artist_candidates.contains(&split_camel) {
+            artist_candidates.push(split_camel);
         }
     }
 
-    let ctx = MatchContext {
+    let qualifiers = extract_version_qualifiers(raw_title);
+    let mut had_transient = false;
+
+    let mut ctx = MatchContext {
         raw_title: raw_title.to_string(),
         cleaned_title: cleaned_title.clone(),
         artist_candidates,
         album: extracted_album.clone(),
         duration_secs,
         qualifiers,
+        allow_noisy_artist_fallback: false,
     };
 
     // 1. Exact lookup via /api/get when both title & primary artist exist
     if !primary_artist.is_empty() {
         if !extracted_album.is_empty() {
-            if let Some(lines) =
-                try_api_get(raw_title, &primary_artist, Some(&extracted_album), &ctx)
-            {
-                return lines;
+            if let Some(lines) = try_api_get(
+                raw_title,
+                &primary_artist,
+                Some(&extracted_album),
+                &ctx,
+                &mut had_transient,
+            ) {
+                return LyricsFetchOutcome::Found(lines);
             }
         }
-        if let Some(lines) = try_api_get(raw_title, &primary_artist, None, &ctx) {
-            return lines;
+        if let Some(lines) = try_api_get(raw_title, &primary_artist, None, &ctx, &mut had_transient)
+        {
+            return LyricsFetchOutcome::Found(lines);
         }
         if cleaned_title != raw_title {
             if !extracted_album.is_empty() {
-                if let Some(lines) =
-                    try_api_get(&cleaned_title, &primary_artist, Some(&extracted_album), &ctx)
-                {
-                    return lines;
+                if let Some(lines) = try_api_get(
+                    &cleaned_title,
+                    &primary_artist,
+                    Some(&extracted_album),
+                    &ctx,
+                    &mut had_transient,
+                ) {
+                    return LyricsFetchOutcome::Found(lines);
                 }
             }
-            if let Some(lines) = try_api_get(&cleaned_title, &primary_artist, None, &ctx) {
-                return lines;
+            if let Some(lines) = try_api_get(
+                &cleaned_title,
+                &primary_artist,
+                None,
+                &ctx,
+                &mut had_transient,
+            ) {
+                return LyricsFetchOutcome::Found(lines);
             }
         }
     }
@@ -103,8 +306,8 @@ pub fn fetch_synced_lyrics(
             url_encode(&cleaned_title),
             url_encode(&primary_artist)
         );
-        if let Some(lines) = search_lrclib_url(&structured_url, &ctx) {
-            return lines;
+        if let Some(lines) = search_lrclib_url(&structured_url, &ctx, &mut had_transient) {
+            return LyricsFetchOutcome::Found(lines);
         }
     }
 
@@ -116,24 +319,64 @@ pub fn fetch_synced_lyrics(
     };
     if !query.trim().is_empty() {
         let search_url = format!("https://lrclib.net/api/search?q={}", url_encode(query.trim()));
-        if let Some(lines) = search_lrclib_url(&search_url, &ctx) {
-            return lines;
+        if let Some(lines) = search_lrclib_url(&search_url, &ctx, &mut had_transient) {
+            return LyricsFetchOutcome::Found(lines);
+        }
+    }
+
+    // 3b. If YouTube title is "Artist - Title" while Artist was a label/channel, try parsing the prefix
+    if let Some((head, tail)) = cleaned_title.split_once(" - ") {
+        let h = head.trim();
+        let t = tail.trim();
+        if !h.is_empty() && !t.is_empty() {
+            let norm_h = normalize_match_text(h);
+            let mut dash_ctx = MatchContext {
+                raw_title: t.to_string(),
+                cleaned_title: t.to_string(),
+                artist_candidates: if norm_h.is_empty() {
+                    ctx.artist_candidates.clone()
+                } else {
+                    vec![norm_h]
+                },
+                album: ctx.album.clone(),
+                duration_secs,
+                qualifiers: extract_version_qualifiers(t),
+                allow_noisy_artist_fallback: false,
+            };
+            let dash_url = format!("https://lrclib.net/api/search?q={}", url_encode(&format!("{h} {t}")));
+            if let Some(lines) = search_lrclib_url(&dash_url, &dash_ctx, &mut had_transient) {
+                return LyricsFetchOutcome::Found(lines);
+            }
+            dash_ctx.allow_noisy_artist_fallback = is_browser_or_web_app(app_id)
+                || is_probable_channel_or_label(&full_artist);
+            if dash_ctx.allow_noisy_artist_fallback && duration_secs > 5.0 {
+                let title_url = format!("https://lrclib.net/api/search?q={}", url_encode(t));
+                if let Some(lines) = search_lrclib_url(&title_url, &dash_ctx, &mut had_transient) {
+                    return LyricsFetchOutcome::Found(lines);
+                }
+            }
         }
     }
 
     // 4. Title-only search when artist string was noisy (e.g. YouTube uploader/channel),
-    // still requiring strict candidate validation (artist/title/duration).
+    // requiring strict title + tight duration validation when artist doesn't match.
     if !primary_artist.is_empty() {
+        ctx.allow_noisy_artist_fallback = is_browser_or_web_app(app_id)
+            || is_probable_channel_or_label(&full_artist);
         let title_url = format!(
             "https://lrclib.net/api/search?q={}",
             url_encode(cleaned_title.trim())
         );
-        if let Some(lines) = search_lrclib_url(&title_url, &ctx) {
-            return lines;
+        if let Some(lines) = search_lrclib_url(&title_url, &ctx, &mut had_transient) {
+            return LyricsFetchOutcome::Found(lines);
         }
     }
 
-    Vec::new()
+    if had_transient {
+        LyricsFetchOutcome::TransientError
+    } else {
+        LyricsFetchOutcome::NotFound
+    }
 }
 
 fn try_api_get(
@@ -141,6 +384,7 @@ fn try_api_get(
     artist_name: &str,
     album_name: Option<&str>,
     ctx: &MatchContext,
+    had_transient: &mut bool,
 ) -> Option<Vec<LyricLine>> {
     let mut url = format!(
         "https://lrclib.net/api/get?track_name={}&artist_name={}",
@@ -156,13 +400,31 @@ fn try_api_get(
         url.push_str(&format!("&duration={}", ctx.duration_secs.round() as u64));
     }
 
-    let body = https_get_string(&url)?;
+    let body = match https_get_outcome(&url) {
+        HttpGetOutcome::Ok(s) => s,
+        HttpGetOutcome::NotFound => return None,
+        HttpGetOutcome::TransientError => {
+            *had_transient = true;
+            return None;
+        }
+    };
     let v: serde_json::Value = serde_json::from_str(&body).ok()?;
     score_lrclib_candidate(&v, ctx).map(|(_, lines)| lines)
 }
 
-fn search_lrclib_url(search_url: &str, ctx: &MatchContext) -> Option<Vec<LyricLine>> {
-    let body = https_get_string(search_url)?;
+fn search_lrclib_url(
+    search_url: &str,
+    ctx: &MatchContext,
+    had_transient: &mut bool,
+) -> Option<Vec<LyricLine>> {
+    let body = match https_get_outcome(search_url) {
+        HttpGetOutcome::Ok(s) => s,
+        HttpGetOutcome::NotFound => return None,
+        HttpGetOutcome::TransientError => {
+            *had_transient = true;
+            return None;
+        }
+    };
     let serde_json::Value::Array(items) = serde_json::from_str(&body).ok()? else {
         return None;
     };
@@ -242,13 +504,8 @@ fn score_lrclib_candidate(
     let cand_artist_raw = item["artistName"].as_str().unwrap_or("");
     let cand_album_raw = item["albumName"].as_str().unwrap_or("");
 
-    // Reject obvious version mismatches (e.g. Remix / Live / Slowed / Acoustic) when not in source
-    let mut cand_qualifiers = extract_version_qualifiers(cand_title_raw);
-    for q in extract_version_qualifiers(cand_album_raw) {
-        if !cand_qualifiers.contains(&q) {
-            cand_qualifiers.push(q);
-        }
-    }
+    // Reject obvious version mismatches (e.g. Remix / Live / Slowed / Acoustic) on trackName when not in source
+    let cand_qualifiers = extract_version_qualifiers(cand_title_raw);
     for q in &cand_qualifiers {
         if !ctx.qualifiers.contains(q) {
             return None;
@@ -288,10 +545,17 @@ fn score_lrclib_candidate(
         20
     } else {
         let s = score_artist_match(&ctx.artist_candidates, cand_artist_raw);
-        if s <= 0 {
+        if s > 0 {
+            s
+        } else if ctx.allow_noisy_artist_fallback
+            && has_dur
+            && title_score >= 55
+            && dur_score >= 30
+        {
+            15
+        } else {
             return None;
         }
-        s
     };
 
     // Album bonus when available
@@ -328,11 +592,16 @@ fn score_artist_match(src_candidates: &[String], cand_artist_raw: &str) -> i32 {
     }
 
     let cand_parts = split_artist_parts(cand_artist_raw);
+    let compact_cand: String = norm_cand.chars().filter(|c| !c.is_whitespace()).collect();
     for src in src_candidates {
         if *src == norm_cand {
             return 45;
         }
         if cand_parts.iter().any(|p| p == src) {
+            return 36;
+        }
+        let compact_src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact_src.len() >= 5 && compact_src == compact_cand {
             return 36;
         }
     }
@@ -591,6 +860,87 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     Some(mins * 60.0 + secs)
 }
 
+fn split_camel_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    let mut prev_lower = false;
+    for ch in input.chars() {
+        if ch.is_uppercase() && prev_lower {
+            out.push(' ');
+        }
+        prev_lower = ch.is_lowercase();
+        out.push(ch);
+    }
+    out
+}
+
+fn strip_channel_suffix(s: &str) -> &str {
+    let mut trimmed = s.trim();
+    for suffix in ["vevo", "official", "topic"] {
+        if trimmed.len() > suffix.len() {
+            let split_at = trimmed.len() - suffix.len();
+            if trimmed.is_char_boundary(split_at)
+                && trimmed[split_at..].eq_ignore_ascii_case(suffix)
+            {
+                let head = trimmed[..split_at].trim_end_matches([' ', '-', '_']);
+                if !head.is_empty() {
+                    trimmed = head;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn is_browser_or_web_app(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "chrome"
+            | "edge"
+            | "firefox"
+            | "opera"
+            | "brave"
+            | "vivaldi"
+            | "arc"
+            | "zen"
+            | "youtube music"
+            | "youtube"
+            | "browser"
+    ) || lower.contains("browser")
+        || lower.contains("youtube")
+}
+
+fn is_probable_channel_or_label(artist: &str) -> bool {
+    let norm = format!(" {} ", normalize_match_text(artist));
+    [
+        " t series ",
+        " tseries ",
+        " zee music ",
+        " sony music ",
+        " yrf ",
+        " tips ",
+        " saregama ",
+        " speed records ",
+        " records ",
+        " entertainment ",
+        " studios ",
+        " studio ",
+        " music ",
+        " films ",
+        " official ",
+        " channel ",
+        " media ",
+        " vevo ",
+        " topic ",
+        " production ",
+        " productions ",
+        " colors ",
+        " lofi ",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw))
+}
+
 fn is_noise_channel_suffix(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     lower == "topic" || lower == "vevo" || lower == "official" || lower.ends_with(" - topic")
@@ -614,7 +964,7 @@ pub(crate) fn split_artist_and_album(raw_artist: &str, raw_album: &str) -> (Stri
         }
     }
 
-    let full_artist = s.trim_end_matches("VEVO").trim().to_string();
+    let full_artist = strip_channel_suffix(s).to_string();
     let mut primary = full_artist.as_str();
     if let Some((head, _)) = primary.split_once(',') {
         if !head.trim().is_empty() {
@@ -790,6 +1140,7 @@ mod tests {
             album: "After Hours".into(),
             duration_secs: 200.0,
             qualifiers: vec![],
+            allow_noisy_artist_fallback: false,
         };
 
         let items = vec![
@@ -844,5 +1195,109 @@ mod tests {
         ];
         let matched = select_best_lrclib_match(&valid_items, &ctx).expect("should match album");
         assert_eq!(matched[0].text, "Album version");
+    }
+
+    #[test]
+    fn allows_album_names_with_qualifier_words_and_handles_channel_artists() {
+        // Album containing "Live" or "Demo" must not reject studio track
+        let ctx = MatchContext {
+            raw_title: "Yellow".into(),
+            cleaned_title: "Yellow".into(),
+            artist_candidates: vec!["coldplay".into()],
+            album: "".into(),
+            duration_secs: 266.0,
+            qualifiers: vec![],
+            allow_noisy_artist_fallback: false,
+        };
+        let items = vec![serde_json::json!({
+            "trackName": "Yellow",
+            "artistName": "Coldplay",
+            "albumName": "Live & Demo Anthology",
+            "duration": 266.0,
+            "instrumental": false,
+            "syncedLyrics": "[00:35.00]Look at the stars"
+        })];
+        let matched = select_best_lrclib_match(&items, &ctx).expect("album qualifier must not reject");
+        assert_eq!(matched[0].text, "Look at the stars");
+
+        // Joined CamelCase + VEVO channel artist ("TheWeekndVEVO") matches "The Weeknd"
+        assert_eq!(
+            split_artist_and_album("TheWeekndVEVO", ""),
+            ("TheWeeknd".into(), "TheWeeknd".into(), "".into())
+        );
+        assert!(score_artist_match(&["theweeknd".into(), "the weeknd".into()], "The Weeknd") > 0);
+
+        // Noisy YouTube channel/label fallback matches exact title + tight duration
+        let yt_ctx = MatchContext {
+            raw_title: "Tum Hi Ho".into(),
+            cleaned_title: "Tum Hi Ho".into(),
+            artist_candidates: vec!["t series".into()],
+            album: "".into(),
+            duration_secs: 262.0,
+            qualifiers: vec![],
+            allow_noisy_artist_fallback: true,
+        };
+        let yt_items = vec![serde_json::json!({
+            "trackName": "Tum Hi Ho",
+            "artistName": "Arijit Singh",
+            "albumName": "Aashiqui 2",
+            "duration": 262.0,
+            "instrumental": false,
+            "syncedLyrics": "[00:14.00]Hum tere bin"
+        })];
+        assert!(select_best_lrclib_match(&yt_items, &yt_ctx).is_some());
+    }
+
+    #[test]
+    fn persists_and_resolves_per_track_lyric_offsets() {
+        let path = std::env::temp_dir().join(format!(
+            "athena_test_lyric_offsets_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut store = LyricOffsetStore::load_from_path(path.clone());
+        store.set("Alag Aasmaan", "Anuv Jain", 213.4, "Apple Music", 1.5, 2.0);
+        store.set("Party Monster", "The Weeknd", 249.0, "Apple Music", 0.0, 2.0);
+        store.set("Kissik", "Devi Sri Prasad", 248.2, "Chrome", 0.5, 0.0);
+
+        // Reload from disk and verify normalization + 1s rounding tolerance
+        let mut reloaded = LyricOffsetStore::load_from_path(path.clone());
+        assert_eq!(
+            reloaded.get("alag aasmaan", "Anuv Jain", 213.8, "Apple Music"),
+            Some(1.5)
+        );
+        // Apple Music total=0.0 (-2.0s relative to +2.0s default) must remain persisted!
+        assert_eq!(
+            reloaded.get("Party Monster", "The Weeknd", 249.0, "Apple Music"),
+            Some(0.0)
+        );
+        assert_eq!(
+            reloaded.get("Kissik", "Devi Sri Prasad", 248.0, "Chrome"),
+            Some(0.5)
+        );
+        assert_eq!(
+            reloaded.get("Alag Aasmaan", "Anuv Jain", 213.0, "Chrome"),
+            None
+        );
+
+        // Resetting back to each app's default removes the entry cleanly
+        reloaded.set("Kissik", "Devi Sri Prasad", 248.0, "Chrome", 0.0, 0.0);
+        reloaded.set("Alag Aasmaan", "Anuv Jain", 213.4, "Apple Music", 2.0, 2.0);
+        let after_reset = LyricOffsetStore::load_from_path(path.clone());
+        assert_eq!(
+            after_reset.get("Kissik", "Devi Sri Prasad", 248.0, "Chrome"),
+            None
+        );
+        assert_eq!(
+            after_reset.get("Alag Aasmaan", "Anuv Jain", 213.0, "Apple Music"),
+            None
+        );
+        assert_eq!(
+            after_reset.get("Party Monster", "The Weeknd", 249.0, "Apple Music"),
+            Some(0.0)
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

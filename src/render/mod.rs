@@ -117,6 +117,7 @@ pub struct GlassRenderer {
     cached_clip_bmps: RefCell<HashMap<u64, (ID2D1Bitmap, ID2D1BitmapBrush)>>,
     cached_lin2_brushes: RefCell<HashMap<[u32; 8], ID2D1LinearGradientBrush>>,
     cached_lin3_brushes: RefCell<HashMap<[u32; 12], ID2D1LinearGradientBrush>>,
+    cached_multi_lin3_brushes: RefCell<HashMap<[u32; 15], ID2D1LinearGradientBrush>>,
     cached_rad2_brushes: RefCell<HashMap<[u32; 8], ID2D1RadialGradientBrush>>,
     cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
     last_measured_lyric: String,
@@ -383,6 +384,7 @@ impl GlassRenderer {
                 cached_clip_bmps: RefCell::new(HashMap::new()),
                 cached_lin2_brushes: RefCell::new(HashMap::with_capacity(64)),
                 cached_lin3_brushes: RefCell::new(HashMap::with_capacity(32)),
+                cached_multi_lin3_brushes: RefCell::new(HashMap::with_capacity(16)),
                 cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
                 cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
                 last_measured_lyric: String::new(),
@@ -856,6 +858,50 @@ impl GlassRenderer {
             return Ok(());
         }
         unsafe {
+            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
+            if stops.len() == 3 {
+                let common_alpha = stops[0].color.a;
+                let uniform_alpha = common_alpha > 1e-5
+                    && (stops[1].color.a - common_alpha).abs() < 1e-6
+                    && (stops[2].color.a - common_alpha).abs() < 1e-6;
+                let (norm_stops, opacity) = if uniform_alpha {
+                    let mut s = [stops[0], stops[1], stops[2]];
+                    for stop in &mut s {
+                        stop.color.a = 1.0;
+                    }
+                    (s, common_alpha.clamp(0.0, 1.0))
+                } else {
+                    ([stops[0], stops[1], stops[2]], 1.0)
+                };
+                let key = multi3_key(&norm_stops);
+                let mut cache = self.cached_multi_lin3_brushes.borrow_mut();
+                let brush = if let Some(existing) = cache.get(&key) {
+                    existing.SetStartPoint(p0);
+                    existing.SetEndPoint(p1);
+                    existing.SetOpacity(opacity);
+                    existing.clone()
+                } else {
+                    if cache.len() >= 64 {
+                        cache.clear();
+                    }
+                    let collection = self.rt.CreateGradientStopCollection(
+                        &norm_stops,
+                        D2D1_GAMMA_1_0,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )?;
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: p0,
+                        endPoint: p1,
+                    };
+                    let created = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
+                    created.SetOpacity(opacity);
+                    cache.insert(key, created.clone());
+                    created
+                };
+                self.rt.FillGeometry(&geom, &brush, None);
+                return Ok(());
+            }
+
             let collection = self.rt.CreateGradientStopCollection(
                 stops,
                 D2D1_GAMMA_1_0,
@@ -866,7 +912,6 @@ impl GlassRenderer {
                 endPoint: p1,
             };
             let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
-            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
             self.rt.FillGeometry(&geom, &brush, None);
         }
         Ok(())
@@ -1289,13 +1334,27 @@ impl GlassRenderer {
     ) -> Result<ID2D1RadialGradientBrush> {
         let rx = rx.max(1.0);
         let ry = ry.max(1.0);
-        let key = color2_key(inner, outer);
+        let same_rgb_fade = outer.a == 0.0
+            && (inner.r - outer.r).abs() < 1e-6
+            && (inner.g - outer.g).abs() < 1e-6
+            && (inner.b - outer.b).abs() < 1e-6;
+        let (stop_inner, stop_outer, opacity) = if same_rgb_fade {
+            (
+                D2D1_COLOR_F { a: 1.0, ..inner },
+                outer,
+                inner.a.clamp(0.0, 1.0),
+            )
+        } else {
+            (inner, outer, 1.0)
+        };
+        let key = color2_key(stop_inner, stop_outer);
         let mut cache = self.cached_rad2_brushes.borrow_mut();
         if let Some(brush) = cache.get(&key) {
             unsafe {
                 brush.SetCenter(D2D_POINT_2F { x: cx, y: cy });
                 brush.SetRadiusX(rx);
                 brush.SetRadiusY(ry);
+                brush.SetOpacity(opacity);
             }
             return Ok(brush.clone());
         }
@@ -1306,11 +1365,11 @@ impl GlassRenderer {
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: inner,
+                    color: stop_inner,
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: outer,
+                    color: stop_outer,
                 },
             ];
             let collection = self.rt.CreateGradientStopCollection(
@@ -1325,6 +1384,7 @@ impl GlassRenderer {
                 radiusY: ry,
             };
             let brush = self.rt.CreateRadialGradientBrush(&props, None, &collection)?;
+            brush.SetOpacity(opacity);
             cache.insert(key, brush.clone());
             Ok(brush)
         }
@@ -1479,6 +1539,27 @@ fn color3_key(a: D2D1_COLOR_F, b: D2D1_COLOR_F, c: D2D1_COLOR_F) -> [u32; 12] {
         c.g.to_bits(),
         c.b.to_bits(),
         c.a.to_bits(),
+    ]
+}
+
+#[inline]
+fn multi3_key(stops: &[D2D1_GRADIENT_STOP; 3]) -> [u32; 15] {
+    [
+        stops[0].position.to_bits(),
+        stops[0].color.r.to_bits(),
+        stops[0].color.g.to_bits(),
+        stops[0].color.b.to_bits(),
+        stops[0].color.a.to_bits(),
+        stops[1].position.to_bits(),
+        stops[1].color.r.to_bits(),
+        stops[1].color.g.to_bits(),
+        stops[1].color.b.to_bits(),
+        stops[1].color.a.to_bits(),
+        stops[2].position.to_bits(),
+        stops[2].color.r.to_bits(),
+        stops[2].color.g.to_bits(),
+        stops[2].color.b.to_bits(),
+        stops[2].color.a.to_bits(),
     ]
 }
 

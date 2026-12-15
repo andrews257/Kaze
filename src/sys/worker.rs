@@ -9,7 +9,7 @@ use crate::sys::controls::{
     set_brightness, set_keep_awake, toggle_bluetooth_device, toggle_dark_mode, toggle_night_light,
     toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
 };
-use crate::sys::lyrics::{fetch_synced_lyrics, LyricLine, TrackLyrics};
+use crate::sys::lyrics::{fetch_synced_lyrics_outcome, LyricLine, LyricsFetchOutcome, TrackLyrics};
 use crate::sys::media::{MediaController, MediaState};
 use crate::sys::power::{execute_power_action, read_power_status, PowerAction, PowerStatusInfo};
 use crate::sys::shelf::{pick_shelf_files_dialog, ShelfItem, ShelfStore};
@@ -35,6 +35,13 @@ use windows::core::w;
 pub const WM_SYSTEM_UPDATE: u32 = WM_APP + 2;
 
 type WeatherSlot = Arc<Mutex<Option<(u64, Result<WeatherFetchOutcome, String>)>>>;
+
+struct LyricsCacheEntry {
+    lines: Arc<Vec<LyricLine>>,
+    cached_at: Instant,
+}
+
+type LyricsSlot = Arc<Mutex<Option<(u64, String, String, bool, LyricsFetchOutcome)>>>;
 
 #[derive(Debug, Clone)]
 pub enum SystemCommand {
@@ -159,15 +166,18 @@ impl SystemWorker {
             let weather_slot: WeatherSlot = Arc::new(Mutex::new(None));
             let weather_inflight = Arc::new(AtomicBool::new(false));
             let weather_gen = Arc::new(AtomicU64::new(1));
-            let lyrics_slot: Arc<Mutex<Option<(u64, String, String, bool, Vec<LyricLine>)>>> =
-                Arc::new(Mutex::new(None));
+            let lyrics_slot: LyricsSlot = Arc::new(Mutex::new(None));
             let lyrics_gen = Arc::new(AtomicU64::new(0));
-            let mut lyrics_cache: HashMap<String, Arc<Vec<LyricLine>>> = HashMap::new();
+            let mut lyrics_cache: HashMap<String, LyricsCacheEntry> = HashMap::new();
             let mut last_lyrics_key = String::new();
-            let mut lyrics_wait_ticks = 0u8;
+            let mut lyrics_track_seen_at = Instant::now();
             let mut lyrics_fetched = false;
             let mut lyrics_fetched_with_duration = false;
+            let mut lyrics_retry_at: Option<Instant> = None;
+            let mut lyrics_retries = 0u8;
             let mut current_lyrics = TrackLyrics::default();
+            let mut last_active_media: Option<MediaState> = None;
+            let mut media_inactive_since: Option<Instant> = None;
 
             let init_key = weather_source.cache_key();
             if init_key.is_empty() {
@@ -300,7 +310,26 @@ impl SystemWorker {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
 
-                let media = media_ctrl.poll();
+                let raw_media = media_ctrl.poll();
+                // Debounce brief SMTC session/property dropouts (~550 ms) so mid-song glitches
+                // don't wipe cached lyrics or flicker the Lyrics button away.
+                let media = if raw_media.active {
+                    media_inactive_since = None;
+                    last_active_media = Some(raw_media.clone());
+                    raw_media
+                } else if let Some(ref held) = last_active_media {
+                    let since = media_inactive_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_millis(550) {
+                        held.clone()
+                    } else {
+                        last_active_media = None;
+                        media_inactive_since = None;
+                        raw_media
+                    }
+                } else {
+                    media_inactive_since = None;
+                    raw_media
+                };
                 let do_slow = force_refresh
                     || (last_slow_poll.elapsed() >= Duration::from_millis(1800)
                         && (is_ui_open || last_slow_poll.elapsed() >= Duration::from_secs(5)));
@@ -424,30 +453,99 @@ impl SystemWorker {
                 // Collect background lyrics fetch result and trigger lookup when track changes
                 let mut lyrics_updated = false;
                 if let Ok(mut slot) = lyrics_slot.lock() {
-                    if let Some((gen, key, cache_key, has_dur, lines)) = slot.take() {
-                        let shared_lines = Arc::new(lines);
-                        if has_dur {
-                            if lyrics_cache.len() >= 64 {
-                                lyrics_cache.clear();
+                    if let Some((gen, key, cache_key, has_dur, outcome)) = slot.take() {
+                        let is_current =
+                            gen == lyrics_gen.load(Ordering::SeqCst) && key == last_lyrics_key;
+                        match outcome {
+                            LyricsFetchOutcome::Found(lines) => {
+                                let shared_lines = Arc::new(lines);
+                                if has_dur && !shared_lines.is_empty() {
+                                    if lyrics_cache.len() >= 64 {
+                                        lyrics_cache.clear();
+                                    }
+                                    lyrics_cache.insert(
+                                        cache_key,
+                                        LyricsCacheEntry {
+                                            lines: Arc::clone(&shared_lines),
+                                            cached_at: Instant::now(),
+                                        },
+                                    );
+                                }
+                                if is_current {
+                                    lyrics_retry_at = None;
+                                    lyrics_retries = 0;
+                                    current_lyrics = TrackLyrics {
+                                        track_key: key,
+                                        loading: false,
+                                        lines: shared_lines,
+                                    };
+                                    lyrics_updated = true;
+                                }
                             }
-                            lyrics_cache.insert(cache_key, Arc::clone(&shared_lines));
-                        }
-                        if gen == lyrics_gen.load(Ordering::SeqCst) && key == last_lyrics_key {
-                            current_lyrics = TrackLyrics {
-                                track_key: key,
-                                loading: false,
-                                lines: shared_lines,
-                            };
-                            lyrics_updated = true;
+                            LyricsFetchOutcome::NotFound => {
+                                if has_dur {
+                                    if lyrics_cache.len() >= 64 {
+                                        lyrics_cache.clear();
+                                    }
+                                    lyrics_cache.insert(
+                                        cache_key,
+                                        LyricsCacheEntry {
+                                            lines: Arc::new(Vec::new()),
+                                            cached_at: Instant::now(),
+                                        },
+                                    );
+                                }
+                                if is_current {
+                                    lyrics_retry_at = None;
+                                    if current_lyrics.track_key != key
+                                        || current_lyrics.lines.is_empty()
+                                    {
+                                        current_lyrics = TrackLyrics {
+                                            track_key: key,
+                                            loading: false,
+                                            lines: Arc::new(Vec::new()),
+                                        };
+                                    } else {
+                                        current_lyrics.loading = false;
+                                    }
+                                    lyrics_updated = true;
+                                }
+                            }
+                            LyricsFetchOutcome::TransientError => {
+                                // Never cache transient network/rate-limit errors; retry with backoff
+                                if is_current {
+                                    if lyrics_retries < 2 {
+                                        let delay = if lyrics_retries == 0 { 3 } else { 8 };
+                                        lyrics_retry_at =
+                                            Some(Instant::now() + Duration::from_secs(delay));
+                                        lyrics_retries += 1;
+                                    } else {
+                                        lyrics_retry_at = None;
+                                    }
+                                    if current_lyrics.track_key != key
+                                        || current_lyrics.lines.is_empty()
+                                    {
+                                        current_lyrics = TrackLyrics {
+                                            track_key: key,
+                                            loading: lyrics_retry_at.is_some(),
+                                            lines: Arc::new(Vec::new()),
+                                        };
+                                    } else {
+                                        current_lyrics.loading = false;
+                                    }
+                                    lyrics_updated = true;
+                                }
+                            }
                         }
                     }
                 }
                 if !media.active {
                     if !last_lyrics_key.is_empty() || !current_lyrics.lines.is_empty() {
                         last_lyrics_key.clear();
-                        lyrics_wait_ticks = 0;
                         lyrics_fetched = false;
                         lyrics_fetched_with_duration = false;
+                        lyrics_retry_at = None;
+                        lyrics_retries = 0;
                         current_lyrics = TrackLyrics::default();
                         lyrics_gen.fetch_add(1, Ordering::SeqCst);
                         lyrics_updated = true;
@@ -455,9 +553,11 @@ impl SystemWorker {
                 } else {
                     if media.art_key != last_lyrics_key {
                         last_lyrics_key = media.art_key.clone();
-                        lyrics_wait_ticks = 0;
+                        lyrics_track_seen_at = Instant::now();
                         lyrics_fetched = false;
                         lyrics_fetched_with_duration = false;
+                        lyrics_retry_at = None;
+                        lyrics_retries = 0;
                         lyrics_gen.fetch_add(1, Ordering::SeqCst);
                         current_lyrics = TrackLyrics {
                             track_key: last_lyrics_key.clone(),
@@ -469,9 +569,9 @@ impl SystemWorker {
 
                     let has_dur = media.duration_secs > 5.0;
                     let should_fetch = if !lyrics_fetched {
-                        // Wait briefly if SMTC hasn't populated track duration yet so LRCLIB matches exact version
-                        if !has_dur && lyrics_wait_ticks < 18 {
-                            lyrics_wait_ticks += 1;
+                        // Wait briefly (wall-clock) if SMTC hasn't populated track duration yet
+                        if !has_dur && lyrics_track_seen_at.elapsed() < Duration::from_millis(1200)
+                        {
                             false
                         } else {
                             lyrics_fetched = true;
@@ -481,6 +581,11 @@ impl SystemWorker {
                     } else if !lyrics_fetched_with_duration && has_dur {
                         // Re-query once duration arrives if initial lookup ran without duration
                         lyrics_fetched_with_duration = true;
+                        lyrics_retry_at = None;
+                        lyrics_retries = 0;
+                        true
+                    } else if lyrics_retry_at.is_some_and(|t| Instant::now() >= t) {
+                        lyrics_retry_at = None;
                         true
                     } else {
                         false
@@ -495,18 +600,28 @@ impl SystemWorker {
                             media.duration_secs,
                         );
                         let cache_hit = if has_dur {
-                            lyrics_cache.get(&cache_key).cloned()
+                            lyrics_cache.get(&cache_key).and_then(|entry| {
+                                if !entry.lines.is_empty()
+                                    || entry.cached_at.elapsed() < Duration::from_secs(90)
+                                {
+                                    Some(Arc::clone(&entry.lines))
+                                } else {
+                                    None
+                                }
+                            })
                         } else {
                             None
                         };
 
                         if let Some(cached) = cache_hit {
-                            current_lyrics = TrackLyrics {
-                                track_key: last_lyrics_key.clone(),
-                                loading: false,
-                                lines: cached,
-                            };
-                            lyrics_updated = true;
+                            if !cached.is_empty() || current_lyrics.lines.is_empty() {
+                                current_lyrics = TrackLyrics {
+                                    track_key: last_lyrics_key.clone(),
+                                    loading: false,
+                                    lines: cached,
+                                };
+                                lyrics_updated = true;
+                            }
                         } else {
                             if current_lyrics.lines.is_empty() {
                                 current_lyrics = TrackLyrics {
@@ -523,13 +638,15 @@ impl SystemWorker {
                             let title_c = media.title.clone();
                             let artist_c = media.artist.clone();
                             let album_c = media.album.clone();
+                            let app_c = media.app_id.clone();
                             let dur_c = media.duration_secs;
                             thread::spawn(move || {
-                                let lines =
-                                    fetch_synced_lyrics(&title_c, &artist_c, &album_c, dur_c);
+                                let outcome = fetch_synced_lyrics_outcome(
+                                    &title_c, &artist_c, &album_c, dur_c, &app_c,
+                                );
                                 if gen_c.load(Ordering::SeqCst) == gen {
                                     if let Ok(mut g) = slot_c.lock() {
-                                        *g = Some((gen, key_c, cache_key, has_dur, lines));
+                                        *g = Some((gen, key_c, cache_key, has_dur, outcome));
                                     }
                                     let _ = tx_c.send(SystemCommand::MediaWake);
                                 }

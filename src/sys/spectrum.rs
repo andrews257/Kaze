@@ -186,12 +186,12 @@ unsafe fn capture_session(shared: &AudioSpectrum, analyzer: &mut SpectrumAnalyze
     };
     let parsed_fmt = parse_mix_format(fmt_ptr);
     let init_res = parsed_fmt.and_then(|mix| {
-        // 40ms shared-mode loopback buffer
+        // 50ms shared-mode loopback buffer to pair cleanly with ~20ms polling
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
-                400_000,
+                500_000,
                 0,
                 fmt_ptr,
                 None,
@@ -221,7 +221,7 @@ unsafe fn capture_session(shared: &AudioSpectrum, analyzer: &mut SpectrumAnalyze
             return true;
         }
 
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(20));
 
         let mut got_audio = false;
         loop {
@@ -263,7 +263,7 @@ unsafe fn capture_session(shared: &AudioSpectrum, analyzer: &mut SpectrumAnalyze
         let (bands, kick) = analyzer.compute(got_audio);
         shared.store(true, bands, kick);
 
-        if last_dev_check.elapsed() >= Duration::from_millis(900) {
+        if last_dev_check.elapsed() >= Duration::from_millis(2000) {
             last_dev_check = Instant::now();
             if default_render_id(&enumerator) != active_dev_id {
                 let _ = client.Stop();

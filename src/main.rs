@@ -12,6 +12,7 @@ use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, TabId};
 use crate::sys::fullscreen::{
     is_cursor_in_top_trigger, is_fullscreen_app_active, primary_monitor_rect,
 };
+use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::shelf::{
     start_ole_drag_out, AthenaDropTarget, WM_SHELF_DRAG_LEAVE, WM_SHELF_DRAG_OVER,
     WM_SHELF_DROPPED,
@@ -74,6 +75,7 @@ struct Runtime {
     monitor_rect: RECT,
     presented_this_frame: bool,
     anim_timer_active: bool,
+    ambient_timer_active: bool,
     mouse_tracking: bool,
     prev_lbutton_down: bool,
     window_visible: bool,
@@ -140,12 +142,11 @@ fn main() {
 
         let mut msg = MSG::default();
         loop {
-            let should_drive = RUNTIME.with(|cell| {
-                cell.borrow().as_ref().is_some_and(|rt| {
-                    rt.window_visible
-                        && (rt.state.is_animating()
-                            || rt.state.live.media.playing
-                            || rt.state.dirty)
+            let (should_drive, want_ambient) = RUNTIME.with(|cell| {
+                cell.borrow().as_ref().map_or((false, false), |rt| {
+                    let drive = rt.window_visible && (rt.state.is_animating() || rt.state.dirty);
+                    let ambient = !drive && needs_ambient_playback_pacing(rt);
+                    (drive, ambient)
                 })
             });
 
@@ -153,6 +154,7 @@ fn main() {
                 RUNTIME.with(|cell| {
                     if let Some(rt) = cell.borrow_mut().as_mut() {
                         rt.presented_this_frame = false;
+                        set_ambient_timer(rt, false);
                     }
                 });
                 let mut quit = false;
@@ -176,6 +178,11 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(8));
                 }
             } else {
+                RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow_mut().as_mut() {
+                        set_ambient_timer(rt, want_ambient);
+                    }
+                });
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }
@@ -205,6 +212,7 @@ unsafe extern "system" fn wnd_proc(
             let init_weather = WeatherSource::from_config(&cfg);
             let init_clip = cfg.clipboard_enabled;
             let mut state = AppState::new(cfg);
+            state.lyric_offsets = LyricOffsetStore::load_default();
             state.spectrum = AudioSpectrum::spawn();
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let dpi_scale = dpi / 96.0;
@@ -252,6 +260,7 @@ unsafe extern "system" fn wnd_proc(
                     monitor_rect: mon,
                     presented_this_frame: false,
                     anim_timer_active: false,
+                    ambient_timer_active: false,
                     mouse_tracking: false,
                     prev_lbutton_down: false,
                     window_visible,
@@ -287,6 +296,8 @@ unsafe extern "system" fn wnd_proc(
                 let prev_media_active = rt.state.live.media.active;
                 let prev_media_playing = rt.state.live.media.playing;
                 let prev_art_key = rt.state.live.media.art_key.clone();
+                let prev_dur_bucket =
+                    LyricOffsetStore::duration_bucket(rt.state.live.media.duration_secs);
                 let prev_has_lyrics = rt.state.has_synced_lyrics();
                 let prev_lyrics_sticky = rt.state.is_lyrics_sticky();
                 let prev_should_hide = rt.state.should_hide();
@@ -308,13 +319,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 rt.state
                     .sync_media_clock(&prev_art_key, prev_media_playing);
+                rt.state
+                    .sync_lyric_offset(&prev_art_key, prev_dur_bucket);
                 if rt.state.live.media.art_key != prev_art_key {
-                    rt.state.lyric_offset_secs = rt
-                        .state
-                        .lyric_offsets
-                        .get(&rt.state.live.media.art_key)
-                        .copied()
-                        .unwrap_or(0.0);
                     rt.state.active_lyric_idx = None;
                     rt.state.lyric_scroll_pos = -1.0;
                     rt.state.lyric_display_width = 160.0;
@@ -884,7 +891,7 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
         .store(rt.state.expanded || rt.state.peeking, Ordering::Relaxed);
     rt.state
         .spectrum
-        .set_capture_enabled(rt.window_visible && rt.state.live.media.playing);
+        .set_capture_enabled(needs_ambient_playback_pacing(rt));
     rt.worker.stats_active.store(
         rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Stats,
         Ordering::Relaxed,
@@ -899,6 +906,28 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
     );
 }
 
+fn needs_ambient_playback_pacing(rt: &Runtime) -> bool {
+    rt.window_visible
+        && rt.state.live.media.playing
+        && (!rt.state.expanded
+            || (!rt.state.settings_open
+                && matches!(rt.state.active_tab, TabId::Controls | TabId::Lyrics)))
+}
+
+unsafe fn set_ambient_timer(rt: &mut Runtime, enabled: bool) {
+    if enabled && !rt.ambient_timer_active {
+        if !rt.anim_timer_active {
+            rt.state.reset_anim_clock();
+            rt.anim_timer_active = true;
+        }
+        let _ = SetTimer(rt.hwnd, TIMER_ANIM, 33, None);
+        rt.ambient_timer_active = true;
+    } else if !enabled && rt.ambient_timer_active {
+        let _ = KillTimer(rt.hwnd, TIMER_ANIM);
+        rt.ambient_timer_active = false;
+    }
+}
+
 unsafe fn ensure_anim_timer(rt: &mut Runtime) {
     if !rt.anim_timer_active {
         rt.state.reset_anim_clock();
@@ -907,7 +936,7 @@ unsafe fn ensure_anim_timer(rt: &mut Runtime) {
 }
 
 unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
-    let keep_wave = rt.window_visible && rt.state.live.media.playing;
+    let keep_wave = needs_ambient_playback_pacing(rt);
     if !rt.state.is_animating() && !keep_wave && !rt.state.dirty && rt.anim_timer_active {
         rt.anim_timer_active = false;
     }
@@ -1460,14 +1489,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::NudgeLyrics(dir) => {
-            rt.state.lyric_offset_secs =
-                (rt.state.lyric_offset_secs + dir as f64 * 0.5).clamp(-10.0, 10.0);
-            if !rt.state.live.media.art_key.is_empty() {
-                rt.state.lyric_offsets.insert(
-                    rt.state.live.media.art_key.clone(),
-                    rt.state.lyric_offset_secs,
-                );
-            }
+            rt.state.nudge_lyric_offset(dir);
             rt.state.active_lyric_idx = None;
             rt.state.spring_lyric.set(0.0);
             rt.state.dirty = true;

@@ -435,24 +435,49 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) enum HttpGetOutcome {
+    Ok(String),
+    NotFound,
+    TransientError,
+}
+
 /// Fetches a UTF-8 response body exclusively over HTTPS (`https://`) using Windows WinINet.
 /// Any non-HTTPS URL is rejected before opening a network handle.
 pub(crate) fn https_get_string(url: &str) -> Option<String> {
+    match https_get_outcome(url) {
+        HttpGetOutcome::Ok(body) => Some(body),
+        HttpGetOutcome::NotFound | HttpGetOutcome::TransientError => None,
+    }
+}
+
+/// Fetches a UTF-8 response body over HTTPS while distinguishing 404/non-2xx misses from
+/// network/timeout/rate-limit (`429`/`5xx`) transient failures.
+pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
     if !url.starts_with("https://") {
-        return None;
+        return HttpGetOutcome::NotFound;
     }
     let wide_url: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let hmod = LoadLibraryW(w!("wininet.dll")).ok()?;
+        let Ok(hmod) = LoadLibraryW(w!("wininet.dll")) else {
+            return HttpGetOutcome::TransientError;
+        };
         let res = (|| {
-            let internet_open: InternetOpenWFn =
-                std::mem::transmute(GetProcAddress(hmod, s!("InternetOpenW"))?);
-            let internet_open_url: InternetOpenUrlWFn =
-                std::mem::transmute(GetProcAddress(hmod, s!("InternetOpenUrlW"))?);
-            let internet_read: InternetReadFileFn =
-                std::mem::transmute(GetProcAddress(hmod, s!("InternetReadFile"))?);
-            let internet_close: InternetCloseHandleFn =
-                std::mem::transmute(GetProcAddress(hmod, s!("InternetCloseHandle"))?);
+            let Some(p_open) = GetProcAddress(hmod, s!("InternetOpenW")) else {
+                return HttpGetOutcome::TransientError;
+            };
+            let Some(p_open_url) = GetProcAddress(hmod, s!("InternetOpenUrlW")) else {
+                return HttpGetOutcome::TransientError;
+            };
+            let Some(p_read) = GetProcAddress(hmod, s!("InternetReadFile")) else {
+                return HttpGetOutcome::TransientError;
+            };
+            let Some(p_close) = GetProcAddress(hmod, s!("InternetCloseHandle")) else {
+                return HttpGetOutcome::TransientError;
+            };
+            let internet_open: InternetOpenWFn = std::mem::transmute(p_open);
+            let internet_open_url: InternetOpenUrlWFn = std::mem::transmute(p_open_url);
+            let internet_read: InternetReadFileFn = std::mem::transmute(p_read);
+            let internet_close: InternetCloseHandleFn = std::mem::transmute(p_close);
             let internet_set_option: Option<InternetSetOptionWFn> = GetProcAddress(hmod, s!("InternetSetOptionW"))
                 .map(|p| std::mem::transmute(p));
             let http_query_info: Option<HttpQueryInfoWFn> =
@@ -460,7 +485,7 @@ pub(crate) fn https_get_string(url: &str) -> Option<String> {
 
             let h_net = internet_open(w!("Athena/0.1 (Windows)"), 0, PCWSTR::null(), PCWSTR::null(), 0);
             if h_net.is_null() {
-                return None;
+                return HttpGetOutcome::TransientError;
             }
             if let Some(set_opt) = internet_set_option {
                 let connect_ms: u32 = 5000;
@@ -483,7 +508,7 @@ pub(crate) fn https_get_string(url: &str) -> Option<String> {
             let h_url = internet_open_url(h_net, PCWSTR(wide_url.as_ptr()), PCWSTR::null(), 0, flags, 0);
             if h_url.is_null() {
                 let _ = internet_close(h_net);
-                return None;
+                return HttpGetOutcome::TransientError;
             }
 
             if let Some(query_info) = http_query_info {
@@ -501,16 +526,25 @@ pub(crate) fn https_get_string(url: &str) -> Option<String> {
                 {
                     let _ = internet_close(h_url);
                     let _ = internet_close(h_net);
-                    return None;
+                    return if status == 408 || status == 429 || status >= 500 {
+                        HttpGetOutcome::TransientError
+                    } else {
+                        HttpGetOutcome::NotFound
+                    };
                 }
             }
 
             let mut out = Vec::with_capacity(8192);
             let mut buf = [0u8; 4096];
+            let mut read_ok = true;
             loop {
                 let mut read = 0u32;
                 let ok = internet_read(h_url, buf.as_mut_ptr(), buf.len() as u32, &mut read).as_bool();
-                if !ok || read == 0 {
+                if !ok {
+                    read_ok = false;
+                    break;
+                }
+                if read == 0 {
                     break;
                 }
                 out.extend_from_slice(&buf[..read as usize]);
@@ -520,7 +554,13 @@ pub(crate) fn https_get_string(url: &str) -> Option<String> {
             }
             let _ = internet_close(h_url);
             let _ = internet_close(h_net);
-            String::from_utf8(out).ok()
+            if !read_ok && out.is_empty() {
+                return HttpGetOutcome::TransientError;
+            }
+            match String::from_utf8(out) {
+                Ok(s) => HttpGetOutcome::Ok(s),
+                Err(_) => HttpGetOutcome::NotFound,
+            }
         })();
         let _ = FreeLibrary(hmod);
         res
