@@ -92,6 +92,50 @@ pub fn draw_settings_view(
         TextAlign::LeftCenter,
     )?;
 
+    // Launch on Windows startup toggle
+    let startup_card = RectF::new(left_x, y + 40.0, left_w, 36.0);
+    let startup_on = state.config.launch_on_startup;
+    state.hit_regions.push(HitRegion {
+        rect: startup_card,
+        action: HitAction::ToggleLaunchOnStartup,
+    });
+    renderer.draw_interactive_card(
+        state,
+        startup_card,
+        10.0,
+        startup_on,
+        HitAction::ToggleLaunchOnStartup,
+        tokens,
+    )?;
+    renderer.draw_text(
+        "Launch on Windows startup",
+        &renderer.font_small,
+        RectF::new(
+            startup_card.x + 12.0,
+            startup_card.y,
+            startup_card.w - 64.0,
+            startup_card.h,
+        ),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        if startup_on { "On" } else { "Off" },
+        &renderer.font_label,
+        RectF::new(
+            startup_card.x + startup_card.w - 54.0,
+            startup_card.y,
+            42.0,
+            startup_card.h,
+        ),
+        if startup_on {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        },
+        TextAlign::RightCenter,
+    )?;
+
     // --- Right Column: Posture, Glass Frost Slider & Accent Personality ---
     renderer.draw_text(
         "Posture & Frosted Glass",

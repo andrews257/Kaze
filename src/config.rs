@@ -101,6 +101,8 @@ pub struct AppConfig {
     pub accent: RgbColor,
     /// Horizontal width of the top-edge hover zone (in DIPs) when hidden.
     pub hover_trigger_width: f32,
+    /// Whether Athena launches automatically when the user signs in to Windows.
+    pub launch_on_startup: bool,
 }
 
 impl Default for AppConfig {
@@ -111,6 +113,7 @@ impl Default for AppConfig {
             glass_frost: 0.28,
             accent: ACCENT_PRESETS[0].1,
             hover_trigger_width: 340.0,
+            launch_on_startup: true,
         }
     }
 }

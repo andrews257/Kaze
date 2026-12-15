@@ -17,9 +17,10 @@ use crate::sys::shelf::{
     WM_SHELF_DROPPED,
 };
 use crate::sys::spectrum::AudioSpectrum;
+use crate::sys::startup::sync_startup_registration;
 use crate::sys::tray::{
-    TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE,
-    CMD_VIS_SMART, WM_TRAY_ICON,
+    TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
+    CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
 use crate::sys::worker::{SystemCommand, SystemWorker, WM_SYSTEM_UPDATE};
 use std::cell::RefCell;
@@ -192,6 +193,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CREATE => {
             let cfg = AppConfig::load();
+            sync_startup_registration(cfg.launch_on_startup);
             let mut state = AppState::new(cfg);
             state.spectrum = AudioSpectrum::spawn();
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -757,9 +759,11 @@ unsafe extern "system" fn wnd_proc(
                 let cmd = RUNTIME.with(|cell| {
                     let borrow = cell.borrow();
                     let rt = borrow.as_ref()?;
-                    rt.tray
-                        .as_ref()?
-                        .show_context_menu(rt.state.config.visibility_mode, rt.state.expanded)
+                    rt.tray.as_ref()?.show_context_menu(
+                        rt.state.config.visibility_mode,
+                        rt.state.expanded,
+                        rt.state.config.launch_on_startup,
+                    )
                 });
                 if let Some(cmd) = cmd {
                     handle_tray_command(cmd);
@@ -1112,6 +1116,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.save();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
+        }
+        HitAction::ToggleLaunchOnStartup => {
+            toggle_launch_on_startup(rt);
         }
         HitAction::FrostSlider => {
             rt.state.active_drag = Some(ActiveDrag::Frost);
@@ -1527,6 +1534,17 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
     }
 }
 
+unsafe fn toggle_launch_on_startup(rt: &mut Runtime) {
+    let next = !rt.state.config.launch_on_startup;
+    if sync_startup_registration(next) {
+        rt.state.config.launch_on_startup = next;
+        rt.state.config.save();
+    }
+    rt.state.dirty = true;
+    ensure_anim_timer(rt);
+    present_now(rt);
+}
+
 unsafe fn handle_tray_command(cmd: u32) {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -1563,6 +1581,9 @@ unsafe fn handle_tray_command(cmd: u32) {
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
                 present_now(rt);
+            }
+            CMD_TOGGLE_STARTUP => {
+                toggle_launch_on_startup(rt);
             }
             CMD_QUIT => {
                 let _ = DestroyWindow(rt.hwnd);

@@ -18,6 +18,7 @@ pub const CMD_OPEN_SETTINGS: u32 = 1002;
 pub const CMD_VIS_SMART: u32 = 1003;
 pub const CMD_VIS_ALWAYS: u32 = 1004;
 pub const CMD_VIS_AUTOHIDE: u32 = 1005;
+pub const CMD_TOGGLE_STARTUP: u32 = 1006;
 pub const CMD_QUIT: u32 = 1099;
 
 pub struct TrayIcon {
@@ -47,7 +48,12 @@ impl TrayIcon {
         Self { hwnd, hicon, added }
     }
 
-    pub fn show_context_menu(&self, current_mode: VisibilityMode, expanded: bool) -> Option<u32> {
+    pub fn show_context_menu(
+        &self,
+        current_mode: VisibilityMode,
+        expanded: bool,
+        launch_on_startup: bool,
+    ) -> Option<u32> {
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return None;
@@ -92,6 +98,15 @@ impl TrayIcon {
                 CMD_VIS_AUTOHIDE,
                 "Auto-hide (top-edge hover)\0",
                 current_mode == VisibilityMode::AutoHideTopHover,
+            );
+
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            append_check_item(
+                hmenu,
+                CMD_TOGGLE_STARTUP,
+                "Launch on Windows startup\0",
+                launch_on_startup,
             );
 
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());

@@ -220,6 +220,7 @@ pub enum HitAction {
     Collapse,
     SetVisibility(VisibilityMode),
     SetPosture(Posture),
+    ToggleLaunchOnStartup,
     FrostSlider,
     SelectAccent(RgbColor),
     OpenCustomHexPrompt,
