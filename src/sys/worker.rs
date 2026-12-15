@@ -235,7 +235,7 @@ impl SystemWorker {
             let mut last_power = PowerStatusInfo::default();
             let mut last_stats = StatsSnapshot::default();
             let mut last_media_key = String::new();
-            let mut last_had_art = false;
+            let mut last_art_rev = 0u64;
             let mut last_playing = false;
             let mut last_active = false;
             let mut last_vol = -1.0f32;
@@ -684,7 +684,6 @@ impl SystemWorker {
                     }
                 }
 
-                let has_art = media.art.is_some();
                 let pos_sec = media.position_secs.floor() as i64;
                 let changed = force_refresh
                     || media_wake
@@ -700,7 +699,7 @@ impl SystemWorker {
                     || media.active != last_active
                     || media.playing != last_playing
                     || media.art_key != last_media_key
-                    || has_art != last_had_art
+                    || media.art_rev != last_art_rev
                     || pos_sec != last_pos_sec
                     || (media.playback_rate - last_playback_rate).abs() > 0.001
                     || media.timeline_updated_ticks != last_timeline_ticks
@@ -716,7 +715,7 @@ impl SystemWorker {
                 last_active = media.active;
                 last_playing = media.playing;
                 last_media_key = media.art_key.clone();
-                last_had_art = has_art;
+                last_art_rev = media.art_rev;
                 last_pos_sec = pos_sec;
                 last_playback_rate = media.playback_rate;
                 last_timeline_ticks = media.timeline_updated_ticks;

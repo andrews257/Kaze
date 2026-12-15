@@ -297,6 +297,7 @@ unsafe extern "system" fn wnd_proc(
                 let prev_media_active = rt.state.live.media.active;
                 let prev_media_playing = rt.state.live.media.playing;
                 let prev_art_key = rt.state.live.media.art_key.clone();
+                let prev_art_rev = rt.state.live.media.art_rev;
                 let prev_wp_accent = rt.state.live.active_wallpaper_accent;
                 let prev_dur_bucket =
                     LyricOffsetStore::duration_bucket(rt.state.live.media.duration_secs);
@@ -355,6 +356,7 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.live.media.active != prev_media_active
                     || rt.state.live.media.playing != prev_media_playing
                     || rt.state.live.media.art_key != prev_art_key
+                    || rt.state.live.media.art_rev != prev_art_rev
                     || rt.state.live.active_wallpaper_accent != prev_wp_accent
                     || rt.state.has_synced_lyrics() != prev_has_lyrics
                     || rt.state.is_lyrics_sticky() != prev_lyrics_sticky

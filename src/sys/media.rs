@@ -1,5 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
@@ -34,6 +37,7 @@ pub struct MediaState {
     pub album: String,
     pub app_id: String,
     pub art_key: String,
+    pub art_rev: u64,
     pub art: Option<Arc<DecodedThumb>>,
     pub position_secs: f64,
     pub duration_secs: f64,
@@ -52,6 +56,7 @@ impl Default for MediaState {
             album: String::new(),
             app_id: String::new(),
             art_key: String::new(),
+            art_rev: 0,
             art: None,
             position_secs: 0.0,
             duration_secs: 0.0,
@@ -72,7 +77,11 @@ struct SessionEvents {
 }
 
 impl SessionEvents {
-    fn attach(session: GlobalSystemMediaTransportControlsSession, wake: &WakeCallback) -> Self {
+    fn attach(
+        session: GlobalSystemMediaTransportControlsSession,
+        wake: &WakeCallback,
+        media_props_dirty: &Arc<AtomicBool>,
+    ) -> Self {
         let w1 = Arc::clone(wake);
         let timeline_token = session
             .TimelinePropertiesChanged(&TypedEventHandler::<
@@ -96,11 +105,13 @@ impl SessionEvents {
             .ok();
 
         let w3 = Arc::clone(wake);
+        let dirty3 = Arc::clone(media_props_dirty);
         let media_token = session
             .MediaPropertiesChanged(&TypedEventHandler::<
                 GlobalSystemMediaTransportControlsSession,
                 MediaPropertiesChangedEventArgs,
             >::new(move |_, _| {
+                dirty3.store(true, Ordering::Relaxed);
                 w3();
                 Ok(())
             }))
@@ -129,14 +140,163 @@ impl Drop for SessionEvents {
     }
 }
 
+struct ArtCache {
+    last_art_key: String,
+    last_album: String,
+    prev_album: String,
+    prev_track_art_hash: Option<u64>,
+    cached_art: Option<Arc<DecodedThumb>>,
+    cached_art_hash: Option<u64>,
+    art_rev: u64,
+    art_key_changed_at: Instant,
+    last_probe_at: Option<Instant>,
+    cleared_at: Option<Instant>,
+}
+
+impl ArtCache {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_art_key: String::new(),
+            last_album: String::new(),
+            prev_album: String::new(),
+            prev_track_art_hash: None,
+            cached_art: None,
+            cached_art_hash: None,
+            art_rev: 0,
+            art_key_changed_at: now,
+            last_probe_at: None,
+            cleared_at: None,
+        }
+    }
+
+    fn clear(&mut self, now: Instant) {
+        if !self.last_art_key.is_empty() {
+            if let Some(h) = self.cached_art_hash.take() {
+                self.prev_track_art_hash = Some(h);
+            }
+            self.prev_album = std::mem::take(&mut self.last_album);
+            self.cleared_at = Some(now);
+        } else if self
+            .cleared_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
+        {
+            self.prev_track_art_hash = None;
+            self.prev_album.clear();
+        }
+        if self.cached_art.take().is_some() {
+            self.art_rev = self.art_rev.wrapping_add(1);
+        }
+        self.cached_art_hash = None;
+        self.last_art_key.clear();
+        self.last_album.clear();
+        self.last_probe_at = None;
+    }
+
+    fn same_album(&self) -> bool {
+        !self.last_album.is_empty()
+            && !self.prev_album.is_empty()
+            && self.last_album.eq_ignore_ascii_case(&self.prev_album)
+    }
+
+    fn on_track(&mut self, art_key: &str, album: &str, now: Instant) -> bool {
+        if art_key != self.last_art_key {
+            if !self.last_album.is_empty() {
+                self.prev_album = std::mem::take(&mut self.last_album);
+            }
+            self.cleared_at = None;
+            self.last_album = album.to_string();
+            self.last_art_key = art_key.to_string();
+            if let Some(h) = self.cached_art_hash.take() {
+                self.prev_track_art_hash = Some(h);
+            }
+            if self.cached_art.take().is_some() {
+                self.art_rev = self.art_rev.wrapping_add(1);
+            }
+            self.art_key_changed_at = now;
+            self.last_probe_at = None;
+            true
+        } else {
+            if self.last_album.is_empty() && !album.is_empty() {
+                self.last_album = album.to_string();
+            }
+            false
+        }
+    }
+
+    fn should_probe(&self, props_dirty: bool, now: Instant) -> bool {
+        if props_dirty || self.last_probe_at.is_none() {
+            return true;
+        }
+        let since_change = now.saturating_duration_since(self.art_key_changed_at);
+        let since_probe = now.saturating_duration_since(self.last_probe_at.unwrap());
+        if self.cached_art.is_none() {
+            if since_change < Duration::from_secs(3) {
+                since_probe >= Duration::from_millis(250)
+            } else {
+                since_probe >= Duration::from_millis(1500)
+            }
+        } else if since_change < Duration::from_secs(4) {
+            if self.cached_art_hash == self.prev_track_art_hash && !self.same_album() {
+                since_probe >= Duration::from_millis(300)
+            } else {
+                since_probe >= Duration::from_millis(450)
+            }
+        } else {
+            false
+        }
+    }
+
+    fn apply_bytes<F>(&mut self, bytes: Option<&[u8]>, now: Instant, decode: F)
+    where
+        F: FnOnce(&[u8]) -> Option<DecodedThumb>,
+    {
+        self.last_probe_at = Some(now);
+        let Some(bytes) = bytes else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        let new_hash = hash_bytes(bytes);
+        if Some(new_hash) == self.cached_art_hash {
+            return;
+        }
+
+        // Apple Music often updates Title/Artist slightly before swapping SMTC Thumbnail.
+        // If the first stream on a new track matches the previous track's artwork on a different
+        // album, hold briefly instead of locking in the previous song's cover.
+        let since_change = now.saturating_duration_since(self.art_key_changed_at);
+        if self.cached_art.is_none()
+            && Some(new_hash) == self.prev_track_art_hash
+            && !self.same_album()
+            && since_change < Duration::from_millis(1500)
+        {
+            return;
+        }
+
+        let Some(decoded) = decode(bytes) else {
+            return;
+        };
+        self.cached_art = Some(Arc::new(decoded));
+        self.cached_art_hash = Some(new_hash);
+        self.art_rev = self.art_rev.wrapping_add(1);
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 pub struct MediaController {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
     manager_session_token: Option<EventRegistrationToken>,
     session_events: Option<SessionEvents>,
     wake_cb: Option<WakeCallback>,
-    last_art_key: String,
-    cached_art: Option<Arc<DecodedThumb>>,
-    art_retry_count: u8,
+    media_props_dirty: Arc<AtomicBool>,
+    art_cache: ArtCache,
 }
 
 impl Drop for MediaController {
@@ -155,9 +315,8 @@ impl MediaController {
             manager_session_token: None,
             session_events: None,
             wake_cb,
-            last_art_key: String::new(),
-            cached_art: None,
-            art_retry_count: 0,
+            media_props_dirty: Arc::new(AtomicBool::new(true)),
+            art_cache: ArtCache::new(Instant::now()),
         };
         let _ = ctrl.ensure_manager();
         ctrl
@@ -193,7 +352,12 @@ impl MediaController {
             .as_ref()
             .is_some_and(|se| se.session.as_raw() == session.as_raw());
         if !same {
-            self.session_events = Some(SessionEvents::attach(session.clone(), wake));
+            self.media_props_dirty.store(true, Ordering::Relaxed);
+            self.session_events = Some(SessionEvents::attach(
+                session.clone(),
+                wake,
+                &self.media_props_dirty,
+            ));
         }
     }
 
@@ -292,22 +456,21 @@ impl MediaController {
         }
 
         let art_key = format!("{}|{}|{}", title, artist, app_id);
-        if art_key != self.last_art_key {
-            self.last_art_key = art_key.clone();
-            self.cached_art = None;
-            self.art_retry_count = 0;
-        }
+        let now = Instant::now();
+        let track_changed = self.art_cache.on_track(&art_key, &album, now);
+        let props_dirty = self.media_props_dirty.swap(false, Ordering::Relaxed) || track_changed;
 
-        // Apple Music & Spotify often populate Title slightly before Thumbnail is ready;
-        // retry decoding if cached_art is still None. (`sampled_at` was captured before this
-        // so any decode duration on track change is compensated automatically.)
-        if self.cached_art.is_none() && self.art_retry_count < 20 {
-            self.art_retry_count += 1;
-            self.cached_art = props
+        // Apple Music & Spotify often populate Title slightly before Thumbnail is ready, or fire
+        // a follow-up MediaPropertiesChanged once the real artwork replaces the previous track's
+        // thumbnail. Re-check on MediaPropertiesChanged and during the post-change settle window
+        // (and keep probing slowly if art is still missing) while skipping WIC decode via byte hash.
+        if self.art_cache.should_probe(props_dirty, now) {
+            let bytes = props
                 .Thumbnail()
                 .ok()
-                .and_then(|t| decode_thumbnail(&t))
-                .map(Arc::new);
+                .and_then(|t| read_thumbnail_bytes(&t));
+            self.art_cache
+                .apply_bytes(bytes.as_deref(), now, decode_thumbnail_bytes);
         }
 
         MediaState {
@@ -318,7 +481,8 @@ impl MediaController {
             album,
             app_id,
             art_key,
-            art: self.cached_art.clone(),
+            art_rev: self.art_cache.art_rev,
+            art: self.art_cache.cached_art.clone(),
             position_secs,
             duration_secs,
             playback_rate,
@@ -328,9 +492,8 @@ impl MediaController {
     }
 
     fn clear_art(&mut self) {
-        self.last_art_key.clear();
-        self.cached_art = None;
-        self.art_retry_count = 0;
+        self.art_cache.clear(Instant::now());
+        self.media_props_dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn toggle_play_pause(&mut self) {
@@ -395,35 +558,17 @@ fn simplify_app_name(raw: &str) -> String {
 
 fn read_stream_bytes(stream: &windows::Storage::Streams::IRandomAccessStreamWithContentType) -> Option<Vec<u8>> {
     let _ = stream.Seek(0);
-    let reported_size = stream.Size().ok().unwrap_or(0);
-    let mut bytes = Vec::new();
+    let reported_size = stream.Size().ok().unwrap_or(0) as usize;
+    let max_bytes = 8 * 1024 * 1024usize;
+    let mut bytes = Vec::with_capacity(reported_size.min(max_bytes));
 
-    if reported_size > 0 && reported_size <= 4 * 1024 * 1024 {
-        let cap = reported_size as u32;
-        if let Ok(buf) = Buffer::Create(cap) {
-            if let Ok(op) = stream.ReadAsync(&buf, cap, InputStreamOptions::None) {
-                if let Ok(filled) = op.get() {
-                    let len = filled.Length().unwrap_or(0);
-                    if len > 0 {
-                        if let Ok(reader) = DataReader::FromBuffer(&filled) {
-                            let mut tmp = vec![0u8; len as usize];
-                            if reader.ReadBytes(&mut tmp).is_ok() {
-                                return Some(tmp);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback chunked read when Size() == 0 or Buffer read didn't return data
-    let _ = stream.Seek(0);
     let chunk_size = 65536u32;
-    for _ in 0..64 {
-        let Ok(buf) = Buffer::Create(chunk_size) else {
-            break;
-        };
+    let Ok(buf) = Buffer::Create(chunk_size) else {
+        return None;
+    };
+
+    while bytes.len() < max_bytes {
+        let _ = buf.SetLength(0);
         let Ok(op) = stream.ReadAsync(&buf, chunk_size, InputStreamOptions::None) else {
             break;
         };
@@ -434,14 +579,15 @@ fn read_stream_bytes(stream: &windows::Storage::Streams::IRandomAccessStreamWith
         if len == 0 {
             break;
         }
-        if let Ok(reader) = DataReader::FromBuffer(&filled) {
-            let mut tmp = vec![0u8; len as usize];
-            if reader.ReadBytes(&mut tmp).is_ok() {
-                bytes.extend_from_slice(&tmp);
-            } else {
-                break;
-            }
-        } else {
+        let Ok(reader) = DataReader::FromBuffer(&filled) else {
+            break;
+        };
+        let mut tmp = vec![0u8; len as usize];
+        if reader.ReadBytes(&mut tmp).is_err() {
+            break;
+        }
+        bytes.extend_from_slice(&tmp);
+        if reported_size > 0 && bytes.len() >= reported_size {
             break;
         }
     }
@@ -453,17 +599,19 @@ fn read_stream_bytes(stream: &windows::Storage::Streams::IRandomAccessStreamWith
     }
 }
 
-fn decode_thumbnail(
+fn read_thumbnail_bytes(
     thumb_ref: &windows::Storage::Streams::IRandomAccessStreamReference,
-) -> Option<DecodedThumb> {
+) -> Option<Vec<u8>> {
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
-    let bytes = read_stream_bytes(&stream)?;
+    read_stream_bytes(&stream)
+}
 
+fn decode_thumbnail_bytes(bytes: &[u8]) -> Option<DecodedThumb> {
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wic_stream = factory.CreateStream().ok()?;
-        wic_stream.InitializeFromMemory(&bytes).ok()?;
+        wic_stream.InitializeFromMemory(bytes).ok()?;
         let decoder = factory
             .CreateDecoderFromStream(
                 &wic_stream,
@@ -531,5 +679,67 @@ fn decode_thumbnail(
             height: target_h,
             bgra,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArtCache, DecodedThumb};
+    use std::time::{Duration, Instant};
+
+    fn fake_decode(bytes: &[u8]) -> Option<DecodedThumb> {
+        Some(DecodedThumb {
+            width: 1,
+            height: 1,
+            bgra: vec![bytes[0], 0, 0, 255],
+        })
+    }
+
+    #[test]
+    fn holds_stale_previous_track_art_and_updates_on_late_or_replaced_thumbnail() {
+        let t0 = Instant::now();
+        let mut cache = ArtCache::new(t0);
+
+        // Track 1 starts with no thumbnail yet, then receives cover 1 after >3s (past 20 rapid polls)
+        assert!(cache.on_track("Song1|Artist|Apple Music", "Album A", t0));
+        assert!(cache.should_probe(true, t0));
+        cache.apply_bytes(None, t0, fake_decode);
+        assert!(cache.cached_art.is_none());
+
+        let t_late = t0 + Duration::from_secs(5);
+        assert!(cache.should_probe(false, t_late));
+        cache.apply_bytes(Some(b"cover-1"), t_late, fake_decode);
+        assert_eq!(cache.cached_art.as_ref().unwrap().bgra[0], b'c');
+        let rev1 = cache.art_rev;
+
+        // Skip to Track 2 (different album) while SMTC still exposes Track 1's stale bytes
+        let t1 = t_late + Duration::from_millis(100);
+        assert!(cache.on_track("Song2|Artist|Apple Music", "Album B", t1));
+        assert!(cache.cached_art.is_none());
+        cache.apply_bytes(Some(b"cover-1"), t1, fake_decode);
+        // Stale cover-1 is NOT locked onto Track 2
+        assert!(cache.cached_art.is_none());
+
+        // 300ms later Apple Music swaps Thumbnail to cover-2 -> decoded immediately & art_rev bumps
+        let t2 = t1 + Duration::from_millis(300);
+        assert!(cache.should_probe(false, t2));
+        cache.apply_bytes(Some(b"cover-2-new"), t2, fake_decode);
+        assert!(cache.cached_art.is_some());
+        assert_ne!(cache.art_rev, rev1);
+        let rev2 = cache.art_rev;
+
+        // Even if Track 2 temporarily held some art and MediaPropertiesChanged delivers updated art,
+        // should_probe(true, ...) re-checks and bumps art_rev
+        let t3 = t2 + Duration::from_millis(600);
+        assert!(cache.should_probe(true, t3));
+        cache.apply_bytes(Some(b"final-cover-2"), t3, fake_decode);
+        assert_eq!(cache.cached_art.as_ref().unwrap().bgra[0], b'f');
+        assert_ne!(cache.art_rev, rev2);
+
+        // Same album Track 3 reuses matching art immediately with 0ms hold
+        let t4 = t3 + Duration::from_millis(200);
+        assert!(cache.on_track("Song3|Artist|Apple Music", "Album B", t4));
+        cache.apply_bytes(Some(b"final-cover-2"), t4, fake_decode);
+        assert_eq!(cache.cached_art.as_ref().unwrap().bgra[0], b'f');
     }
 }
