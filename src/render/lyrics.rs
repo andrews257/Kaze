@@ -1,3 +1,4 @@
+use crate::config::LyricsLayout;
 use crate::render::{
     controls::format_mm_ss, icons, lerp_color, palette_from_seed, GlassRenderer, TextAlign,
 };
@@ -6,9 +7,23 @@ use crate::theme::ThemeTokens;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F};
 use windows::core::Result;
 
-/// Renders the dedicated Apple Music–style Lyrics view with beat-reactive accent glow,
-/// smooth continuous scrolling (`-1` previous, current, `+3` upcoming), and a compact bottom bar.
+/// Renders the dedicated Apple Music–style Lyrics view in either:
+/// - `LyricsLayout::Stacked`: liquid-mesh lyrics stage on top + compact bottom player bar;
+/// - `LyricsLayout::Split`: unified liquid-mesh stage with album art & controls on the left
+///   and left-aligned scrolling lyrics on the right.
 pub fn draw_lyrics_tab(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    content: RectF,
+) -> Result<()> {
+    match state.config.lyrics_layout {
+        LyricsLayout::Stacked => draw_stacked_lyrics_tab(renderer, state, tokens, content),
+        LyricsLayout::Split => draw_split_lyrics_tab(renderer, state, tokens, content),
+    }
+}
+
+fn draw_stacked_lyrics_tab(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
@@ -24,19 +39,72 @@ pub fn draw_lyrics_tab(
     );
     let bar = RectF::new(content.x, stage.y + stage.h + gap, content.w, bar_h);
 
-    draw_lyrics_stage(renderer, state, tokens, stage)?;
+    let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
+    let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
+    draw_liquid_mesh_card(renderer, state, tokens, stage, 20.0, view_alpha, ambient)?;
+
+    let clip_rect = RectF::new(
+        stage.x + 14.0,
+        stage.y + 8.0,
+        (stage.w - 28.0).max(80.0),
+        (stage.h - 16.0).max(40.0),
+    );
+    draw_stacked_scrolling_lyrics(
+        renderer, state, tokens, clip_rect, view_alpha, ambient,
+    )?;
+
     draw_bottom_bar(renderer, state, tokens, bar)?;
     Ok(())
 }
 
-fn draw_lyrics_stage(
+fn draw_split_lyrics_tab(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    content: RectF,
+) -> Result<()> {
+    let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
+    let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
+
+    draw_liquid_mesh_card(renderer, state, tokens, content, 20.0, view_alpha, ambient)?;
+
+    // Subtle top-right corner icons (unobtrusive until hovered, matching Apple Music)
+    let util_y = content.y + 12.0;
+    let right_edge = content.x + content.w - 14.0;
+    let toggle_rect = RectF::new(right_edge - 24.0, util_y, 24.0, 22.0);
+    draw_compact_lyrics_button(renderer, state, tokens, toggle_rect, true)?;
+
+    let layout_rect = RectF::new(toggle_rect.x - 28.0, util_y, 24.0, 22.0);
+    draw_layout_toggle_button(renderer, state, tokens, layout_rect, true)?;
+
+    // Left half: artwork, centered track info, inline scrubber, and minimal transport
+    let left_col_w = (content.w * 0.42).clamp(300.0, 344.0);
+    let art_size = (content.h * 0.48).clamp(168.0, 204.0);
+    let left_pane = RectF::new(content.x, content.y, left_col_w, content.h);
+    draw_split_controls_pane(renderer, state, tokens, left_pane, art_size, view_alpha, ambient)?;
+
+    // Right half: full-height scrolling lyrics with dynamic wrapped-line spacing
+    let right_x = content.x + left_col_w + 6.0;
+    let lyrics_clip = RectF::new(
+        right_x,
+        content.y + 8.0,
+        (content.x + content.w - 18.0 - right_x).max(220.0),
+        (content.h - 16.0).max(160.0),
+    );
+    draw_split_scrolling_lyrics(renderer, state, tokens, lyrics_clip, view_alpha, ambient)?;
+
+    Ok(())
+}
+
+fn draw_liquid_mesh_card(
     renderer: &GlassRenderer,
     state: &AppState,
     tokens: &ThemeTokens,
     stage: RectF,
+    radius: f32,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
 ) -> Result<()> {
-    let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
-    let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
     let palette = renderer
         .cached_art_palette
         .unwrap_or_else(|| palette_from_seed(ambient));
@@ -50,7 +118,7 @@ fn draw_lyrics_stage(
     let rim_top = lerp_color(tokens.card_rim_top, ambient, 0.14 * view_alpha);
     renderer.draw_glass_card(
         stage,
-        20.0,
+        radius,
         tokens.card_top,
         tokens.card_bottom,
         rim_top,
@@ -60,10 +128,10 @@ fn draw_lyrics_stage(
     // Apple Music–style liquid mesh:
     // 1. Steady luminous thumbnail colors drifting slowly (never flashing)
     // 2. Deep dark shadow pools pulsing by growing & shrinking with the beat
+    let inner_radius = (radius - 1.0).max(1.0);
     let glow_rect = RectF::new(stage.x + 1.0, stage.y + 1.0, stage.w - 2.0, stage.h - 2.0);
     let stage_cx = stage.x + stage.w * 0.5;
     let stage_cy = stage.y + stage.h * 0.5;
-    let active_cy = stage.y + stage.h * 0.33;
 
     let (s1, c1) = state.liquid_phase.sin_cos();
     let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
@@ -93,7 +161,7 @@ fn draw_lyrics_stage(
     let gy_off = s1 * stage.h * 0.18;
     renderer.draw_rounded_multi_gradient(
         glow_rect,
-        19.0,
+        inner_radius,
         D2D_POINT_2F {
             x: stage.x + gx_off,
             y: stage.y + gy_off,
@@ -138,7 +206,16 @@ fn draw_lyrics_stage(
         inner.a = alpha;
         let mut outer = base_col;
         outer.a = 0.0;
-        renderer.draw_rounded_radial_glow(glow_rect, 19.0, px, py, rx, ry, inner, outer)?;
+        renderer.draw_rounded_radial_glow(
+            glow_rect,
+            inner_radius,
+            px,
+            py,
+            rx,
+            ry,
+            inner,
+            outer,
+        )?;
     }
 
     // Dark shadow pools that pulse by expanding & contracting with the beat/bass
@@ -175,21 +252,37 @@ fn draw_lyrics_stage(
         inner.a = alpha;
         let mut outer = base_col;
         outer.a = 0.0;
-        renderer.draw_rounded_radial_glow(glow_rect, 19.0, px, py, rx, ry, inner, outer)?;
+        renderer.draw_rounded_radial_glow(
+            glow_rect,
+            inner_radius,
+            px,
+            py,
+            rx,
+            ry,
+            inner,
+            outer,
+        )?;
     }
 
-    // Scrolling lyrics viewport: 1 previous line (-1), highlighted active line (0), 3 upcoming lines (+1..+3)
-    let clip_rect = RectF::new(
-        stage.x + 14.0,
-        stage.y + 8.0,
-        (stage.w - 28.0).max(80.0),
-        (stage.h - 16.0).max(40.0),
-    );
+    Ok(())
+}
+
+fn draw_stacked_scrolling_lyrics(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    clip_rect: RectF,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+) -> Result<()> {
     renderer.push_clip(clip_rect);
 
+    let stage_cx = clip_rect.x + clip_rect.w * 0.5;
+    let stage_cy = clip_rect.y + clip_rect.h * 0.5;
+    let active_cy = clip_rect.y + clip_rect.h * 0.33;
+    let text_w = (clip_rect.w - 40.0).max(160.0);
     let scroll = state.lyric_scroll_pos;
     let lines = &state.live.lyrics.lines;
-    let text_w = (clip_rect.w - 40.0).max(160.0);
 
     if !state.live.media.active {
         let mut head_col = tokens.text_secondary;
@@ -215,7 +308,6 @@ fn draw_lyrics_stage(
     }
 
     if state.is_lyrics_loading() {
-        // Gentle breathing wave while waiting for track duration / LRCLIB response
         draw_instrumental_wave(
             renderer,
             state,
@@ -301,14 +393,7 @@ fn draw_lyrics_stage(
 
         if line.text.is_empty() {
             draw_instrumental_wave(
-                renderer,
-                state,
-                tokens,
-                ambient,
-                stage_cx,
-                y,
-                168.0,
-                row_alpha,
+                renderer, state, tokens, ambient, stage_cx, y, 168.0, row_alpha,
             )?;
         } else {
             let scale = 0.79 + 0.21 * focus_ease;
@@ -330,6 +415,419 @@ fn draw_lyrics_stage(
     }
 
     renderer.pop_clip();
+    Ok(())
+}
+
+fn draw_split_scrolling_lyrics(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    clip_rect: RectF,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+) -> Result<()> {
+    renderer.push_clip(clip_rect);
+
+    let text_x = clip_rect.x + 2.0;
+    let text_w = (clip_rect.w - 44.0).clamp(200.0, 426.0);
+    let stage_cy = clip_rect.y + clip_rect.h * 0.5;
+    let active_cy = clip_rect.y + clip_rect.h * 0.43;
+    let lyric_font = &renderer.font_lyric_split;
+    let wave_w = 148.0;
+    let wave_cx = text_x + wave_w * 0.5;
+
+    let scroll = state.lyric_scroll_pos;
+    let lines = &state.live.lyrics.lines;
+
+    if !state.live.media.active {
+        let mut head_col = tokens.text_secondary;
+        head_col.a *= view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "Nothing playing",
+            lyric_font,
+            RectF::new(text_x, stage_cy - 26.0, text_w, 34.0),
+            head_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "Play music to view live synced lyrics",
+            &renderer.font_small,
+            RectF::new(text_x, stage_cy + 12.0, text_w, 18.0),
+            sub_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.pop_clip();
+        return Ok(());
+    }
+
+    if state.is_lyrics_loading() {
+        draw_instrumental_wave(
+            renderer,
+            state,
+            tokens,
+            ambient,
+            text_x + 66.0,
+            stage_cy - 24.0,
+            132.0,
+            0.78 * view_alpha,
+        )?;
+        let mut head_col = tokens.text_primary;
+        head_col.a *= 0.88 * view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "Loading lyrics...",
+            lyric_font,
+            RectF::new(text_x, stage_cy + 4.0, text_w, 34.0),
+            head_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "Checking synced lyrics for this track",
+            &renderer.font_small,
+            RectF::new(text_x, stage_cy + 40.0, text_w, 18.0),
+            sub_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.pop_clip();
+        return Ok(());
+    }
+
+    if !state.has_synced_lyrics() {
+        let mut head_col = tokens.text_primary;
+        head_col.a *= 0.88 * view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "No synced lyrics for this song",
+            lyric_font,
+            RectF::new(text_x, stage_cy - 24.0, text_w, 36.0),
+            head_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "Use the controls on the left to skip or switch modes",
+            &renderer.font_small,
+            RectF::new(text_x, stage_cy + 16.0, text_w, 18.0),
+            sub_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.pop_clip();
+        return Ok(());
+    }
+
+    if lines.is_empty() {
+        renderer.pop_clip();
+        return Ok(());
+    }
+
+    let base = scroll.floor() as isize;
+    let frac = scroll - base as f32;
+    let lo = (base - 5).max(0) as usize;
+    let hi = ((base + 6).max(0) as usize).min(lines.len() - 1);
+    let count = hi - lo + 1;
+    let row_gap = 18.0;
+    let min_scale = 0.85;
+
+    let mut eff_h = vec![30.0f32; count];
+    let mut focus_eases = vec![0.0f32; count];
+    let mut scales = vec![min_scale; count];
+    let mut rels = vec![0.0f32; count];
+
+    for idx in 0..count {
+        let i = lo + idx;
+        let rel = i as f32 - scroll;
+        let focus = (1.0 - rel.abs()).clamp(0.0, 1.0);
+        let focus_ease = focus * focus * (3.0 - 2.0 * focus);
+        let scale = min_scale + (1.0 - min_scale) * focus_ease;
+        let raw_h = if lines[i].text.is_empty() {
+            28.0
+        } else {
+            renderer
+                .measure_wrapped_text_height(&lines[i].text, lyric_font, text_w)
+                .max(28.0)
+        };
+        eff_h[idx] = raw_h * scale;
+        focus_eases[idx] = focus_ease;
+        scales[idx] = scale;
+        rels[idx] = rel;
+    }
+
+    let mut ys = vec![active_cy; count];
+    if base < 0 {
+        // Pre-line-0 intro: anchor line 0 below active_cy smoothly
+        let d0 = eff_h[0] + row_gap;
+        ys[0] = active_cy + (0.0 - scroll) * d0;
+        for idx in 1..count {
+            ys[idx] = ys[idx - 1] + 0.5 * eff_h[idx - 1] + row_gap + 0.5 * eff_h[idx];
+        }
+    } else if (base as usize) >= lines.len() {
+        let last_idx = count - 1;
+        let last_i = lo + last_idx;
+        let d_last = eff_h[last_idx] + row_gap;
+        ys[last_idx] = active_cy - (scroll - last_i as f32) * d_last;
+        for idx in (0..last_idx).rev() {
+            ys[idx] = ys[idx + 1] - (0.5 * eff_h[idx + 1] + row_gap + 0.5 * eff_h[idx]);
+        }
+    } else {
+        let anchor_idx = (base as usize) - lo;
+        let next_h = if anchor_idx + 1 < count {
+            eff_h[anchor_idx + 1]
+        } else {
+            eff_h[anchor_idx]
+        };
+        let d_anchor = 0.5 * eff_h[anchor_idx] + row_gap + 0.5 * next_h;
+        ys[anchor_idx] = active_cy - frac * d_anchor;
+        for idx in (0..anchor_idx).rev() {
+            ys[idx] = ys[idx + 1] - (0.5 * eff_h[idx + 1] + row_gap + 0.5 * eff_h[idx]);
+        }
+        for idx in (anchor_idx + 1)..count {
+            ys[idx] = ys[idx - 1] + 0.5 * eff_h[idx - 1] + row_gap + 0.5 * eff_h[idx];
+        }
+    }
+
+    // Intro instrumental wave before timestamp 0
+    if scroll < 0.65 {
+        let rel_intro = -1.0 - scroll;
+        let y_intro = ys[0] - (0.5 * eff_h[0] + row_gap + 14.0);
+        let focus = (1.0 - rel_intro.abs()).clamp(0.0, 1.0);
+        let ease = focus * focus * (3.0 - 2.0 * focus);
+        let edge_fade = split_edge_fade(y_intro, 24.0, clip_rect);
+        let alpha = (ease * edge_fade * view_alpha).clamp(0.0, 1.0);
+        if alpha > 0.02 {
+            draw_instrumental_wave(
+                renderer, state, tokens, ambient, wave_cx, y_intro, wave_w, alpha,
+            )?;
+        }
+    }
+
+    for idx in 0..count {
+        let rel = rels[idx];
+        if !(-3.8..=5.0).contains(&rel) {
+            continue;
+        }
+        let y = ys[idx];
+        let h = eff_h[idx];
+        let edge_fade = split_edge_fade(y, h, clip_rect);
+        let row_alpha = split_row_alpha(rel, focus_eases[idx]) * edge_fade * view_alpha;
+        if row_alpha <= 0.015 {
+            continue;
+        }
+
+        let line = &lines[lo + idx];
+        if line.text.is_empty() {
+            draw_instrumental_wave(
+                renderer, state, tokens, ambient, wave_cx, y, wave_w, row_alpha,
+            )?;
+        } else {
+            let scale = scales[idx];
+            let focus_ease = focus_eases[idx];
+            let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, focus_ease);
+            let mut color = lerp_color(base_text, ambient, focus_ease * 0.03);
+            color.a = row_alpha.clamp(0.0, 1.0);
+
+            // Box is unscaled height (`h / scale + 16`), scaled from `(text_x, y)`
+            let box_h = (h / scale) + 16.0;
+            let line_rect = RectF::new(text_x, y - box_h * 0.5, text_w, box_h);
+            let prev = renderer.push_scale_at(scale, text_x, y);
+            renderer.draw_text(&line.text, lyric_font, line_rect, color, TextAlign::LeftCenter)?;
+            renderer.restore_transform(prev);
+        }
+    }
+
+    renderer.pop_clip();
+    Ok(())
+}
+
+#[inline]
+fn split_row_alpha(rel: f32, focus_ease: f32) -> f32 {
+    if rel <= 0.0 {
+        if rel >= -1.0 {
+            0.34 + 0.66 * focus_ease
+        } else if rel >= -2.5 {
+            let t = (-rel - 1.0) / 1.5;
+            0.34 * (1.0 - t) + 0.22 * t
+        } else {
+            let fade = (1.0 - ((-rel - 2.5) / 1.3)).clamp(0.0, 1.0);
+            0.22 * fade
+        }
+    } else if rel <= 1.0 {
+        0.38 + 0.62 * focus_ease
+    } else if rel <= 3.5 {
+        let t = (rel - 1.0) / 2.5;
+        0.38 * (1.0 - t) + 0.22 * t
+    } else {
+        let fade = (1.0 - ((rel - 3.5) / 1.5)).clamp(0.0, 1.0);
+        0.22 * fade
+    }
+}
+
+#[inline]
+fn split_edge_fade(y: f32, h: f32, clip_rect: RectF) -> f32 {
+    let top_edge = (y - h * 0.5) - clip_rect.y;
+    let bot_edge = (clip_rect.y + clip_rect.h) - (y + h * 0.5);
+    let margin = top_edge.min(bot_edge);
+    if margin <= 0.0 {
+        0.0
+    } else {
+        let t = (margin / 44.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+fn draw_split_controls_pane(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    pane: RectF,
+    art_size: f32,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+) -> Result<()> {
+    let has_lyrics = state.has_synced_lyrics();
+    let stack_h = art_size + 16.0 + 38.0 + 14.0 + 16.0 + 12.0 + 30.0 + if has_lyrics { 30.0 } else { 0.0 };
+    let top_y = pane.y + ((pane.h - stack_h) * 0.5).max(18.0);
+    let cx = pane.x + pane.w * 0.5;
+    let art_rect = RectF::new(cx - art_size * 0.5, top_y, art_size, art_size);
+
+    let mut glow_in = ambient;
+    glow_in.a = 0.22 * view_alpha;
+    let mut glow_out = ambient;
+    glow_out.a = 0.0;
+    renderer.draw_radial_glow(
+        cx,
+        art_rect.y + art_rect.h * 0.5,
+        art_size * 0.72,
+        art_size * 0.72,
+        glow_in,
+        glow_out,
+    )?;
+
+    if !renderer.draw_album_art(art_rect, 12.0)? {
+        renderer.draw_glass_card(
+            art_rect,
+            12.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+        icons::draw_music_note(renderer, cx, art_rect.y + art_rect.h * 0.5, ambient)?;
+    } else {
+        renderer.draw_rounded_card(
+            art_rect,
+            12.0,
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            Some(tokens.card_rim_top),
+        )?;
+    }
+
+    // Centered Title & Artist directly under the artwork (Apple Music style)
+    let title_y = art_rect.y + art_rect.h + 16.0;
+    let info_w = (pane.w - 36.0).max(160.0);
+    let title = if state.live.media.title.is_empty() {
+        "Now Playing"
+    } else {
+        state.live.media.title.as_str()
+    };
+    let artist = if state.live.media.artist.is_empty() {
+        state.live.media.app_id.as_str()
+    } else {
+        state.live.media.artist.as_str()
+    };
+
+    let mut title_col = tokens.text_primary;
+    title_col.a *= view_alpha;
+    let mut artist_col = lerp_color(tokens.text_secondary, tokens.text_primary, 0.10);
+    artist_col.a *= 0.72 * view_alpha;
+
+    renderer.draw_text(
+        title,
+        &renderer.font_title,
+        RectF::new(cx - info_w * 0.5, title_y, info_w, 21.0),
+        title_col,
+        TextAlign::Center,
+    )?;
+    renderer.draw_text(
+        artist,
+        &renderer.font_small,
+        RectF::new(cx - info_w * 0.5, title_y + 21.0, info_w, 17.0),
+        artist_col,
+        TextAlign::Center,
+    )?;
+
+    // Inline timestamps + sleek progress scrubber matching Apple Music
+    let dur = state.live.media.duration_secs;
+    let pos = state.current_playback_pos().min(dur.max(0.0));
+    let (pos_str, dur_str) = if dur > 0.5 {
+        (format_mm_ss(pos), format_mm_ss(dur))
+    } else {
+        ("--:--".to_string(), "--:--".to_string())
+    };
+    let row_y = title_y + 52.0;
+    let total_scrubber_w = (art_size + 18.0).min(pane.w - 32.0);
+    let time_w = 32.0;
+    let time_gap = 8.0;
+    let bar_w = (total_scrubber_w - (time_w + time_gap) * 2.0).max(80.0);
+    let scrubber_x = cx - total_scrubber_w * 0.5;
+    let bar_x = scrubber_x + time_w + time_gap;
+    let bar_y = row_y + 6.5;
+
+    let mut time_col = tokens.text_secondary;
+    time_col.a *= 0.65 * view_alpha;
+    renderer.draw_text(
+        &pos_str,
+        &renderer.font_micro,
+        RectF::new(scrubber_x, row_y, time_w, 16.0),
+        time_col,
+        TextAlign::RightCenter,
+    )?;
+    renderer.draw_text(
+        &dur_str,
+        &renderer.font_micro,
+        RectF::new(bar_x + bar_w + time_gap, row_y, time_w, 16.0),
+        time_col,
+        TextAlign::LeftCenter,
+    )?;
+
+    let mut track_col = tokens.text_primary;
+    track_col.a = 0.18 * view_alpha;
+    renderer.draw_rounded_card(RectF::new(bar_x, bar_y, bar_w, 3.0), 1.5, track_col, None)?;
+
+    let ratio = if dur > 0.5 {
+        (pos / dur).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    if ratio > 0.0 {
+        let fill_w = (bar_w * ratio).max(3.0);
+        let mut fill_col = tokens.text_primary;
+        fill_col.a = 0.86 * view_alpha;
+        renderer.draw_rounded_card(RectF::new(bar_x, bar_y, fill_w, 3.0), 1.5, fill_col, None)?;
+    }
+
+    // Minimal clean transport glyphs centered beneath scrubber
+    let btn_cy = row_y + 34.0;
+    draw_transport_controls(renderer, state, tokens, cx, btn_cy, 34.0, 28.0, 14.0, true)?;
+
+    // Quiet sync nudge below transport if synced lyrics exist
+    if has_lyrics {
+        let sync_cy = btn_cy + 29.0;
+        let minus_rect = RectF::new(cx - 42.0, sync_cy - 10.0, 20.0, 20.0);
+        let offset_rect = RectF::new(cx - 19.0, sync_cy - 10.0, 38.0, 20.0);
+        let plus_rect = RectF::new(cx + 22.0, sync_cy - 10.0, 20.0, 20.0);
+        draw_sync_nudge_controls(
+            renderer, state, tokens, minus_rect, offset_rect, plus_rect, true,
+        )?;
+    }
+
     Ok(())
 }
 
@@ -470,12 +968,14 @@ fn draw_bottom_bar(
 
     // 2. Center: Transport Controls (Prev / Play-Pause / Next)
     let center_x = bar.x + bar.w * 0.5;
-    let play_rect = RectF::new(center_x - 17.0, content_cy - 17.0, 34.0, 34.0);
-    let prev_rect = RectF::new(play_rect.x - 36.0, content_cy - 14.0, 28.0, 28.0);
-    let next_rect = RectF::new(play_rect.x + play_rect.w + 8.0, content_cy - 14.0, 28.0, 28.0);
+    let play_size = 34.0;
+    let skip_size = 28.0;
+    let btn_gap = 8.0;
+    let prev_x = center_x - play_size * 0.5 - btn_gap - skip_size;
+    let next_right = center_x + play_size * 0.5 + btn_gap + skip_size;
 
     let title_x = art_rect.x + art_rect.w + 10.0;
-    let title_w = (prev_rect.x - 14.0 - title_x).max(60.0);
+    let title_w = (prev_x - 14.0 - title_x).max(60.0);
     let title = if state.live.media.title.is_empty() {
         "Now Playing"
     } else {
@@ -501,155 +1001,37 @@ fn draw_bottom_bar(
         TextAlign::LeftCenter,
     )?;
 
-    for (rect, is_next, act) in [
-        (prev_rect, false, HitAction::MediaPrev),
-        (next_rect, true, HitAction::MediaNext),
-    ] {
-        state.hit_regions.push(HitRegion { rect, action: act });
-        let h = state.hover_t(act);
-        let p = state.press_t(act);
-        let inset = p * 1.0;
-        let dr = RectF::new(
-            rect.x + inset,
-            rect.y + inset,
-            rect.w - inset * 2.0,
-            rect.h - inset * 2.0,
-        );
-        renderer.draw_glass_card(
-            dr,
-            dr.w * 0.5,
-            lerp_color(tokens.card_top, tokens.card_hover_top, h),
-            lerp_color(tokens.card_bottom, tokens.card_hover_bottom, h),
-            lerp_color(tokens.card_rim_top, tokens.accent_stroke, h * 0.35),
-            tokens.card_rim_bottom,
-        )?;
-        icons::draw_skip(
-            renderer,
-            rect.x + rect.w * 0.5,
-            rect.y + rect.h * 0.5,
-            is_next,
-            lerp_color(tokens.text_secondary, tokens.text_primary, h),
-        )?;
-    }
-
-    state.hit_regions.push(HitRegion {
-        rect: play_rect,
-        action: HitAction::MediaPlayPause,
-    });
-    let play_h = state.hover_t(HitAction::MediaPlayPause);
-    let play_p = state.press_t(HitAction::MediaPlayPause);
-    let mut pg_in = tokens.accent;
-    pg_in.a = 0.20 + play_h * 0.14;
-    let mut pg_out = tokens.accent;
-    pg_out.a = 0.0;
-    renderer.draw_radial_glow(
-        play_rect.x + play_rect.w * 0.5,
-        play_rect.y + play_rect.h * 0.5,
-        26.0,
-        26.0,
-        pg_in,
-        pg_out,
+    draw_transport_controls(
+        renderer, state, tokens, center_x, content_cy, play_size, skip_size, btn_gap, false,
     )?;
-    let p_inset = play_p * 1.3;
-    let play_draw = RectF::new(
-        play_rect.x + p_inset,
-        play_rect.y + p_inset,
-        play_rect.w - p_inset * 2.0,
-        play_rect.h - p_inset * 2.0,
-    );
-    renderer.draw_rounded_card(
-        play_draw,
-        play_draw.w * 0.5,
-        lerp_color(tokens.accent, tokens.text_primary, play_h),
-        None,
-    )?;
-    if state.live.media.playing {
-        icons::draw_pause(
-            renderer,
-            play_rect.x + play_rect.w * 0.5,
-            play_rect.y + play_rect.h * 0.5,
-            4.8,
-            tokens.accent_text_on,
-        )?;
-    } else {
-        icons::draw_play(
-            renderer,
-            play_rect.x + play_rect.w * 0.5 + 1.0,
-            play_rect.y + play_rect.h * 0.5,
-            4.8,
-            tokens.accent_text_on,
-        )?;
-    }
 
-    // 3. Right: Timestamp + Sync Nudge (- / offset / +) + Lyrics Toggle Pill
+    // 3. Right: Timestamp + Sync Nudge (- / offset / +) + Layout Toggle + Lyrics Toggle Pill
     let toggle_rect = RectF::new(bar.x + bar.w - 38.0, content_cy - 13.0, 28.0, 26.0);
-    state.hit_regions.push(HitRegion {
-        rect: toggle_rect,
-        action: HitAction::ToggleLyrics,
-    });
-    renderer.draw_interactive_card(
-        state,
-        toggle_rect,
-        8.0,
-        true,
-        HitAction::ToggleLyrics,
-        tokens,
-    )?;
-    icons::draw_lyrics(
-        renderer,
-        toggle_rect.x + toggle_rect.w * 0.5,
-        toggle_rect.y + toggle_rect.h * 0.5,
-        tokens.accent,
-    )?;
+    draw_compact_lyrics_button(renderer, state, tokens, toggle_rect, false)?;
+
+    let layout_rect = RectF::new(toggle_rect.x - 32.0, content_cy - 13.0, 26.0, 26.0);
+    draw_layout_toggle_button(renderer, state, tokens, layout_rect, false)?;
 
     let has_lyrics = state.has_synced_lyrics();
     let time_right_limit = if has_lyrics {
-        let plus_rect = RectF::new(toggle_rect.x - 28.0, content_cy - 10.0, 20.0, 20.0);
+        let plus_rect = RectF::new(layout_rect.x - 28.0, content_cy - 10.0, 20.0, 20.0);
         let offset_w = 40.0;
-        let offset_rect = RectF::new(plus_rect.x - offset_w - 4.0, content_cy - 10.0, offset_w, 20.0);
+        let offset_rect =
+            RectF::new(plus_rect.x - offset_w - 4.0, content_cy - 10.0, offset_w, 20.0);
         let minus_rect = RectF::new(offset_rect.x - 24.0, content_cy - 10.0, 20.0, 20.0);
 
-        for (rect, is_plus, act) in [
-            (minus_rect, false, HitAction::NudgeLyrics(-1)),
-            (plus_rect, true, HitAction::NudgeLyrics(1)),
-        ] {
-            state.hit_regions.push(HitRegion { rect, action: act });
-            renderer.draw_interactive_card(state, rect, 10.0, false, act, tokens)?;
-            let h = state.hover_t(act);
-            icons::draw_plus_minus(
-                renderer,
-                rect.x + rect.w * 0.5,
-                rect.y + rect.h * 0.5,
-                is_plus,
-                lerp_color(tokens.text_secondary, tokens.text_primary, h),
-            )?;
-        }
-
-        let offset_label = if state.lyric_offset_secs.abs() > 0.05 {
-            format!("{:+.1}s", state.lyric_offset_secs)
-        } else {
-            "Sync".to_string()
-        };
-        renderer.draw_text(
-            &offset_label,
-            &renderer.font_micro,
-            offset_rect,
-            if state.lyric_offset_secs.abs() > 0.05 {
-                tokens.accent
-            } else {
-                tokens.text_muted
-            },
-            TextAlign::Center,
+        draw_sync_nudge_controls(
+            renderer, state, tokens, minus_rect, offset_rect, plus_rect, false,
         )?;
         minus_rect.x - 10.0
     } else {
-        toggle_rect.x - 10.0
+        layout_rect.x - 10.0
     };
 
-    // Compact position / duration readout between Next and `-`/Lyrics toggle if space permits
+    // Compact position / duration readout between Next and `-`/Layout toggle if space permits
     let dur = state.live.media.duration_secs;
     let pos = state.current_playback_pos().min(dur.max(0.0));
-    let time_x = next_rect.x + next_rect.w + 12.0;
+    let time_x = next_right + 12.0;
     let time_w = (time_right_limit - time_x).max(0.0);
     if time_w >= 64.0 {
         let time_str = if dur > 0.5 {
@@ -687,5 +1069,274 @@ fn draw_bottom_bar(
         )?;
     }
 
+    Ok(())
+}
+
+fn draw_transport_controls(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    cx: f32,
+    cy: f32,
+    play_size: f32,
+    skip_size: f32,
+    gap: f32,
+    monochrome_glass: bool,
+) -> Result<()> {
+    let play_rect = RectF::new(
+        cx - play_size * 0.5,
+        cy - play_size * 0.5,
+        play_size,
+        play_size,
+    );
+    let prev_rect = RectF::new(
+        play_rect.x - gap - skip_size,
+        cy - skip_size * 0.5,
+        skip_size,
+        skip_size,
+    );
+    let next_rect = RectF::new(
+        play_rect.x + play_rect.w + gap,
+        cy - skip_size * 0.5,
+        skip_size,
+        skip_size,
+    );
+
+    for (rect, is_next, act) in [
+        (prev_rect, false, HitAction::MediaPrev),
+        (next_rect, true, HitAction::MediaNext),
+    ] {
+        state.hit_regions.push(HitRegion { rect, action: act });
+        let h = state.hover_t(act);
+        let p = state.press_t(act);
+        let inset = p * 1.0;
+        let dr = RectF::new(
+            rect.x + inset,
+            rect.y + inset,
+            rect.w - inset * 2.0,
+            rect.h - inset * 2.0,
+        );
+        if monochrome_glass {
+            let mut bg = tokens.text_primary;
+            bg.a = h * 0.12;
+            if bg.a > 0.01 {
+                renderer.draw_rounded_card(dr, dr.w * 0.5, bg, None)?;
+            }
+        } else {
+            renderer.draw_glass_card(
+                dr,
+                dr.w * 0.5,
+                lerp_color(tokens.card_top, tokens.card_hover_top, h),
+                lerp_color(tokens.card_bottom, tokens.card_hover_bottom, h),
+                lerp_color(tokens.card_rim_top, tokens.accent_stroke, h * 0.35),
+                tokens.card_rim_bottom,
+            )?;
+        }
+        icons::draw_skip(
+            renderer,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            is_next,
+            lerp_color(tokens.text_secondary, tokens.text_primary, 0.35 + h * 0.65),
+        )?;
+    }
+
+    state.hit_regions.push(HitRegion {
+        rect: play_rect,
+        action: HitAction::MediaPlayPause,
+    });
+    let play_h = state.hover_t(HitAction::MediaPlayPause);
+    let play_p = state.press_t(HitAction::MediaPlayPause);
+    let p_inset = play_p * 1.3;
+    let play_draw = RectF::new(
+        play_rect.x + p_inset,
+        play_rect.y + p_inset,
+        play_rect.w - p_inset * 2.0,
+        play_rect.h - p_inset * 2.0,
+    );
+    let icon_r = play_size * 0.165;
+    if monochrome_glass {
+        let mut bg = tokens.text_primary;
+        bg.a = play_h * 0.14;
+        if bg.a > 0.01 {
+            renderer.draw_rounded_card(play_draw, play_draw.w * 0.5, bg, None)?;
+        }
+        let mut icon_col = tokens.text_primary;
+        icon_col.a *= 0.90 + play_h * 0.10;
+        if state.live.media.playing {
+            icons::draw_pause(renderer, cx, cy, icon_r, icon_col)?;
+        } else {
+            icons::draw_play(renderer, cx + 1.0, cy, icon_r, icon_col)?;
+        }
+    } else {
+        let mut pg_in = tokens.accent;
+        pg_in.a = 0.20 + play_h * 0.14;
+        let mut pg_out = tokens.accent;
+        pg_out.a = 0.0;
+        renderer.draw_radial_glow(cx, cy, play_size * 0.76, play_size * 0.76, pg_in, pg_out)?;
+        renderer.draw_rounded_card(
+            play_draw,
+            play_draw.w * 0.5,
+            lerp_color(tokens.accent, tokens.text_primary, play_h),
+            None,
+        )?;
+        if state.live.media.playing {
+            icons::draw_pause(renderer, cx, cy, icon_r, tokens.accent_text_on)?;
+        } else {
+            icons::draw_play(renderer, cx + 1.0, cy, icon_r, tokens.accent_text_on)?;
+        }
+    }
+    Ok(())
+}
+
+fn draw_ghost_pill(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    rect: RectF,
+    radius: f32,
+    action: HitAction,
+) -> Result<f32> {
+    state.hit_regions.push(HitRegion { rect, action });
+    let h = state.hover_t(action);
+    let p = state.press_t(action);
+    let inset = p * 0.9;
+    let dr = RectF::new(
+        rect.x + inset,
+        rect.y + inset,
+        rect.w - inset * 2.0,
+        rect.h - inset * 2.0,
+    );
+    let mut bg = tokens.text_primary;
+    bg.a = 0.03 + h * 0.12;
+    let rim = if h > 0.02 {
+        let mut r = tokens.text_primary;
+        r.a = 0.14 * h;
+        Some(r)
+    } else {
+        None
+    };
+    renderer.draw_rounded_card(dr, radius, bg, rim)?;
+    Ok(h)
+}
+
+fn draw_sync_nudge_controls(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    minus_rect: RectF,
+    offset_rect: RectF,
+    plus_rect: RectF,
+    ghost_style: bool,
+) -> Result<()> {
+    for (rect, is_plus, act) in [
+        (minus_rect, false, HitAction::NudgeLyrics(-1)),
+        (plus_rect, true, HitAction::NudgeLyrics(1)),
+    ] {
+        let h = if ghost_style {
+            draw_ghost_pill(renderer, state, tokens, rect, 10.0, act)?
+        } else {
+            state.hit_regions.push(HitRegion { rect, action: act });
+            renderer.draw_interactive_card(state, rect, 10.0, false, act, tokens)?;
+            state.hover_t(act)
+        };
+        icons::draw_plus_minus(
+            renderer,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            is_plus,
+            lerp_color(tokens.text_secondary, tokens.text_primary, 0.25 + h * 0.75),
+        )?;
+    }
+
+    let has_offset = state.lyric_offset_secs.abs() > 0.05;
+    let offset_label = if has_offset {
+        format!("{:+.1}s", state.lyric_offset_secs)
+    } else {
+        "Sync".to_string()
+    };
+    let offset_col = if has_offset {
+        if ghost_style {
+            tokens.text_primary
+        } else {
+            tokens.accent
+        }
+    } else if ghost_style {
+        let mut c = tokens.text_secondary;
+        c.a *= 0.80;
+        c
+    } else {
+        tokens.text_muted
+    };
+    renderer.draw_text(
+        &offset_label,
+        &renderer.font_micro,
+        offset_rect,
+        offset_col,
+        TextAlign::Center,
+    )?;
+    Ok(())
+}
+
+fn draw_layout_toggle_button(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    rect: RectF,
+    is_split: bool,
+) -> Result<()> {
+    let icon_col = if is_split {
+        let h = draw_ghost_pill(renderer, state, tokens, rect, 8.0, HitAction::ToggleLyricsLayout)?;
+        lerp_color(tokens.text_secondary, tokens.text_primary, 0.45 + h * 0.55)
+    } else {
+        state.hit_regions.push(HitRegion {
+            rect,
+            action: HitAction::ToggleLyricsLayout,
+        });
+        renderer.draw_interactive_card(
+            state,
+            rect,
+            8.0,
+            false,
+            HitAction::ToggleLyricsLayout,
+            tokens,
+        )?;
+        let h = state.hover_t(HitAction::ToggleLyricsLayout);
+        lerp_color(tokens.text_secondary, tokens.text_primary, h)
+    };
+    icons::draw_lyrics_layout(
+        renderer,
+        rect.x + rect.w * 0.5,
+        rect.y + rect.h * 0.5,
+        is_split,
+        icon_col,
+    )?;
+    Ok(())
+}
+
+fn draw_compact_lyrics_button(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    rect: RectF,
+    ghost_style: bool,
+) -> Result<()> {
+    let icon_col = if ghost_style {
+        let h = draw_ghost_pill(renderer, state, tokens, rect, 8.0, HitAction::ToggleLyrics)?;
+        lerp_color(tokens.text_secondary, tokens.text_primary, 0.45 + h * 0.55)
+    } else {
+        state.hit_regions.push(HitRegion {
+            rect,
+            action: HitAction::ToggleLyrics,
+        });
+        renderer.draw_interactive_card(state, rect, 8.0, true, HitAction::ToggleLyrics, tokens)?;
+        tokens.accent
+    };
+    icons::draw_lyrics(
+        renderer,
+        rect.x + rect.w * 0.5,
+        rect.y + rect.h * 0.5,
+        icon_col,
+    )?;
     Ok(())
 }

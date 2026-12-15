@@ -52,6 +52,21 @@ impl Posture {
     }
 }
 
+/// Layout mode for the expanded Lyrics tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricsLayout {
+    /// Lyrics stage card on top with a separate compact player bar underneath.
+    Stacked,
+    /// Apple Music–style unified liquid color stage with art & controls on the left and scrolling lyrics on the right.
+    Split,
+}
+
+impl Default for LyricsLayout {
+    fn default() -> Self {
+        Self::Stacked
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RgbColor {
     pub r: u8,
@@ -113,6 +128,8 @@ pub struct AppConfig {
     pub clipboard_enabled: bool,
     /// Whether the user has made/dismissed the first-run clipboard history choice.
     pub clipboard_prompt_dismissed: bool,
+    /// Preferred layout mode for the expanded Lyrics tab.
+    pub lyrics_layout: LyricsLayout,
 }
 
 impl Default for AppConfig {
@@ -129,6 +146,7 @@ impl Default for AppConfig {
             weather_city: String::new(),
             clipboard_enabled: false,
             clipboard_prompt_dismissed: false,
+            lyrics_layout: LyricsLayout::Stacked,
         }
     }
 }

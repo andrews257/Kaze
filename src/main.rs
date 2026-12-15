@@ -6,7 +6,7 @@ mod state;
 mod sys;
 mod theme;
 
-use crate::config::{AppConfig, RgbColor, VisibilityMode};
+use crate::config::{AppConfig, LyricsLayout, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
 use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, TabId};
 use crate::sys::fullscreen::{
@@ -1487,6 +1487,16 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 ensure_visible(rt);
             }
             ensure_anim_timer(rt);
+        }
+        HitAction::ToggleLyricsLayout => {
+            rt.state.config.lyrics_layout = match rt.state.config.lyrics_layout {
+                LyricsLayout::Stacked => LyricsLayout::Split,
+                LyricsLayout::Split => LyricsLayout::Stacked,
+            };
+            rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
         }
         HitAction::NudgeLyrics(dir) => {
             rt.state.nudge_lyric_offset(dir);

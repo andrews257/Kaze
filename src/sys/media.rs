@@ -21,7 +21,7 @@ use windows::core::Interface;
 pub struct DecodedThumb {
     pub width: u32,
     pub height: u32,
-    /// Premultiplied 32bpp BGRA bytes (`width * height * 4`), capped <= 96x96 (~36 KB).
+    /// Premultiplied 32bpp BGRA bytes (`width * height * 4`), preserving aspect ratio (up to 512px).
     pub bgra: Vec<u8>,
 }
 
@@ -306,7 +306,7 @@ impl MediaController {
             self.cached_art = props
                 .Thumbnail()
                 .ok()
-                .and_then(|t| decode_thumbnail_96(&t))
+                .and_then(|t| decode_thumbnail(&t))
                 .map(Arc::new);
         }
 
@@ -453,7 +453,7 @@ fn read_stream_bytes(stream: &windows::Storage::Streams::IRandomAccessStreamWith
     }
 }
 
-fn decode_thumbnail_96(
+fn decode_thumbnail(
     thumb_ref: &windows::Storage::Streams::IRandomAccessStreamReference,
 ) -> Option<DecodedThumb> {
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
@@ -473,33 +473,62 @@ fn decode_thumbnail_96(
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
 
-        let target_size = 96u32;
-        let scaler = factory.CreateBitmapScaler().ok()?;
-        scaler
-            .Initialize(&frame, target_size, target_size, WICBitmapInterpolationModeFant)
-            .ok()?;
+        let mut orig_w = 0u32;
+        let mut orig_h = 0u32;
+        frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
+        if orig_w == 0 || orig_h == 0 {
+            return None;
+        }
+
+        let max_dim = 512u32;
+        let (target_w, target_h) = if orig_w <= max_dim && orig_h <= max_dim {
+            (orig_w, orig_h)
+        } else {
+            let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
+            (
+                ((orig_w as f32 * scale).round() as u32).max(1),
+                ((orig_h as f32 * scale).round() as u32).max(1),
+            )
+        };
 
         let converter = factory.CreateFormatConverter().ok()?;
-        converter
-            .Initialize(
-                &scaler,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .ok()?;
+        if target_w == orig_w && target_h == orig_h {
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        } else {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, target_w, target_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        }
 
-        let stride = target_size * 4;
-        let mut bgra = vec![0u8; (stride * target_size) as usize];
+        let stride = target_w * 4;
+        let mut bgra = vec![0u8; (stride * target_h) as usize];
         converter
             .CopyPixels(std::ptr::null(), stride, &mut bgra)
             .ok()?;
 
         Some(DecodedThumb {
-            width: target_size,
-            height: target_size,
+            width: target_w,
+            height: target_h,
             bgra,
         })
     }

@@ -1053,3 +1053,88 @@ pub fn draw_plus_minus(
     }
     Ok(())
 }
+
+/// Draws a layout mode icon for the Lyrics view:
+/// - when `is_split` is false (Stacked active), shows the Split preview (left square + right lines);
+/// - when `is_split` is true (Split active), shows the Stacked preview (top stage + bottom bar).
+pub fn draw_lyrics_layout(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    is_split: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let outer = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 5.8,
+                top: cy - 4.4,
+                right: cx + 5.8,
+                bottom: cy + 4.4,
+            },
+            radiusX: 1.8,
+            radiusY: 1.8,
+        };
+        renderer.rt.DrawRoundedRectangle(&outer, &brush, 1.3, None);
+
+        if is_split {
+            // Destination: Stacked (stage above + compact bar below)
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 5.4,
+                    y: cy + 1.5,
+                },
+                D2D_POINT_2F {
+                    x: cx + 5.4,
+                    y: cy + 1.5,
+                },
+                &brush,
+                1.2,
+                None,
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 2.6,
+                    y: cy - 1.5,
+                },
+                D2D_POINT_2F {
+                    x: cx + 2.6,
+                    y: cy - 1.5,
+                },
+                &brush,
+                1.3,
+                Some(&renderer.round_stroke),
+            );
+        } else {
+            // Destination: Split (left art pane + right lyric lines)
+            let art = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: cx - 3.9,
+                    top: cy - 2.0,
+                    right: cx - 0.5,
+                    bottom: cy + 2.0,
+                },
+                radiusX: 0.8,
+                radiusY: 0.8,
+            };
+            renderer.rt.FillRoundedRectangle(&art, &brush);
+            for (dy, x1) in [(-1.4f32, 3.8f32), (1.4, 2.7)] {
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + 1.0,
+                        y: cy + dy,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + x1,
+                        y: cy + dy,
+                    },
+                    &brush,
+                    1.3,
+                    Some(&renderer.round_stroke),
+                );
+            }
+        }
+    }
+    Ok(())
+}

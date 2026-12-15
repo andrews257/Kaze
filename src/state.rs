@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, Posture, RgbColor, VisibilityMode};
+use crate::config::{AppConfig, LyricsLayout, Posture, RgbColor, VisibilityMode};
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::PowerAction;
@@ -263,6 +263,7 @@ pub enum HitAction {
     MediaNext,
     MediaPrev,
     ToggleLyrics,
+    ToggleLyricsLayout,
     NudgeLyrics(i8),
 
     // Section 3: Power
@@ -838,6 +839,11 @@ impl AppState {
                 ControlsSubView::Main => TabId::Controls.expanded_size(),
                 ControlsSubView::WifiPicker | ControlsSubView::BluetoothPicker => (720.0, 428.0),
                 ControlsSubView::AudioPicker => (720.0, 452.0),
+            }
+        } else if self.active_tab == TabId::Lyrics {
+            match self.config.lyrics_layout {
+                LyricsLayout::Stacked => TabId::Lyrics.expanded_size(),
+                LyricsLayout::Split => (840.0, 496.0),
             }
         } else {
             self.active_tab.expanded_size()
@@ -1495,5 +1501,30 @@ mod tests {
             st.lyric_offsets.get("Old Song", "Artist", 200.0, "Apple Music"),
             Some(1.5)
         );
+    }
+
+    #[test]
+    fn lyrics_layout_controls_expanded_lyrics_tab_size() {
+        use crate::config::LyricsLayout;
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.lyrics_layout, LyricsLayout::Stacked);
+
+        let mut st = AppState::new(cfg.clone());
+        st.expanded = true;
+        st.active_tab = TabId::Lyrics;
+        assert_eq!(st.target_size(), (730.0, 392.0));
+
+        st.config.lyrics_layout = LyricsLayout::Split;
+        assert_eq!(st.target_size(), (840.0, 496.0));
+
+        // Legacy configs without `lyrics_layout` deserialize cleanly to Stacked
+        let parsed: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.lyrics_layout, LyricsLayout::Stacked);
+
+        // Round-trip Split selection
+        cfg.lyrics_layout = LyricsLayout::Split;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let round_trip: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip.lyrics_layout, LyricsLayout::Split);
     }
 }

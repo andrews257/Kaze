@@ -40,8 +40,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -92,6 +91,7 @@ pub struct GlassRenderer {
     pub font_title: IDWriteTextFormat,
     pub font_big: IDWriteTextFormat,
     pub font_lyric_active: IDWriteTextFormat,
+    pub font_lyric_split: IDWriteTextFormat,
     pub font_body: IDWriteTextFormat,
     pub font_label: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
@@ -235,6 +235,23 @@ impl GlassRenderer {
                 )
             })?;
 
+            let font_lyric_split = create_text_format(
+                &dwrite_factory,
+                w!("Segoe UI Variable Display"),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                22.5,
+                false,
+            )
+            .or_else(|_| {
+                create_text_format(
+                    &dwrite_factory,
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    22.5,
+                    false,
+                )
+            })?;
+
             let font_body = create_text_format(
                 &dwrite_factory,
                 w!("Segoe UI Variable Text"),
@@ -361,6 +378,7 @@ impl GlassRenderer {
                 font_title,
                 font_big,
                 font_lyric_active,
+                font_lyric_split,
                 font_body,
                 font_label,
                 font_small,
@@ -1166,13 +1184,16 @@ impl GlassRenderer {
             if sz.width <= 0.0 || sz.height <= 0.0 {
                 return Ok(false);
             }
+            let scale = (rect.w / sz.width).max(rect.h / sz.height);
+            let draw_w = sz.width * scale;
+            let draw_h = sz.height * scale;
             let mtx = windows::Foundation::Numerics::Matrix3x2 {
-                M11: rect.w / sz.width,
+                M11: scale,
                 M12: 0.0,
                 M21: 0.0,
-                M22: rect.h / sz.height,
-                M31: rect.x,
-                M32: rect.y,
+                M22: scale,
+                M31: rect.x + (rect.w - draw_w) * 0.5,
+                M32: rect.y + (rect.h - draw_h) * 0.5,
             };
             brush.SetTransform(&mtx);
             let rr = D2D1_ROUNDED_RECT {
@@ -1459,6 +1480,36 @@ impl GlassRenderer {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.width.ceil()
+            } else {
+                0.0
+            }
+        }
+    }
+
+    pub fn measure_wrapped_text_height(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_width: f32,
+    ) -> f32 {
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        if wide.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, format, max_width.max(40.0), 300.0)
+            else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.ceil()
             } else {
                 0.0
             }
