@@ -304,12 +304,16 @@ pub fn draw_settings_view(
         tokens.card_rim_bottom,
     )?;
 
-    if state.config.appearance_mode == AppearanceMode::OledBlack {
+    let oled_alpha = tokens.oled_t.clamp(0.0, 1.0);
+    let glass_alpha = (1.0 - oled_alpha).clamp(0.0, 1.0);
+
+    if oled_alpha > 0.01 {
+        let ot = tokens.with_alpha(oled_alpha);
         renderer.draw_text(
             "OLED Black Mode",
             &renderer.font_small,
             RectF::new(slider_card.x + 12.0, slider_card.y + 9.0, 160.0, 17.0),
-            tokens.text_primary,
+            ot.text_primary,
             TextAlign::LeftCenter,
         )?;
         renderer.draw_text(
@@ -321,7 +325,7 @@ pub fn draw_settings_view(
                 64.0,
                 17.0,
             ),
-            tokens.accent,
+            ot.accent,
             TextAlign::RightCenter,
         )?;
         renderer.draw_text(
@@ -333,16 +337,19 @@ pub fn draw_settings_view(
                 slider_card.w - 24.0,
                 16.0,
             ),
-            tokens.text_secondary,
+            ot.text_secondary,
             TextAlign::LeftCenter,
         )?;
-    } else {
+    }
+
+    if glass_alpha > 0.01 {
+        let gt = tokens.with_alpha(glass_alpha);
         let frost_pct = (state.config.glass_frost * 100.0).round() as i32;
         renderer.draw_text(
             "Glass Frost",
             &renderer.font_small,
             RectF::new(slider_card.x + 12.0, slider_card.y + 7.0, 120.0, 17.0),
-            tokens.text_primary,
+            gt.text_primary,
             TextAlign::LeftCenter,
         )?;
         renderer.draw_text(
@@ -354,7 +361,7 @@ pub fn draw_settings_view(
                 52.0,
                 17.0,
             ),
-            tokens.accent,
+            gt.accent,
             TextAlign::RightCenter,
         )?;
 
@@ -364,19 +371,21 @@ pub fn draw_settings_view(
             slider_card.w - 28.0,
             10.0,
         );
-        let track_hit = RectF::new(track.x - 4.0, track.y - 8.0, track.w + 8.0, 26.0);
-        state.frost_slider_rect = Some(track);
-        state.hit_regions.push(HitRegion {
-            rect: track_hit,
-            action: HitAction::FrostSlider,
-        });
+        if state.config.appearance_mode == AppearanceMode::LiquidGlass {
+            let track_hit = RectF::new(track.x - 4.0, track.y - 8.0, track.w + 8.0, 26.0);
+            state.frost_slider_rect = Some(track);
+            state.hit_regions.push(HitRegion {
+                rect: track_hit,
+                action: HitAction::FrostSlider,
+            });
+        }
 
-        renderer.draw_sunken_field(track, 5.0, tokens)?;
+        renderer.draw_sunken_field(track, 5.0, &gt)?;
         let fill_w = (track.w * state.config.glass_frost).max(10.0);
         renderer.draw_rounded_card(
             RectF::new(track.x, track.y, fill_w, track.h),
             5.0,
-            tokens.accent,
+            gt.accent,
             None,
         )?;
 
@@ -390,7 +399,7 @@ pub fn draw_settings_view(
         };
         let fr = 7.0 + frost_boost * 2.0;
         unsafe {
-            let thumb_brush = renderer.solid_brush(tokens.text_primary)?;
+            let thumb_brush = renderer.solid_brush(gt.text_primary)?;
             renderer.rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F {

@@ -581,7 +581,12 @@ impl GlassRenderer {
         dpi_scale: f32,
     ) -> Result<()> {
         self.last_dpi_scale = dpi_scale;
-        self.sync_frosted_glass(hwnd, state.config.glass_frost, state.config.appearance_mode);
+        let effective_mode = if state.appearance_oled_anim >= 0.995 {
+            AppearanceMode::OledBlack
+        } else {
+            AppearanceMode::LiquidGlass
+        };
+        self.sync_frosted_glass(hwnd, state.config.glass_frost, effective_mode);
         self.sync_album_art(&state.live.media);
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
@@ -636,7 +641,7 @@ impl GlassRenderer {
                 self.last_px_size = new_px;
             }
         }
-        self.sync_window_region(hwnd, state.config.appearance_mode, px_w, px_h, dpi_scale);
+        self.sync_window_region(hwnd, effective_mode, px_w, px_h, dpi_scale);
 
         let (cw, ch) = Self::canvas_size_dips(state);
         let top_offset = match state.config.posture {
@@ -645,7 +650,8 @@ impl GlassRenderer {
         };
         let body_rect = RectF::new(0.0, top_offset, state.anim_w, state.anim_h);
 
-        let tokens = ThemeTokens::with_accent(&state.config, state.current_accent());
+        let tokens =
+            ThemeTokens::with_transition(&state.config, state.current_accent(), state.appearance_oled_anim);
         state.hit_regions.clear();
         state.frost_slider_rect = None;
         state.volume_slider_rect = None;
@@ -830,158 +836,142 @@ impl GlassRenderer {
                 0.0
             };
 
-            if tokens.oled_black {
-                if state.live.media.active {
-                    let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
+            let oled_t = tokens.oled_t.clamp(0.0, 1.0);
+            let glass_t = 1.0 - oled_t;
 
-                    // Compact Now Playing notch: glow from the bottom-left corner, dying out before
-                    // reaching the upper bezel edge and before the lateral midpoint / lyrics button.
-                    if state.expand_progress < 0.35 {
-                        let compact_fade = 1.0 - (state.expand_progress / 0.35).clamp(0.0, 1.0);
-                        let mut inner = glow_base;
-                        inner.a = 0.30 * compact_fade;
-                        let mut outer = glow_base;
-                        outer.a = 0.0;
-                        let rx = (body.w * 0.45).min(196.0).max(72.0);
-                        let ry = (body.h * 0.84).max(16.0);
-                        self.draw_radial_glow(
-                            body.x + 6.0,
-                            body.y + body.h,
-                            rx,
-                            ry,
-                            inner,
-                            outer,
-                        )?;
-                    }
-
-                    // Expanded Lyrics tab: bottom-weighted dark liquid pool dying out before top border.
-                    if lyrics_backdrop_alpha > 0.005 {
-                        lyrics::draw_oled_lyrics_backdrop(
-                            self,
-                            state,
-                            full,
-                            body.y,
-                            lyrics_backdrop_alpha,
-                            glow_base,
-                        )?;
-                    }
-                }
-
-                // Keep pure #000000 across the shell; only draw a subtle outer hairline when
-                // expanded, floating, or hovered so a compact top notch blends into the bezel.
-                let show_rim = state.expand_progress >= 0.05
-                    || state.config.posture == Posture::FloatingPill
-                    || compact_hover >= 0.05;
-                if show_rim {
-                    let rim_top =
-                        lerp_color(tokens.rim_top, tokens.accent_stroke, compact_hover * 0.45);
-                    let rim_outer = lerp_color(
-                        tokens.rim_outer,
-                        tokens.accent_soft_bottom,
-                        compact_hover * 0.35,
-                    );
-                    let rim = self.vertical_gradient_brush(
-                        body.y,
-                        body.y + body.h,
-                        rim_top,
-                        rim_outer,
-                    )?;
-                    let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: to_d2d_rect(rim_rect),
-                        radiusX: 8.0,
-                        radiusY: 8.0,
-                    };
-                    self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
-                }
-                return Ok(());
-            }
-
-            // Subtle top-curved liquid-glass reflection band across upper ~38%
-            let hl_h = (body.h * 0.38).clamp(6.0, 140.0);
-            let hl_brush = self.vertical_gradient_brush(
-                body.y,
-                body.y + hl_h,
-                tokens.shell_highlight_top,
-                tokens.shell_highlight_bottom,
-            )?;
-            self.rt.FillRectangle(
-                &to_d2d_rect(RectF::new(0.0, body.y, cw, hl_h)),
-                &hl_brush,
-            );
-
-            // Edge-to-edge Lyrics liquid color pool in Liquid Glass mode (softened across top nav strip)
-            if lyrics_backdrop_alpha > 0.005 {
-                let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
-                lyrics::draw_glass_lyrics_backdrop(
-                    self,
-                    state,
-                    full,
+            if glass_t > 0.005 {
+                // Subtle top-curved liquid-glass reflection band across upper ~38%
+                let hl_h = (body.h * 0.38).clamp(6.0, 140.0);
+                let hl_brush = self.vertical_gradient_brush(
                     body.y,
-                    lyrics_backdrop_alpha,
-                    glow_base,
+                    body.y + hl_h,
+                    tokens.shell_highlight_top,
+                    tokens.shell_highlight_bottom,
                 )?;
+                self.rt.FillRectangle(
+                    &to_d2d_rect(RectF::new(0.0, body.y, cw, hl_h)),
+                    &hl_brush,
+                );
+
+                // Edge-to-edge Lyrics liquid color pool in Liquid Glass mode
+                if lyrics_backdrop_alpha > 0.005 {
+                    let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
+                    lyrics::draw_glass_lyrics_backdrop(
+                        self,
+                        state,
+                        full,
+                        body.y,
+                        lyrics_backdrop_alpha * glass_t,
+                        glow_base,
+                    )?;
+                }
+
+                // Ambient media color bleed (crossfades out when Lyrics full-bleed mesh takes over)
+                if state.live.media.active && lyrics_backdrop_alpha < 0.995 {
+                    let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
+                    let mut inner = glow_base;
+                    inner.a = if state.expand_progress < 0.35 {
+                        0.22 * glass_t
+                    } else {
+                        0.11 * (1.0 - lyrics_backdrop_alpha) * glass_t
+                    };
+                    let mut outer = glow_base;
+                    outer.a = 0.0;
+                    let gx = if state.expand_progress < 0.35 {
+                        body.x + 26.0
+                    } else {
+                        body.x + 96.0
+                    };
+                    let gy = body.y + body.h * 0.5;
+                    let rx = (cw * 0.45).max(80.0);
+                    let ry = (ch * 0.85).max(40.0);
+                    self.draw_radial_glow(gx, gy, rx, ry, inner, outer)?;
+                } else if compact_hover > 0.01 {
+                    let mut inner = tokens.accent;
+                    inner.a = 0.18 * compact_hover * glass_t;
+                    let mut outer = tokens.accent;
+                    outer.a = 0.0;
+                    self.draw_radial_glow(
+                        body.x + body.w * 0.5,
+                        body.y + body.h * 0.5,
+                        body.w * 0.52,
+                        body.h * 1.1,
+                        inner,
+                        outer,
+                    )?;
+                }
+
+                // Ultra-fine frosted micro-grain texture (suppressed near OLED pure black)
+                if glass_t > 0.15 {
+                    if let Some(ref grain_brush) = self.noise_brush {
+                        self.rt.FillRectangle(&to_d2d_rect(full), grain_brush);
+                    }
+                }
             }
 
-            // Ambient media color bleed (crossfades out when Lyrics full-bleed mesh takes over)
-            if state.live.media.active && lyrics_backdrop_alpha < 0.995 {
+            if oled_t > 0.005 && state.live.media.active {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
-                let mut inner = glow_base;
-                inner.a = if state.expand_progress < 0.35 {
-                    0.22
-                } else {
-                    0.11 * (1.0 - lyrics_backdrop_alpha)
-                };
-                let mut outer = glow_base;
-                outer.a = 0.0;
-                let gx = if state.expand_progress < 0.35 {
-                    body.x + 26.0
-                } else {
-                    body.x + 96.0
-                };
-                let gy = body.y + body.h * 0.5;
-                let rx = (cw * 0.45).max(80.0);
-                let ry = (ch * 0.85).max(40.0);
-                self.draw_radial_glow(gx, gy, rx, ry, inner, outer)?;
-            } else if compact_hover > 0.01 {
-                let mut inner = tokens.accent;
-                inner.a = 0.18 * compact_hover;
-                let mut outer = tokens.accent;
-                outer.a = 0.0;
-                self.draw_radial_glow(
-                    body.x + body.w * 0.5,
-                    body.y + body.h * 0.5,
-                    body.w * 0.52,
-                    body.h * 1.1,
-                    inner,
-                    outer,
+
+                if state.expand_progress < 0.35 {
+                    let compact_fade = 1.0 - (state.expand_progress / 0.35).clamp(0.0, 1.0);
+                    let mut inner = glow_base;
+                    inner.a = 0.30 * compact_fade * oled_t;
+                    let mut outer = glow_base;
+                    outer.a = 0.0;
+                    let rx = (body.w * 0.45).min(196.0).max(72.0);
+                    let ry = (body.h * 0.84).max(16.0);
+                    self.draw_radial_glow(
+                        body.x + 6.0,
+                        body.y + body.h,
+                        rx,
+                        ry,
+                        inner,
+                        outer,
+                    )?;
+                }
+
+                if lyrics_backdrop_alpha > 0.005 {
+                    lyrics::draw_oled_lyrics_backdrop(
+                        self,
+                        state,
+                        full,
+                        body.y,
+                        lyrics_backdrop_alpha * oled_t,
+                        glow_base,
+                    )?;
+                }
+            }
+
+            // Outer & inner optical rims (fade smoothly between Liquid Glass and OLED hairline)
+            let show_rim = glass_t > 0.01
+                || state.expand_progress >= 0.05
+                || state.config.posture == Posture::FloatingPill
+                || compact_hover >= 0.05;
+            if show_rim {
+                let hover_w = 0.55 - 0.10 * oled_t;
+                let rim_top = lerp_color(tokens.rim_top, tokens.accent_stroke, compact_hover * hover_w);
+                let rim_outer = lerp_color(
+                    tokens.rim_outer,
+                    tokens.accent_soft_bottom,
+                    compact_hover * (hover_w - 0.10),
+                );
+                let rim = self.vertical_gradient_brush(
+                    body.y,
+                    body.y + body.h,
+                    rim_top,
+                    rim_outer,
                 )?;
+                let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(rim_rect),
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
             }
 
-            // Ultra-fine frosted micro-grain texture (prevents gradient banding)
-            if let Some(ref grain_brush) = self.noise_brush {
-                self.rt.FillRectangle(&to_d2d_rect(full), grain_brush);
-            }
-
-            // Outer & inner optical glass rims
-            let rim_top = lerp_color(tokens.rim_top, tokens.accent_stroke, compact_hover * 0.55);
-            let rim_outer = lerp_color(tokens.rim_outer, tokens.accent_soft_bottom, compact_hover * 0.45);
-            let rim = self.vertical_gradient_brush(
-                body.y,
-                body.y + body.h,
-                rim_top,
-                rim_outer,
-            )?;
-            let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rim_rect),
-                radiusX: 8.0,
-                radiusY: 8.0,
-            };
-            self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
-
-            // Inner hairline highlight along the visible glass edge
-            if ch > 22.0 {
+            // Inner hairline highlight along the visible glass edge (fades out via rim_inner)
+            if ch > 22.0 && tokens.rim_inner.a > 0.002 {
                 let inner_rim = self.vertical_gradient_brush(
                     body.y,
                     body.y + body.h * 0.6,

@@ -394,6 +394,7 @@ pub struct AppState {
     pub media_avg_accent: Option<RgbColor>,
     pub wallpaper_accent_seeded: bool,
     pub accent_rgb: [f32; 3],
+    pub appearance_oled_anim: f32,
 
     // Per-control hover & click-press micro-animations
     pub hover_anim: HashMap<u64, f32>,
@@ -490,6 +491,11 @@ impl AppState {
             config.accent.g as f32,
             config.accent.b as f32,
         ];
+        let init_oled = if config.appearance_mode == AppearanceMode::OledBlack {
+            1.0
+        } else {
+            0.0
+        };
         Self {
             config,
             expanded: false,
@@ -534,6 +540,7 @@ impl AppState {
             media_avg_accent: None,
             wallpaper_accent_seeded: false,
             accent_rgb: init_accent,
+            appearance_oled_anim: init_oled,
             hover_anim: HashMap::with_capacity(16),
             press_anim: None,
             mouse_pos: None,
@@ -965,6 +972,12 @@ impl AppState {
         let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
             || (self.accent_rgb[1] - target_acc.g as f32).abs() > 0.5
             || (self.accent_rgb[2] - target_acc.b as f32).abs() > 0.5;
+        let target_oled = if self.config.appearance_mode == AppearanceMode::OledBlack {
+            1.0
+        } else {
+            0.0
+        };
+        let oled_moving = (self.appearance_oled_anim - target_oled).abs() > 0.001;
 
         let lyric_scrolling = self.lyrics_tab_visible()
             && (self.lyric_scroll_pos - self.active_lyric_target_pos()).abs() > 0.004;
@@ -985,6 +998,7 @@ impl AppState {
             || hover_moving
             || self.press_anim.is_some()
             || accent_moving
+            || oled_moving
             || self.shelf_drag_hover
             || self.clip_copied_flash.is_some()
             || self.focus_finished_flash.is_some()
@@ -1037,8 +1051,26 @@ impl AppState {
         let target_settings = if self.settings_open { 1.0 } else { 0.0 };
         let target_media = if self.live.media.active { 1.0 } else { 0.0 };
         let target_power = if self.pending_power.is_some() { 1.0 } else { 0.0 };
+        let target_oled = if self.config.appearance_mode == AppearanceMode::OledBlack {
+            1.0
+        } else {
+            0.0
+        };
 
         let mut any_moved = hold_expired;
+
+        let oled_diff = target_oled - self.appearance_oled_anim;
+        if oled_diff.abs() > 0.001 {
+            let step = dt / 0.60;
+            if oled_diff.abs() <= step {
+                self.appearance_oled_anim = target_oled;
+            } else {
+                self.appearance_oled_anim += oled_diff.signum() * step;
+            }
+            any_moved = true;
+        } else {
+            self.appearance_oled_anim = target_oled;
+        }
 
         // Snappy organic spring physics for shell geometry & transitions
         any_moved |= self.spring_w.step(tw, dt, 380.0, 34.0, 0.35);

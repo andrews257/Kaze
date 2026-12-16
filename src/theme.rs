@@ -21,10 +21,28 @@ pub fn rgb_with_alpha(c: RgbColor, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+#[inline]
+fn smoothstep_range(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn lerp_rgba(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let k = t.clamp(0.0, 1.0);
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+        a: a.a + (b.a - a.a) * k,
+    }
+}
+
 /// Centralized visual tokens for Athena's layered dark liquid-glass surfaces.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
-    pub oled_black: bool,
+    /// Continuous appearance transition progress (`0.0` = Liquid Glass, `1.0` = OLED Black).
+    pub oled_t: f32,
     /// Subtle D2D sheen drawn over the live DWM Acrylic blur (kept low-alpha so background glows through).
     pub shell_sheen_top: D2D1_COLOR_F,
     pub shell_sheen_bottom: D2D1_COLOR_F,
@@ -73,7 +91,72 @@ impl ThemeTokens {
         Self::with_accent(cfg, cfg.accent)
     }
 
+    #[allow(dead_code)]
     pub fn with_accent(cfg: &AppConfig, accent: RgbColor) -> Self {
+        Self::with_accent_for_mode(cfg, accent, cfg.appearance_mode)
+    }
+
+    /// Interpolates smoothly between Liquid Glass (`oled_anim = 0.0`) and OLED Black (`1.0`)
+    /// using layered curves so highlights, blur veil, and cards transition naturally.
+    pub fn with_transition(cfg: &AppConfig, accent: RgbColor, oled_anim: f32) -> Self {
+        let u = oled_anim.clamp(0.0, 1.0);
+        if u <= 0.001 {
+            return Self::with_accent_for_mode(cfg, accent, AppearanceMode::LiquidGlass);
+        }
+        if u >= 0.999 {
+            return Self::with_accent_for_mode(cfg, accent, AppearanceMode::OledBlack);
+        }
+
+        let g = Self::with_accent_for_mode(cfg, accent, AppearanceMode::LiquidGlass);
+        let o = Self::with_accent_for_mode(cfg, accent, AppearanceMode::OledBlack);
+
+        let hl_t = smoothstep_range(0.0, 0.60, u);
+        let surf_t = smoothstep_range(0.12, 0.88, u);
+        let sheen_t = smoothstep_range(0.20, 0.98, u);
+
+        Self {
+            oled_t: u,
+            shell_sheen_top: lerp_rgba(g.shell_sheen_top, o.shell_sheen_top, sheen_t),
+            shell_sheen_bottom: lerp_rgba(g.shell_sheen_bottom, o.shell_sheen_bottom, sheen_t),
+            shell_highlight_top: lerp_rgba(g.shell_highlight_top, o.shell_highlight_top, hl_t),
+            shell_highlight_bottom: lerp_rgba(g.shell_highlight_bottom, o.shell_highlight_bottom, hl_t),
+            rim_top: lerp_rgba(g.rim_top, o.rim_top, hl_t),
+            rim_outer: lerp_rgba(g.rim_outer, o.rim_outer, hl_t),
+            rim_inner: lerp_rgba(g.rim_inner, o.rim_inner, hl_t),
+
+            card_top: lerp_rgba(g.card_top, o.card_top, surf_t),
+            card_bottom: lerp_rgba(g.card_bottom, o.card_bottom, surf_t),
+            card_hover_top: lerp_rgba(g.card_hover_top, o.card_hover_top, surf_t),
+            card_hover_bottom: lerp_rgba(g.card_hover_bottom, o.card_hover_bottom, surf_t),
+            card_rim_top: lerp_rgba(g.card_rim_top, o.card_rim_top, surf_t),
+            card_rim_bottom: lerp_rgba(g.card_rim_bottom, o.card_rim_bottom, surf_t),
+            card_catchlight: lerp_rgba(g.card_catchlight, o.card_catchlight, hl_t),
+
+            surface_sunken: lerp_rgba(g.surface_sunken, o.surface_sunken, surf_t),
+            surface_sunken_rim: lerp_rgba(g.surface_sunken_rim, o.surface_sunken_rim, surf_t),
+            nav_dock_bg: lerp_rgba(g.nav_dock_bg, o.nav_dock_bg, surf_t),
+            nav_dock_rim: lerp_rgba(g.nav_dock_rim, o.nav_dock_rim, surf_t),
+
+            nav_pill_active_top: lerp_rgba(g.nav_pill_active_top, o.nav_pill_active_top, surf_t),
+            nav_pill_active_bottom: lerp_rgba(g.nav_pill_active_bottom, o.nav_pill_active_bottom, surf_t),
+            nav_pill_hover: lerp_rgba(g.nav_pill_hover, o.nav_pill_hover, surf_t),
+
+            text_primary: lerp_rgba(g.text_primary, o.text_primary, surf_t),
+            text_secondary: lerp_rgba(g.text_secondary, o.text_secondary, surf_t),
+            text_muted: lerp_rgba(g.text_muted, o.text_muted, surf_t),
+
+            accent: lerp_rgba(g.accent, o.accent, surf_t),
+            accent_soft_top: lerp_rgba(g.accent_soft_top, o.accent_soft_top, surf_t),
+            accent_soft_bottom: lerp_rgba(g.accent_soft_bottom, o.accent_soft_bottom, surf_t),
+            accent_stroke: lerp_rgba(g.accent_stroke, o.accent_stroke, surf_t),
+            accent_text_on: lerp_rgba(g.accent_text_on, o.accent_text_on, surf_t),
+
+            danger: lerp_rgba(g.danger, o.danger, surf_t),
+        }
+    }
+
+    fn with_accent_for_mode(cfg: &AppConfig, accent: RgbColor, mode: AppearanceMode) -> Self {
+
         let frost = cfg.glass_frost.clamp(0.0, 1.0);
 
         let lum = 0.2126 * (accent.r as f32 / 255.0)
@@ -85,9 +168,9 @@ impl ThemeTokens {
             rgba(248, 250, 252, 0.98)
         };
 
-        if cfg.appearance_mode == AppearanceMode::OledBlack {
+        if mode == AppearanceMode::OledBlack {
             return Self {
-                oled_black: true,
+                oled_t: 1.0,
                 shell_sheen_top: rgba(0, 0, 0, 1.0),
                 shell_sheen_bottom: rgba(0, 0, 0, 1.0),
                 shell_highlight_top: rgba(0, 0, 0, 0.0),
@@ -130,7 +213,7 @@ impl ThemeTokens {
         }
 
         Self {
-            oled_black: false,
+            oled_t: 0.0,
             // Deep smoked iOS/macOS-style dark liquid glass
             shell_sheen_top: rgba(20, 24, 34, 0.28),
             shell_sheen_bottom: rgba(7, 9, 14, 0.48 + frost * 0.18),

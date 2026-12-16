@@ -766,9 +766,10 @@ fn draw_split_controls_pane(
     let cx = pane.x + pane.w * 0.5;
     let art_rect = RectF::new(cx - art_size * 0.5, top_y, art_size, art_size);
 
-    if !tokens.oled_black {
+    let glass_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
+    if glass_glow > 0.01 {
         let mut glow_in = ambient;
-        glow_in.a = 0.22 * view_alpha;
+        glow_in.a = 0.22 * view_alpha * glass_glow;
         let mut glow_out = ambient;
         glow_out.a = 0.0;
         renderer.draw_radial_glow(

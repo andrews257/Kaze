@@ -151,29 +151,22 @@ fn draw_search_box(
     });
 
     if state.clip_search_active {
-        if tokens.oled_black {
-            renderer.draw_rounded_card(
-                rect,
-                10.5,
-                tokens.surface_sunken,
-                Some(tokens.accent_stroke),
-            )?;
-        } else {
-            renderer.draw_glass_card(
-                rect,
-                10.5,
-                tokens.nav_pill_active_top,
-                tokens.nav_pill_active_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )?;
-        }
+        let active_bg_top = lerp_color(tokens.nav_pill_active_top, tokens.surface_sunken, tokens.oled_t);
+        let active_bg_bot = lerp_color(
+            tokens.nav_pill_active_bottom,
+            tokens.surface_sunken,
+            tokens.oled_t,
+        );
+        renderer.draw_glass_card(
+            rect,
+            10.5,
+            active_bg_top,
+            active_bg_bot,
+            tokens.accent_stroke,
+            lerp_color(tokens.card_rim_bottom, tokens.accent_stroke, tokens.oled_t),
+        )?;
     } else if search_hover > 0.01 {
-        let hover_rim = if tokens.oled_black {
-            rgba(255, 255, 255, 0.22)
-        } else {
-            tokens.card_rim_top
-        };
+        let hover_rim = lerp_color(tokens.card_rim_top, rgba(255, 255, 255, 0.22), tokens.oled_t);
         renderer.draw_rounded_card(
             rect,
             10.5,
@@ -253,11 +246,8 @@ fn draw_filter_dock(
     tokens: &ThemeTokens,
     dock_rect: RectF,
 ) -> Result<()> {
-    let (dock_bg, dock_rim) = if tokens.oled_black {
-        (tokens.surface_sunken, tokens.surface_sunken_rim)
-    } else {
-        (tokens.nav_dock_bg, tokens.nav_dock_rim)
-    };
+    let dock_bg = lerp_color(tokens.nav_dock_bg, tokens.surface_sunken, tokens.oled_t);
+    let dock_rim = lerp_color(tokens.nav_dock_rim, tokens.surface_sunken_rim, tokens.oled_t);
     renderer.draw_rounded_card(dock_rect, 10.5, dock_bg, Some(dock_rim))?;
 
     let pad = 3.0;
@@ -280,23 +270,11 @@ fn draw_filter_dock(
         });
 
         if active {
-            if tokens.oled_black {
-                renderer.draw_rounded_card(
-                    seg_rect,
-                    8.0,
-                    rgba(255, 255, 255, 0.11),
-                    Some(rgba(255, 255, 255, 0.17)),
-                )?;
-            } else {
-                renderer.draw_glass_card(
-                    seg_rect,
-                    8.0,
-                    tokens.nav_pill_active_top,
-                    tokens.nav_pill_active_bottom,
-                    tokens.card_rim_top,
-                    tokens.card_rim_bottom,
-                )?;
-            }
+            let ft = lerp_color(tokens.nav_pill_active_top, rgba(255, 255, 255, 0.11), tokens.oled_t);
+            let fb = lerp_color(tokens.nav_pill_active_bottom, rgba(255, 255, 255, 0.11), tokens.oled_t);
+            let rt = lerp_color(tokens.card_rim_top, rgba(255, 255, 255, 0.17), tokens.oled_t);
+            let rb = lerp_color(tokens.card_rim_bottom, rgba(255, 255, 255, 0.17), tokens.oled_t);
+            renderer.draw_glass_card(seg_rect, 8.0, ft, fb, rt, rb)?;
             let ind_w = 16.0;
             let ind_rect = RectF::new(
                 seg_rect.x + (seg_rect.w - ind_w) * 0.5,
@@ -347,28 +325,23 @@ fn draw_clear_button(
         });
     }
 
-    if tokens.oled_black {
-        let fill = lerp_color(
-            rgba(255, 255, 255, 0.04),
-            rgba(242, 95, 92, 0.16),
-            clear_hover,
-        );
-        let rim = lerp_color(
-            rgba(255, 255, 255, 0.10),
-            tokens.danger,
-            clear_hover,
-        );
-        renderer.draw_rounded_card(rect, 10.5, fill, Some(rim))?;
-    } else {
-        renderer.draw_glass_card(
-            rect,
-            10.5,
-            lerp_color(tokens.card_top, rgba(242, 95, 92, 0.22), clear_hover),
-            lerp_color(tokens.card_bottom, rgba(242, 95, 92, 0.08), clear_hover),
-            lerp_color(tokens.card_rim_top, tokens.danger, clear_hover),
-            tokens.card_rim_bottom,
-        )?;
-    }
+    let oled_fill = lerp_color(
+        rgba(255, 255, 255, 0.04),
+        rgba(242, 95, 92, 0.16),
+        clear_hover,
+    );
+    let glass_ft = lerp_color(tokens.card_top, rgba(242, 95, 92, 0.22), clear_hover);
+    let glass_fb = lerp_color(tokens.card_bottom, rgba(242, 95, 92, 0.08), clear_hover);
+    let oled_rim = lerp_color(rgba(255, 255, 255, 0.10), tokens.danger, clear_hover);
+    let glass_rt = lerp_color(tokens.card_rim_top, tokens.danger, clear_hover);
+    renderer.draw_glass_card(
+        rect,
+        10.5,
+        lerp_color(glass_ft, oled_fill, tokens.oled_t),
+        lerp_color(glass_fb, oled_fill, tokens.oled_t),
+        lerp_color(glass_rt, oled_rim, tokens.oled_t),
+        lerp_color(tokens.card_rim_bottom, oled_rim, tokens.oled_t),
+    )?;
 
     let fg = if !has_unpinned {
         let mut c = tokens.text_muted;
@@ -394,23 +367,15 @@ fn draw_panel_frame(
     rect: RectF,
     radius: f32,
 ) -> Result<()> {
-    if tokens.oled_black {
-        renderer.draw_rounded_card(
-            rect,
-            radius,
-            rgba(0, 0, 0, 0.0),
-            Some(rgba(255, 255, 255, 0.11)),
-        )
-    } else {
-        renderer.draw_glass_card(
-            rect,
-            radius,
-            tokens.card_top,
-            tokens.card_bottom,
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )
-    }
+    let oled_rim = rgba(255, 255, 255, 0.11);
+    renderer.draw_glass_card(
+        rect,
+        radius,
+        tokens.card_top,
+        tokens.card_bottom,
+        lerp_color(tokens.card_rim_top, oled_rim, tokens.oled_t),
+        lerp_color(tokens.card_rim_bottom, oled_rim, tokens.oled_t),
+    )
 }
 
 fn draw_disabled_prompt(
@@ -500,15 +465,12 @@ fn draw_disabled_prompt(
             rect: off_rect,
             action: HitAction::DismissClipboardPrompt,
         });
-        if tokens.oled_black {
-            let h = state.hover_t(HitAction::DismissClipboardPrompt);
-            renderer.draw_rounded_card(
-                off_rect,
-                10.0,
-                rgba(255, 255, 255, 0.04 + 0.05 * h),
-                Some(rgba(255, 255, 255, 0.12 + 0.10 * h)),
-            )?;
-        } else {
+        let h = state.hover_t(HitAction::DismissClipboardPrompt);
+        let oled_fill = rgba(255, 255, 255, 0.04 + 0.05 * h);
+        let oled_rim = rgba(255, 255, 255, 0.12 + 0.10 * h);
+        if tokens.oled_t > 0.995 {
+            renderer.draw_rounded_card(off_rect, 10.0, oled_fill, Some(oled_rim))?;
+        } else if tokens.oled_t < 0.005 {
             renderer.draw_interactive_card(
                 state,
                 off_rect,
@@ -516,6 +478,17 @@ fn draw_disabled_prompt(
                 false,
                 HitAction::DismissClipboardPrompt,
                 tokens,
+            )?;
+        } else {
+            let glass_fill_t = lerp_color(tokens.card_top, tokens.card_hover_top, h);
+            let glass_fill_b = lerp_color(tokens.card_bottom, tokens.card_hover_bottom, h);
+            renderer.draw_glass_card(
+                off_rect,
+                10.0,
+                lerp_color(glass_fill_t, oled_fill, tokens.oled_t),
+                lerp_color(glass_fill_b, oled_fill, tokens.oled_t),
+                lerp_color(tokens.card_rim_top, oled_rim, tokens.oled_t),
+                lerp_color(tokens.card_rim_bottom, oled_rim, tokens.oled_t),
             )?;
         }
         renderer.draw_text(
@@ -664,61 +637,68 @@ fn draw_clip_card(
 
     let entry = &state.live.clipboard[entry_idx];
 
-    // Card Background & Border (Glass vs OLED Black)
-    if tokens.oled_black {
-        let rest_fill = rgba(0, 0, 0, 0.0);
-        let hover_fill = if entry.pinned {
-            lerp_color(rgba(255, 255, 255, 0.045), tokens.accent_soft_top, 0.32)
-        } else {
-            rgba(255, 255, 255, 0.05)
-        };
-        let rest_rim = if entry.pinned {
-            tokens.accent_stroke
-        } else {
-            rgba(255, 255, 255, 0.105)
-        };
-        let hover_rim = if entry.pinned {
-            tokens.accent
-        } else {
-            rgba(255, 255, 255, 0.23)
-        };
-        let fill = lerp_color(
-            lerp_color(rest_fill, hover_fill, row_hover),
-            tokens.accent_soft_top,
-            copy_flash,
-        );
-        let rim = lerp_color(
-            lerp_color(rest_rim, hover_rim, row_hover),
-            tokens.accent,
-            copy_flash,
-        );
-        renderer.draw_rounded_card(card, CARD_RADIUS, fill, Some(rim))?;
-    } else {
-        let mut base_ft = tokens.card_top;
-        let mut base_fb = tokens.card_bottom;
-        let mut base_rt = tokens.card_rim_top;
-        if entry.pinned {
-            base_ft = lerp_color(base_ft, tokens.accent_soft_top, 0.24);
-            base_fb = lerp_color(base_fb, tokens.accent_soft_bottom, 0.20);
-            base_rt = lerp_color(base_rt, tokens.accent_stroke, 0.55);
-        }
-        let ft = lerp_color(
-            lerp_color(base_ft, tokens.card_hover_top, row_hover),
-            tokens.accent_soft_top,
-            copy_flash,
-        );
-        let fb = lerp_color(
-            lerp_color(base_fb, tokens.card_hover_bottom, row_hover),
-            tokens.accent_soft_bottom,
-            copy_flash,
-        );
-        let rt = lerp_color(
-            lerp_color(base_rt, tokens.accent_stroke, row_hover * 0.35),
-            tokens.accent_stroke,
-            copy_flash,
-        );
-        renderer.draw_glass_card(card, CARD_RADIUS, ft, fb, rt, tokens.card_rim_bottom)?;
+    // Card Background & Border (smoothly interpolated between Glass and OLED Black)
+    let o = tokens.oled_t.clamp(0.0, 1.0);
+    let mut glass_ft = tokens.card_top;
+    let mut glass_fb = tokens.card_bottom;
+    let mut glass_rt = tokens.card_rim_top;
+    if entry.pinned {
+        glass_ft = lerp_color(glass_ft, tokens.accent_soft_top, 0.24);
+        glass_fb = lerp_color(glass_fb, tokens.accent_soft_bottom, 0.20);
+        glass_rt = lerp_color(glass_rt, tokens.accent_stroke, 0.55);
     }
+    let g_ft = lerp_color(
+        lerp_color(glass_ft, tokens.card_hover_top, row_hover),
+        tokens.accent_soft_top,
+        copy_flash,
+    );
+    let g_fb = lerp_color(
+        lerp_color(glass_fb, tokens.card_hover_bottom, row_hover),
+        tokens.accent_soft_bottom,
+        copy_flash,
+    );
+    let g_rt = lerp_color(
+        lerp_color(glass_rt, tokens.accent_stroke, row_hover * 0.35),
+        tokens.accent_stroke,
+        copy_flash,
+    );
+
+    let oled_hover_fill = if entry.pinned {
+        lerp_color(rgba(255, 255, 255, 0.045), tokens.accent_soft_top, 0.32)
+    } else {
+        rgba(255, 255, 255, 0.05)
+    };
+    let o_fill = lerp_color(
+        lerp_color(rgba(0, 0, 0, 0.0), oled_hover_fill, row_hover),
+        tokens.accent_soft_top,
+        copy_flash,
+    );
+    let o_rim = lerp_color(
+        lerp_color(
+            if entry.pinned {
+                tokens.accent_stroke
+            } else {
+                rgba(255, 255, 255, 0.105)
+            },
+            if entry.pinned {
+                tokens.accent
+            } else {
+                rgba(255, 255, 255, 0.23)
+            },
+            row_hover,
+        ),
+        tokens.accent,
+        copy_flash,
+    );
+
+    renderer.draw_glass_card(
+        card,
+        CARD_RADIUS,
+        lerp_color(g_ft, o_fill, o),
+        lerp_color(g_fb, o_fill, o),
+        lerp_color(g_rt, o_rim, o),
+        lerp_color(tokens.card_rim_bottom, o_rim, o),
+    )?;
 
     // Main Content Area (top 54px of card)
     let pad_x = 12.0;
@@ -760,11 +740,7 @@ fn draw_clip_card(
         }
         ClipboardKind::Image => {
             let stage_rect = RectF::new(card.x + 11.0, card.y + 9.0, 114.0, 54.0);
-            let stage_rim = if tokens.oled_black {
-                rgba(255, 255, 255, 0.13)
-            } else {
-                tokens.surface_sunken_rim
-            };
+            let stage_rim = lerp_color(tokens.surface_sunken_rim, rgba(255, 255, 255, 0.13), o);
             renderer.draw_rounded_card(stage_rect, 8.0, tokens.surface_sunken, Some(stage_rim))?;
 
             let inner_thumb = RectF::new(

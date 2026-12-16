@@ -588,9 +588,10 @@ fn draw_now_playing_square(
     )?;
 
     let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 14.0, 52.0, 52.0);
-    if state.live.media.active && !tokens.oled_black {
+    let glass_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
+    if state.live.media.active && glass_glow > 0.01 {
         let mut inner = renderer.cached_art_glow.unwrap_or(tokens.accent);
-        inner.a = 0.24;
+        inner.a = 0.24 * glass_glow;
         let mut outer = inner;
         outer.a = 0.0;
         renderer.draw_rounded_radial_glow(
