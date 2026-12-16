@@ -477,12 +477,13 @@ fn draw_stacked_scrolling_lyrics(
 
             let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 26.0, text_w, 52.0);
             let prev = renderer.push_scale_at(scale, stage_cx, y);
-            renderer.draw_text(
+            renderer.draw_lyric_text(
                 &line.text,
                 &renderer.font_lyric_active,
                 line_rect,
                 color,
                 TextAlign::Center,
+                focus_ease,
             )?;
             renderer.restore_transform(prev);
         }
@@ -706,7 +707,14 @@ fn draw_split_scrolling_lyrics(
             let box_h = (h / scale) + 16.0;
             let line_rect = RectF::new(text_x, y - box_h * 0.5, text_w, box_h);
             let prev = renderer.push_scale_at(scale, text_x, y);
-            renderer.draw_text(&line.text, lyric_font, line_rect, color, TextAlign::LeftCenter)?;
+            renderer.draw_lyric_text(
+                &line.text,
+                lyric_font,
+                line_rect,
+                color,
+                TextAlign::LeftCenter,
+                focus_ease,
+            )?;
             renderer.restore_transform(prev);
         }
     }

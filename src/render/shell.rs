@@ -240,12 +240,13 @@ pub fn draw_compact_notch(
             color.a *= (0.18 + 0.82 * ease).clamp(0.0, 1.0);
 
             renderer.push_clip(text_rect);
-            renderer.draw_text(
+            renderer.draw_lyric_text(
                 &line,
                 &renderer.font_label,
                 text_rect.offset(0.0, dy),
                 color,
                 TextAlign::LeftCenter,
+                ease,
             )?;
             renderer.pop_clip();
         }

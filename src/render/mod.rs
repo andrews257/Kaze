@@ -40,9 +40,11 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -105,6 +107,7 @@ pub struct GlassRenderer {
 
     set_wca: Option<SetWindowCompositionAttributeFn>,
     cached_solid: ID2D1SolidColorBrush,
+    love_rose_brush: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
     noise_brush: Option<ID2D1BitmapBrush>,
     last_composition_policy: (u32, u32),
@@ -166,6 +169,15 @@ impl GlassRenderer {
                     r: 1.0,
                     g: 1.0,
                     b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let love_rose_brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.68,
+                    b: 0.80,
                     a: 1.0,
                 },
                 None,
@@ -393,6 +405,7 @@ impl GlassRenderer {
                 font_mono,
                 set_wca,
                 cached_solid,
+                love_rose_brush,
                 round_stroke,
                 noise_brush,
                 last_composition_policy: (u32::MAX, 0),
@@ -1842,6 +1855,171 @@ impl GlassRenderer {
         }
         Ok(())
     }
+
+    /// Renders a lyric line with a subtle Easter egg: standalone "love" words are styled
+    /// in Segoe Script with a warm rose tint and soft halo glow so they stay distinct over warm backgrounds.
+    pub fn draw_lyric_text(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        rect: RectF,
+        color: D2D1_COLOR_F,
+        align: TextAlign,
+        love_glow_boost: f32,
+    ) -> Result<()> {
+        let love_ranges = find_standalone_love_ranges(text);
+        if love_ranges.is_empty() {
+            return self.draw_text(text, format, rect, color, align);
+        }
+
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+
+        unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, format, rect.w.max(4.0), rect.h.max(4.0))
+            else {
+                return self.draw_text(text, format, rect, color, align);
+            };
+            match align {
+                TextAlign::LeftCenter => {
+                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                }
+                TextAlign::Center => {
+                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                }
+                TextAlign::RightCenter => {
+                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                }
+                TextAlign::LeftTop => {
+                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                }
+            }
+
+            let base_size = format.GetFontSize();
+            let boost = love_glow_boost.clamp(0.0, 1.0);
+            let warm_rose = D2D1_COLOR_F {
+                r: 1.0,
+                g: 0.73,
+                b: 0.84,
+                a: color.a,
+            };
+            let rose_fg = lerp_color(color, warm_rose, 0.65 + 0.35 * boost);
+            self.love_rose_brush.SetColor(&rose_fg);
+
+            let glow_a = (color.a * (0.20 + 0.80 * boost)).clamp(0.0, 1.0);
+            for &(start, len) in &love_ranges {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length: len,
+                };
+                let _ = layout.SetFontFamilyName(w!("Segoe Script"), range);
+                let _ = layout.SetFontSize(base_size * 1.05, range);
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_REGULAR, range);
+                let _ = layout.SetDrawingEffect(&self.love_rose_brush, range);
+
+                if glow_a > 0.02 {
+                    let mut hit_buf = [DWRITE_HIT_TEST_METRICS::default(); 4];
+                    let mut actual = 0u32;
+                    let _ = layout.HitTestTextRange(
+                        start,
+                        len,
+                        rect.x,
+                        rect.y,
+                        Some(&mut hit_buf),
+                        &mut actual,
+                    );
+                    let count = (actual as usize).min(hit_buf.len());
+                    for m in &hit_buf[..count] {
+                        if m.width <= 1.0 || m.height <= 1.0 {
+                            continue;
+                        }
+                        let cx = m.left + m.width * 0.5;
+                        let cy = m.top + m.height * 0.62;
+                        let rx = (m.width * 0.55).max(10.0);
+                        let ry = (m.height * 0.32).max(5.0);
+                        self.draw_radial_glow(
+                            cx,
+                            cy,
+                            rx,
+                            ry,
+                            D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 0.76,
+                                b: 0.87,
+                                a: 0.12 * glow_a,
+                            },
+                            D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 0.74,
+                                b: 0.85,
+                                a: 0.0,
+                            },
+                        )?;
+                    }
+                }
+            }
+
+            let base_brush = self.solid_brush(color)?;
+            self.rt.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                &layout,
+                &base_brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Finds UTF-16 `(start, len)` spans for exact whole-word "love" matches (case-insensitive),
+/// excluding compound words like "lovesick", "lovely", "beloved", or possessives like "love's".
+fn find_standalone_love_ranges(text: &str) -> Vec<(u32, u32)> {
+    if text.len() < 4 {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut u16_pos = 0u32;
+    let mut word_start_byte: Option<usize> = None;
+    let mut word_start_u16 = 0u32;
+
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_u16 = ch.len_utf16() as u32;
+        if is_word(ch) {
+            if word_start_byte.is_none() {
+                word_start_byte = Some(byte_idx);
+                word_start_u16 = u16_pos;
+            }
+        } else if let Some(start_b) = word_start_byte.take() {
+            if text[start_b..byte_idx].eq_ignore_ascii_case("love") {
+                let tail = &text[byte_idx..];
+                let is_possessive = tail.starts_with("'s")
+                    || tail.starts_with("'S")
+                    || tail.starts_with("’s")
+                    || tail.starts_with("’S");
+                if !is_possessive {
+                    ranges.push((word_start_u16, u16_pos - word_start_u16));
+                }
+            }
+        }
+        u16_pos += ch_u16;
+    }
+    if let Some(start_b) = word_start_byte {
+        if text[start_b..].eq_ignore_ascii_case("love") {
+            ranges.push((word_start_u16, u16_pos - word_start_u16));
+        }
+    }
+    ranges
 }
 
 #[inline]
