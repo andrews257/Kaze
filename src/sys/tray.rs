@@ -1,13 +1,15 @@
 use crate::config::VisibilityMode;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
+    LoadImageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
 };
 use windows::core::PCWSTR;
 
@@ -29,7 +31,7 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let hicon = create_athena_tray_icon();
+        let hicon = load_embedded_tray_icon().unwrap_or_else(create_athena_tray_icon);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -167,7 +169,27 @@ unsafe fn append_check_item(
     let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(wide.as_ptr()));
 }
 
-/// Generates a crisp 32x32 ARGB tray icon depicting Athena's dark-glass notch & sage ring.
+fn load_embedded_tray_icon() -> Option<HICON> {
+    unsafe {
+        let hmod = GetModuleHandleW(None).ok()?;
+        let handle = LoadImageW(
+            hmod,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        if handle.0.is_null() {
+            None
+        } else {
+            Some(HICON(handle.0))
+        }
+    }
+}
+
+/// Fallback: generates a crisp 32x32 ARGB tray icon depicting Athena's dark-glass notch & sage ring.
 fn create_athena_tray_icon() -> HICON {
     const SIZE: i32 = 32;
     let mut pixels = vec![0u32; (SIZE * SIZE) as usize];

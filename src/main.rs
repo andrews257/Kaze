@@ -51,15 +51,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongW, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE,
-    IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNA, WM_CHAR,
+    GetWindowLongW, KillTimer, LoadCursorW, LoadImageW, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongW, ShowWindow, TranslateMessage,
+    GWL_EXSTYLE, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG,
+    PM_REMOVE, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNA, WM_CHAR,
     WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 
 const TIMER_ANIM: usize = 1;
 const TIMER_MONITOR: usize = 2;
@@ -105,10 +106,23 @@ fn main() {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name = w!("AthenaGlassNotchWnd");
 
+        let hicon = LoadImageW(
+            hinstance,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_SHARED | LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
+            hIcon: hicon,
+            hIconSm: hicon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
             ..Default::default()
