@@ -44,6 +44,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
@@ -1400,30 +1401,30 @@ impl GlassRenderer {
     }
 
     /// Draws a cached `DecodedThumb` (e.g. clipboard image) inside `rect`, creating its D2D bitmap & brush once.
-    pub fn draw_decoded_thumb(
+    fn cached_thumb_bitmap(
         &self,
         key: u64,
         thumb: &DecodedThumb,
-        rect: RectF,
-        radius: f32,
-    ) -> Result<bool> {
+    ) -> Option<(ID2D1Bitmap, ID2D1BitmapBrush)> {
         let mut map = self.cached_clip_bmps.borrow_mut();
         if map.len() > 160 {
             map.clear();
         }
-        let (bmp, brush) = if let Some((existing_bmp, existing_brush)) = map.get(&key) {
-            (existing_bmp.clone(), existing_brush.clone())
-        } else {
-            unsafe {
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                let Ok(created) = self.rt.CreateBitmap(
+        if let Some((existing_bmp, existing_brush)) = map.get(&key) {
+            return Some((existing_bmp.clone(), existing_brush.clone()));
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let created = self
+                .rt
+                .CreateBitmap(
                     D2D_SIZE_U {
                         width: thumb.width,
                         height: thumb.height,
@@ -1431,21 +1432,31 @@ impl GlassRenderer {
                     Some(thumb.bgra.as_ptr().cast()),
                     thumb.width * 4,
                     &props,
-                ) else {
-                    return Ok(false);
-                };
-                let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                };
-                let Ok(created_brush) = self.rt.CreateBitmapBrush(&created, Some(&brush_props), None)
-                else {
-                    return Ok(false);
-                };
-                map.insert(key, (created.clone(), created_brush.clone()));
-                (created, created_brush)
-            }
+                )
+                .ok()?;
+            let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            let created_brush = self
+                .rt
+                .CreateBitmapBrush(&created, Some(&brush_props), None)
+                .ok()?;
+            map.insert(key, (created.clone(), created_brush.clone()));
+            Some((created, created_brush))
+        }
+    }
+
+    pub fn draw_decoded_thumb(
+        &self,
+        key: u64,
+        thumb: &DecodedThumb,
+        rect: RectF,
+        radius: f32,
+    ) -> Result<bool> {
+        let Some((bmp, brush)) = self.cached_thumb_bitmap(key, thumb) else {
+            return Ok(false);
         };
 
         unsafe {
@@ -1466,6 +1477,49 @@ impl GlassRenderer {
                 rect: to_d2d_rect(rect),
                 radiusX: radius,
                 radiusY: radius,
+            };
+            self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+        Ok(true)
+    }
+
+    /// Renders a decoded thumbnail aspect-preserving (contain) centered inside `rect`.
+    pub fn draw_decoded_thumb_fit(
+        &self,
+        key: u64,
+        thumb: &DecodedThumb,
+        rect: RectF,
+        radius: f32,
+    ) -> Result<bool> {
+        let Some((bmp, brush)) = self.cached_thumb_bitmap(key, thumb) else {
+            return Ok(false);
+        };
+
+        unsafe {
+            let sz = bmp.GetSize();
+            if sz.width <= 0.0 || sz.height <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+                return Ok(false);
+            }
+            let scale = (rect.w / sz.width).min(rect.h / sz.height);
+            let draw_w = (sz.width * scale).max(1.0);
+            let draw_h = (sz.height * scale).max(1.0);
+            let draw_x = rect.x + (rect.w - draw_w) * 0.5;
+            let draw_y = rect.y + (rect.h - draw_h) * 0.5;
+
+            let mtx = windows::Foundation::Numerics::Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: draw_x,
+                M32: draw_y,
+            };
+            brush.SetTransform(&mtx);
+            let r = radius.min(draw_w * 0.25).min(draw_h * 0.25);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(RectF::new(draw_x, draw_y, draw_w, draw_h)),
+                radiusX: r,
+                radiusY: r,
             };
             self.rt.FillRoundedRectangle(&rr, &brush);
         }
@@ -1748,6 +1802,52 @@ impl GlassRenderer {
                 &brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
+    /// Draws wrapped multi-line text inside `rect` with clean character-level ellipsis trimming.
+    pub fn draw_text_wrapped(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        rect: RectF,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        if text.is_empty() || rect.w <= 4.0 || rect.h <= 4.0 {
+            return Ok(());
+        }
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, format, rect.w, rect.h)
+            else {
+                return Ok(());
+            };
+            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            if let Ok(trim_sign) = self.dwrite_factory.CreateEllipsisTrimmingSign(&layout) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&trimming, &trim_sign);
+            }
+            let brush = self.solid_brush(color)?;
+            self.rt.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                &layout,
+                &brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }
         Ok(())

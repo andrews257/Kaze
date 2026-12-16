@@ -167,7 +167,7 @@ impl TabId {
             Self::Lyrics => (730.0, 392.0),
             Self::Today => (730.0, 368.0),
             Self::Stats => (730.0, 366.0),
-            Self::Clipboard => (730.0, 396.0),
+            Self::Clipboard => (744.0, 416.0),
             Self::Apps => (730.0, 400.0),
             Self::Shelf => (730.0, 310.0),
             Self::Wallpaper => (730.0, 276.0),

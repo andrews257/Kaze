@@ -1145,3 +1145,206 @@ pub fn draw_lyrics_layout(
     }
     Ok(())
 }
+
+pub fn draw_image_icon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let frame = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 5.2,
+                top: cy - 4.0,
+                right: cx + 5.2,
+                bottom: cy + 4.0,
+            },
+            radiusX: 1.6,
+            radiusY: 1.6,
+        };
+        renderer.rt.DrawRoundedRectangle(&frame, &brush, 1.25, None);
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: cx - 2.3,
+                    y: cy - 1.4,
+                },
+                radiusX: 0.95,
+                radiusY: 0.95,
+            },
+            &brush,
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 3.6,
+                y: cy + 2.5,
+            },
+            D2D_POINT_2F {
+                x: cx - 0.6,
+                y: cy - 0.2,
+            },
+            &brush,
+            1.2,
+            Some(&renderer.round_stroke),
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 0.6,
+                y: cy - 0.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 1.4,
+                y: cy + 1.5,
+            },
+            &brush,
+            1.2,
+            Some(&renderer.round_stroke),
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx + 1.4,
+                y: cy + 1.5,
+            },
+            D2D_POINT_2F {
+                x: cx + 3.6,
+                y: cy - 0.5,
+            },
+            &brush,
+            1.2,
+            Some(&renderer.round_stroke),
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_trash(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        // Handle
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 1.6,
+                y: cy - 4.6,
+            },
+            D2D_POINT_2F {
+                x: cx + 1.6,
+                y: cy - 4.6,
+            },
+            &brush,
+            1.25,
+            Some(&renderer.round_stroke),
+        );
+        // Lid
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 4.4,
+                y: cy - 2.9,
+            },
+            D2D_POINT_2F {
+                x: cx + 4.4,
+                y: cy - 2.9,
+            },
+            &brush,
+            1.3,
+            Some(&renderer.round_stroke),
+        );
+        // Bin body
+        let body = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 3.3,
+                top: cy - 2.6,
+                right: cx + 3.3,
+                bottom: cy + 4.6,
+            },
+            radiusX: 1.2,
+            radiusY: 1.2,
+        };
+        renderer.rt.DrawRoundedRectangle(&body, &brush, 1.25, None);
+    }
+    Ok(())
+}
+
+pub fn draw_check(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 3.4 * scale,
+                y: cy + 0.2 * scale,
+            },
+            D2D_POINT_2F {
+                x: cx - 0.8 * scale,
+                y: cy + 2.8 * scale,
+            },
+            &brush,
+            1.45,
+            Some(&renderer.round_stroke),
+        );
+        renderer.rt.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 0.8 * scale,
+                y: cy + 2.8 * scale,
+            },
+            D2D_POINT_2F {
+                x: cx + 3.6 * scale,
+                y: cy - 2.6 * scale,
+            },
+            &brush,
+            1.45,
+            Some(&renderer.round_stroke),
+        );
+    }
+    Ok(())
+}
+
+pub fn draw_clipboard_icon(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let board = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 6.0,
+                top: cy - 6.5,
+                right: cx + 6.0,
+                bottom: cy + 8.0,
+            },
+            radiusX: 2.2,
+            radiusY: 2.2,
+        };
+        renderer.rt.DrawRoundedRectangle(&board, &brush, 1.4, None);
+        let clip = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: cx - 3.0,
+                top: cy - 8.2,
+                right: cx + 3.0,
+                bottom: cy - 5.0,
+            },
+            radiusX: 1.2,
+            radiusY: 1.2,
+        };
+        renderer.rt.FillRoundedRectangle(&clip, &brush);
+        for dy in [-1.4f32, 2.2] {
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 3.0,
+                    y: cy + dy,
+                },
+                D2D_POINT_2F {
+                    x: cx + 3.0,
+                    y: cy + dy,
+                },
+                &brush,
+                1.3,
+                Some(&renderer.round_stroke),
+            );
+        }
+    }
+    Ok(())
+}

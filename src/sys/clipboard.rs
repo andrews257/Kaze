@@ -107,7 +107,7 @@ impl ClipboardStore {
                     .and_then(|d| safe_clipboard_image_path(d, fname));
                 if let Some(path) = valid_path {
                     if entry.kind == ClipboardKind::Image && loaded_thumbs < 24 && path.exists() {
-                        entry.thumb = decode_png_thumb(&path, 80);
+                        entry.thumb = decode_png_thumb(&path, 180);
                         loaded_thumbs += 1;
                     }
                 } else {
@@ -256,7 +256,7 @@ impl ClipboardStore {
         let fname = format!("img_{}_{}.png", now_unix(), id);
         let out_path = self.dir.as_ref()?.join(&fname);
 
-        let (w, h, thumb, hash) = save_bmp_as_png_and_thumb(&bmp_bytes, &out_path, 80)?;
+        let (w, h, thumb, hash) = save_bmp_as_png_and_thumb(&bmp_bytes, &out_path, 180)?;
         self.next_id += 1;
 
         Some(ClipboardEntry {
