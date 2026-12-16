@@ -41,7 +41,6 @@ fn draw_stacked_lyrics_tab(
 
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
-    draw_liquid_mesh_card(renderer, state, tokens, stage, 20.0, view_alpha, ambient)?;
 
     let clip_rect = RectF::new(
         stage.x + 14.0,
@@ -65,8 +64,6 @@ fn draw_split_lyrics_tab(
 ) -> Result<()> {
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
-
-    draw_liquid_mesh_card(renderer, state, tokens, content, 20.0, view_alpha, ambient)?;
 
     // Subtle top-right corner icons (unobtrusive until hovered, matching Apple Music)
     let util_y = content.y + 12.0;
@@ -122,6 +119,31 @@ pub fn draw_oled_lyrics_backdrop(
     view_alpha: f32,
     ambient: D2D1_COLOR_F,
 ) -> Result<()> {
+    draw_fullbleed_lyrics_mesh(renderer, state, full, body_y, view_alpha, ambient, true)
+}
+
+/// Full-bleed edge-to-edge liquid color pool for Liquid Glass Lyrics mode,
+/// softly attenuated across the top nav strip so tab labels stay crisp.
+pub fn draw_glass_lyrics_backdrop(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    full: RectF,
+    body_y: f32,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+) -> Result<()> {
+    draw_fullbleed_lyrics_mesh(renderer, state, full, body_y, view_alpha, ambient, false)
+}
+
+fn draw_fullbleed_lyrics_mesh(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    full: RectF,
+    body_y: f32,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+    oled: bool,
+) -> Result<()> {
     if view_alpha <= 0.005 {
         return Ok(());
     }
@@ -137,25 +159,33 @@ pub fn draw_oled_lyrics_backdrop(
     let (s1, c1) = state.liquid_phase.sin_cos();
     let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
 
-    // Keep all color strictly below the top bezel seam so the top border stays pure #000000.
-    let top_floor = body_y + 12.0;
+    // In OLED Black, start below the top bezel seam with alpha = 0.0 so the border stays #000000.
+    // In Liquid Glass, ramp softly from the top edge through the nav strip into full color below.
+    let top_floor = if oled { body_y + 12.0 } else { body_y };
     let avail_h = (full.h - top_floor).max(60.0);
-    let grad_top_y = top_floor + avail_h * 0.06;
+    let grad_top_y = if oled {
+        top_floor + avail_h * 0.06
+    } else {
+        top_floor
+    };
 
-    // 1. Vertical base wash: 0.0 alpha at top_floor, blooming smoothly toward the bottom.
     let mut g_top = palette.mid;
-    g_top.a = 0.0;
-    let mut g_mid = palette.mid;
-    g_mid.a = 0.18 * view_alpha;
+    g_top.a = if oled { 0.0 } else { 0.075 * view_alpha };
+    let mut g_mid = if oled {
+        palette.mid
+    } else {
+        lerp_color(palette.mid, palette.light_a, 0.45)
+    };
+    g_mid.a = (if oled { 0.18 } else { 0.24 }) * view_alpha;
     let mut g_bot = lerp_color(palette.light_a, palette.light_b, 0.5 + 0.5 * s1);
-    g_bot.a = 0.24 * view_alpha;
+    g_bot.a = (if oled { 0.24 } else { 0.23 }) * view_alpha;
     let grad_stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
             color: g_top,
         },
         D2D1_GRADIENT_STOP {
-            position: 0.48,
+            position: if oled { 0.48 } else { 0.34 },
             color: g_mid,
         },
         D2D1_GRADIENT_STOP {
@@ -178,221 +208,135 @@ pub fn draw_oled_lyrics_backdrop(
         &grad_stops,
     )?;
 
-    // 2. Drifting light & midtone pools weighted toward the bottom, dying out before top_floor.
+    let clamp_ry = |py: f32, ry: f32| -> f32 {
+        if oled {
+            ry.min((py - top_floor).max(16.0))
+        } else {
+            ry
+        }
+    };
+
+    let (py1, ry1, a1, py2, ry2, a2, py3, ry3, a3) = if oled {
+        (
+            top_floor + avail_h * (0.76 + 0.07 * s1),
+            avail_h * 0.58,
+            0.20,
+            top_floor + avail_h * (0.80 - 0.07 * c1),
+            avail_h * 0.60,
+            0.19,
+            top_floor + avail_h * (0.68 - 0.06 * c2),
+            avail_h * 0.52,
+            0.175,
+        )
+    } else {
+        (
+            top_floor + avail_h * (0.42 + 0.11 * s1),
+            avail_h * 0.62,
+            0.22,
+            top_floor + avail_h * (0.74 - 0.11 * c1),
+            avail_h * 0.64,
+            0.21,
+            top_floor + avail_h * (0.48 - 0.09 * c2),
+            avail_h * 0.56,
+            0.19,
+        )
+    };
+
     let light_pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 3] = [
         (
             palette.light_a,
             full.x + full.w * (0.24 + 0.12 * c1),
-            top_floor + avail_h * (0.76 + 0.07 * s1),
+            py1,
             full.w * 0.48,
-            (avail_h * 0.58).min((top_floor + avail_h * (0.76 + 0.07 * s1) - top_floor).max(16.0)),
-            0.20 * view_alpha,
+            clamp_ry(py1, ry1),
+            a1 * view_alpha,
         ),
         (
             palette.light_b,
             full.x + full.w * (0.76 - 0.12 * s1),
-            top_floor + avail_h * (0.80 - 0.07 * c1),
+            py2,
             full.w * 0.48,
-            (avail_h * 0.60).min((top_floor + avail_h * (0.80 - 0.07 * c1) - top_floor).max(16.0)),
-            0.19 * view_alpha,
+            clamp_ry(py2, ry2),
+            a2 * view_alpha,
         ),
         (
             palette.mid,
             full.x + full.w * (0.50 + 0.15 * s2),
-            top_floor + avail_h * (0.68 - 0.06 * c2),
+            py3,
             full.w * 0.44,
-            (avail_h * 0.52).min((top_floor + avail_h * (0.68 - 0.06 * c2) - top_floor).max(16.0)),
-            0.175 * view_alpha,
+            clamp_ry(py3, ry3),
+            a3 * view_alpha,
         ),
     ];
     draw_radial_pool_list(renderer, full, 0.0, &light_pools)?;
 
-    // 3. Deep dark shadow pools pulsing with the beat in the lower area.
+    let dark_scale = if oled { 0.45 } else { 1.0 };
     let dark_a = D2D1_COLOR_F {
-        r: palette.dark_a.r * 0.45,
-        g: palette.dark_a.g * 0.45,
-        b: palette.dark_a.b * 0.45,
+        r: palette.dark_a.r * dark_scale,
+        g: palette.dark_a.g * dark_scale,
+        b: palette.dark_a.b * dark_scale,
         a: palette.dark_a.a,
     };
     let dark_b = D2D1_COLOR_F {
-        r: palette.dark_b.r * 0.45,
-        g: palette.dark_b.g * 0.45,
-        b: palette.dark_b.b * 0.45,
+        r: palette.dark_b.r * dark_scale,
+        g: palette.dark_b.g * dark_scale,
+        b: palette.dark_b.b * dark_scale,
         a: palette.dark_b.a,
     };
     let dark_c = lerp_color(dark_a, dark_b, 0.5);
+    let (dpy1, dry1, da1, dpy2, dry2, da2, dpy3, dry3, da3) = if oled {
+        (
+            top_floor + avail_h * (0.64 + 0.08 * s2),
+            avail_h * (0.36 + pulse * 0.18),
+            0.38,
+            top_floor + avail_h * (0.78 - 0.07 * c1),
+            avail_h * (0.38 + pulse * 0.18),
+            0.36,
+            top_floor + avail_h * (0.70 + 0.06 * s1),
+            avail_h * (0.32 + pulse * 0.16),
+            0.30,
+        )
+    } else {
+        (
+            top_floor + avail_h * (0.34 + 0.11 * s2),
+            avail_h * (0.46 + pulse * 0.32),
+            0.50,
+            top_floor + avail_h * (0.76 - 0.11 * c1),
+            avail_h * (0.45 + pulse * 0.32),
+            0.48,
+            top_floor + avail_h * (0.54 + 0.10 * s1),
+            avail_h * (0.38 + pulse * 0.26),
+            0.36,
+        )
+    };
+
     let dark_pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 3] = [
         (
             dark_a,
             full.x + full.w * (0.72 - 0.13 * c1),
-            top_floor + avail_h * (0.64 + 0.08 * s2),
+            dpy1,
             full.w * (0.32 + pulse * 0.24),
-            (avail_h * (0.36 + pulse * 0.18))
-                .min((top_floor + avail_h * (0.64 + 0.08 * s2) - top_floor).max(16.0)),
-            0.38 * view_alpha,
+            clamp_ry(dpy1, dry1),
+            da1 * view_alpha,
         ),
         (
             dark_b,
             full.x + full.w * (0.28 + 0.13 * s1),
-            top_floor + avail_h * (0.78 - 0.07 * c1),
+            dpy2,
             full.w * (0.31 + pulse * 0.24),
-            (avail_h * (0.38 + pulse * 0.18))
-                .min((top_floor + avail_h * (0.78 - 0.07 * c1) - top_floor).max(16.0)),
-            0.36 * view_alpha,
+            clamp_ry(dpy2, dry2),
+            da2 * view_alpha,
         ),
         (
             dark_c,
             mid_x + c2 * full.w * 0.10,
-            top_floor + avail_h * (0.70 + 0.06 * s1),
+            dpy3,
             full.w * (0.25 + pulse * 0.20),
-            (avail_h * (0.32 + pulse * 0.16))
-                .min((top_floor + avail_h * (0.70 + 0.06 * s1) - top_floor).max(16.0)),
-            0.30 * view_alpha,
+            clamp_ry(dpy3, dry3),
+            da3 * view_alpha,
         ),
     ];
     draw_radial_pool_list(renderer, full, 0.0, &dark_pools)?;
-
-    Ok(())
-}
-
-fn draw_liquid_mesh_card(
-    renderer: &GlassRenderer,
-    state: &AppState,
-    tokens: &ThemeTokens,
-    stage: RectF,
-    radius: f32,
-    view_alpha: f32,
-    ambient: D2D1_COLOR_F,
-) -> Result<()> {
-    if tokens.oled_black {
-        return Ok(());
-    }
-    let palette = renderer
-        .cached_art_palette
-        .unwrap_or_else(|| palette_from_seed(ambient));
-
-    let pulse = if state.live.media.playing {
-        state.liquid_pulse.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let rim_top = lerp_color(tokens.card_rim_top, ambient, 0.14 * view_alpha);
-    renderer.draw_glass_card(
-        stage,
-        radius,
-        tokens.card_top,
-        tokens.card_bottom,
-        rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
-    // Apple Music–style liquid mesh:
-    // 1. Steady luminous thumbnail colors drifting slowly (never flashing)
-    // 2. Deep dark shadow pools pulsing by growing & shrinking with the beat
-    let inner_radius = (radius - 1.0).max(1.0);
-    let glow_rect = RectF::new(stage.x + 1.0, stage.y + 1.0, stage.w - 2.0, stage.h - 2.0);
-    let stage_cx = stage.x + stage.w * 0.5;
-    let stage_cy = stage.y + stage.h * 0.5;
-
-    let (s1, c1) = state.liquid_phase.sin_cos();
-    let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
-
-    let grad_alpha = 0.25 * view_alpha;
-    let mut s0_col = palette.light_a;
-    let mut s1_col = palette.mid;
-    let mut s2_col = palette.light_b;
-    for c in [&mut s0_col, &mut s1_col, &mut s2_col] {
-        c.a = grad_alpha;
-    }
-    let grad_stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: s0_col,
-        },
-        D2D1_GRADIENT_STOP {
-            position: 0.48,
-            color: s1_col,
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: s2_col,
-        },
-    ];
-    let gx_off = c1 * stage.w * 0.16;
-    let gy_off = s1 * stage.h * 0.18;
-    renderer.draw_rounded_multi_gradient(
-        glow_rect,
-        inner_radius,
-        D2D_POINT_2F {
-            x: stage.x + gx_off,
-            y: stage.y + gy_off,
-        },
-        D2D_POINT_2F {
-            x: stage.x + stage.w - gx_off,
-            y: stage.y + stage.h - gy_off,
-        },
-        &grad_stops,
-    )?;
-
-    // Steady light & midtone pools
-    let light_pools = [
-        (
-            palette.light_a,
-            stage.x + stage.w * (0.24 + 0.11 * c1),
-            stage.y + stage.h * (0.28 + 0.13 * s1),
-            stage.w * 0.46,
-            stage.h * 0.68,
-            0.23 * view_alpha,
-        ),
-        (
-            palette.light_b,
-            stage.x + stage.w * (0.76 - 0.11 * s1),
-            stage.y + stage.h * (0.70 - 0.13 * c1),
-            stage.w * 0.46,
-            stage.h * 0.68,
-            0.22 * view_alpha,
-        ),
-        (
-            palette.mid,
-            stage.x + stage.w * (0.52 + 0.14 * s2),
-            stage.y + stage.h * (0.34 - 0.11 * c2),
-            stage.w * 0.44,
-            stage.h * 0.62,
-            0.20 * view_alpha,
-        ),
-    ];
-    draw_radial_pool_list(renderer, glow_rect, inner_radius, &light_pools)?;
-
-    // Dark shadow pools that pulse by expanding & contracting with the beat/bass
-    let dark_c = lerp_color(palette.dark_a, palette.dark_b, 0.5);
-    let dark_pools = [
-        (
-            palette.dark_a,
-            stage.x + stage.w * (0.72 - 0.13 * c1),
-            stage.y + stage.h * (0.26 + 0.12 * s2),
-            stage.w * (0.32 + pulse * 0.26),
-            stage.h * (0.46 + pulse * 0.36),
-            0.54 * view_alpha,
-        ),
-        (
-            palette.dark_b,
-            stage.x + stage.w * (0.28 + 0.13 * s1),
-            stage.y + stage.h * (0.74 - 0.12 * c1),
-            stage.w * (0.31 + pulse * 0.25),
-            stage.h * (0.45 + pulse * 0.35),
-            0.52 * view_alpha,
-        ),
-        (
-            dark_c,
-            stage_cx + c2 * stage.w * 0.10,
-            stage_cy + s1 * stage.h * 0.10,
-            stage.w * (0.25 + pulse * 0.22),
-            stage.h * (0.38 + pulse * 0.28),
-            0.40 * view_alpha,
-        ),
-    ];
-    draw_radial_pool_list(renderer, glow_rect, inner_radius, &dark_pools)?;
 
     Ok(())
 }

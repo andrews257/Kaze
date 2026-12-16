@@ -813,6 +813,21 @@ impl GlassRenderer {
             } else {
                 0.0
             };
+            let lyrics_backdrop_alpha = if state.expand_progress > 0.14 {
+                let raw_exp = ((state.expand_progress - 0.14) / 0.80).clamp(0.0, 1.0);
+                let exp_ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
+                let tab_t = state.spring_tab.value.clamp(0.0, 1.0);
+                let t = if !state.settings_open && state.active_tab == TabId::Lyrics {
+                    tab_t
+                } else if !state.settings_open && state.prev_tab == Some(TabId::Lyrics) {
+                    1.0 - tab_t
+                } else {
+                    0.0
+                };
+                exp_ease * t
+            } else {
+                0.0
+            };
 
             if tokens.oled_black {
                 if state.live.media.active {
@@ -839,28 +854,15 @@ impl GlassRenderer {
                     }
 
                     // Expanded Lyrics tab: bottom-weighted dark liquid pool dying out before top border.
-                    if state.expand_progress > 0.14 {
-                        let raw_exp = ((state.expand_progress - 0.14) / 0.80).clamp(0.0, 1.0);
-                        let exp_ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
-                        let tab_t = state.spring_tab.value.clamp(0.0, 1.0);
-                        let lyrics_tab_alpha = if !state.settings_open && state.active_tab == TabId::Lyrics {
-                            tab_t
-                        } else if !state.settings_open && state.prev_tab == Some(TabId::Lyrics) {
-                            1.0 - tab_t
-                        } else {
-                            0.0
-                        };
-                        let backdrop_alpha = exp_ease * lyrics_tab_alpha;
-                        if backdrop_alpha > 0.005 {
-                            lyrics::draw_oled_lyrics_backdrop(
-                                self,
-                                state,
-                                full,
-                                body.y,
-                                backdrop_alpha,
-                                glow_base,
-                            )?;
-                        }
+                    if lyrics_backdrop_alpha > 0.005 {
+                        lyrics::draw_oled_lyrics_backdrop(
+                            self,
+                            state,
+                            full,
+                            body.y,
+                            lyrics_backdrop_alpha,
+                            glow_base,
+                        )?;
                     }
                 }
 
@@ -907,39 +909,38 @@ impl GlassRenderer {
                 &hl_brush,
             );
 
-            // Ambient media color bleed (or compact hover bloom)
-            if state.live.media.active {
+            // Edge-to-edge Lyrics liquid color pool in Liquid Glass mode (softened across top nav strip)
+            if lyrics_backdrop_alpha > 0.005 {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
-                let on_lyrics_tab =
-                    state.expanded && !state.settings_open && state.active_tab == TabId::Lyrics;
+                lyrics::draw_glass_lyrics_backdrop(
+                    self,
+                    state,
+                    full,
+                    body.y,
+                    lyrics_backdrop_alpha,
+                    glow_base,
+                )?;
+            }
+
+            // Ambient media color bleed (crossfades out when Lyrics full-bleed mesh takes over)
+            if state.live.media.active && lyrics_backdrop_alpha < 0.995 {
+                let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                 let mut inner = glow_base;
                 inner.a = if state.expand_progress < 0.35 {
                     0.22
-                } else if on_lyrics_tab {
-                    0.13
                 } else {
-                    0.11
+                    0.11 * (1.0 - lyrics_backdrop_alpha)
                 };
                 let mut outer = glow_base;
                 outer.a = 0.0;
                 let gx = if state.expand_progress < 0.35 {
                     body.x + 26.0
-                } else if on_lyrics_tab {
-                    body.x + body.w * 0.5
                 } else {
                     body.x + 96.0
                 };
-                let gy = body.y + body.h * if on_lyrics_tab { 0.45 } else { 0.5 };
-                let rx = if on_lyrics_tab {
-                    (cw * 0.48).max(120.0)
-                } else {
-                    (cw * 0.45).max(80.0)
-                };
-                let ry = if on_lyrics_tab {
-                    (ch * 0.74).max(80.0)
-                } else {
-                    (ch * 0.85).max(40.0)
-                };
+                let gy = body.y + body.h * 0.5;
+                let rx = (cw * 0.45).max(80.0);
+                let ry = (ch * 0.85).max(40.0);
                 self.draw_radial_glow(gx, gy, rx, ry, inner, outer)?;
             } else if compact_hover > 0.01 {
                 let mut inner = tokens.accent;
