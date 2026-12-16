@@ -842,17 +842,30 @@ unsafe extern "system" fn wnd_proc(
                     }
                 });
             } else if event == WM_RBUTTONUP {
-                let cmd = RUNTIME.with(|cell| {
-                    let borrow = cell.borrow();
-                    let rt = borrow.as_ref()?;
-                    rt.tray.as_ref()?.show_context_menu(
-                        rt.state.config.visibility_mode,
-                        rt.state.expanded,
-                        rt.state.config.launch_on_startup,
-                    )
-                });
-                if let Some(cmd) = cmd {
-                    handle_tray_command(cmd);
+                static TRAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+                if TRAY_MENU_OPEN
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let menu_args = RUNTIME.with(|cell| {
+                        let borrow = cell.borrow();
+                        let rt = borrow.as_ref()?;
+                        rt.tray.as_ref()?;
+                        Some((
+                            rt.hwnd,
+                            rt.state.config.visibility_mode,
+                            rt.state.expanded,
+                            rt.state.config.launch_on_startup,
+                        ))
+                    });
+                    // Drop the RUNTIME borrow before TrackPopupMenu pumps modal messages.
+                    let cmd = menu_args.and_then(|(hwnd, mode, expanded, startup)| {
+                        TrayIcon::show_context_menu_for_hwnd(hwnd, mode, expanded, startup)
+                    });
+                    TRAY_MENU_OPEN.store(false, Ordering::Release);
+                    if let Some(cmd) = cmd {
+                        handle_tray_command(cmd);
+                    }
                 }
             }
             LRESULT(0)
