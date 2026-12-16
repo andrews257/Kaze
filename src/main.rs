@@ -13,6 +13,7 @@ use crate::sys::fullscreen::{
     is_cursor_in_top_trigger, is_fullscreen_app_active, primary_monitor_rect,
 };
 use crate::sys::lyrics::LyricOffsetStore;
+use crate::sys::power::read_power_status;
 use crate::sys::shelf::{
     start_ole_drag_out, AthenaDropTarget, WM_SHELF_DRAG_LEAVE, WM_SHELF_DRAG_OVER,
     WM_SHELF_DROPPED,
@@ -66,6 +67,7 @@ const TIMER_ANIM: usize = 1;
 const TIMER_MONITOR: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+const WM_POWERBROADCAST: u32 = 0x0218;
 
 struct Runtime {
     hwnd: HWND,
@@ -229,6 +231,14 @@ unsafe extern "system" fn wnd_proc(
             let mut state = AppState::new(cfg);
             state.lyric_offsets = LyricOffsetStore::load_default();
             state.spectrum = AudioSpectrum::spawn();
+            let init_power = read_power_status();
+            let _ = state.sync_power_events(&init_power);
+            state.live.power = init_power;
+            let (init_cw, init_ch) = state.compact_target_size();
+            state.anim_w = init_cw;
+            state.anim_h = init_ch;
+            state.spring_w.set(init_cw);
+            state.spring_h.set(init_ch);
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let dpi_scale = dpi / 96.0;
 
@@ -332,8 +342,13 @@ unsafe extern "system" fn wnd_proc(
                     if rt.state.active_drag == Some(ActiveDrag::Brightness) {
                         next.controls.brightness = rt.state.live.controls.brightness;
                     }
+                    next.power = read_power_status();
                     rt.state.live = next;
                 }
+                let power_banner_triggered = {
+                    let info = rt.state.live.power.clone();
+                    rt.state.sync_power_events(&info)
+                };
                 if !rt.state.wallpaper_accent_seeded
                     && rt.state.live.active_wallpaper_accent.is_some()
                 {
@@ -374,6 +389,8 @@ unsafe extern "system" fn wnd_proc(
                     || rt.state.live.active_wallpaper_accent != prev_wp_accent
                     || rt.state.has_synced_lyrics() != prev_has_lyrics
                     || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
+                    || power_banner_triggered
+                    || rt.state.is_battery_banner_active()
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
                 {
@@ -561,6 +578,14 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    sync_live_power(rt);
+                }
+            });
+            LRESULT(1)
         }
         WM_MOUSELEAVE => {
             RUNTIME.with(|cell| {
@@ -1035,15 +1060,23 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         ensure_anim_timer(rt);
     }
 
-    // 1b. Expire temporary lyrics-loading hold if no synced lyrics arrived
-    if rt.state.refresh_lyrics_hold() {
+    // 1b. Expire temporary lyrics-loading hold or battery event banner, refresh clock & power
+    if rt.state.refresh_lyrics_hold() || rt.state.refresh_battery_banner() {
         rt.state.dirty = true;
         ensure_anim_timer(rt);
+    }
+    sync_live_power(rt);
+    if rt.state.refresh_idle_clock() && !rt.state.expanded && !rt.state.live.media.active {
+        rt.state.dirty = true;
+        if rt.window_visible && !rt.anim_timer_active {
+            present_now(rt);
+        }
     }
 
     // 2. Top-edge hover peek logic when hidden
     let needs_peek_check = !rt.state.expanded
         && !rt.state.is_lyrics_sticky()
+        && !rt.state.is_battery_banner_active()
         && matches!(
             rt.state.config.visibility_mode,
             VisibilityMode::SmartFullscreenHide | VisibilityMode::AutoHideTopHover
@@ -1115,6 +1148,19 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     }
 }
 
+unsafe fn sync_live_power(rt: &mut Runtime) {
+    let info = read_power_status();
+    let changed = rt.state.sync_power_events(&info);
+    rt.state.live.power = info;
+    if changed {
+        rt.state.dirty = true;
+        if !rt.state.should_hide() {
+            ensure_visible(rt);
+        }
+        ensure_anim_timer(rt);
+    }
+}
+
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
     let auto_lyrics = !settings
         && !rt.state.shelf_drag_hover
@@ -1134,6 +1180,9 @@ unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
         rt.state.tab_pill_init = false;
     }
     rt.state.peeking = false;
+    rt.state.battery_banner = None;
+    rt.state.battery_banner_started = None;
+    rt.state.battery_banner_until = None;
     rt.state.dirty = true;
     ensure_visible(rt);
     sync_window_visibility(rt);

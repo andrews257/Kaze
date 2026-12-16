@@ -175,8 +175,8 @@ impl ThemeTokens {
                 shell_sheen_bottom: rgba(0, 0, 0, 1.0),
                 shell_highlight_top: rgba(0, 0, 0, 0.0),
                 shell_highlight_bottom: rgba(0, 0, 0, 0.0),
-                rim_top: rgba(255, 255, 255, 0.09),
-                rim_outer: rgba(255, 255, 255, 0.045),
+                rim_top: rgba(0, 0, 0, 0.0),
+                rim_outer: rgba(0, 0, 0, 0.0),
                 rim_inner: rgba(0, 0, 0, 0.0),
 
                 // Borderless floating text on pure #000000 (no glass cards)
@@ -305,12 +305,18 @@ pub mod metrics {
     /// Top gap in Floating Pill posture.
     pub const FLOATING_TOP_GAP: f32 = 10.0;
 
-    /// Sleek, thin, blank glass notch dimensions when idle.
-    pub const COMPACT_WIDTH: f32 = 152.0;
-    pub const COMPACT_HEIGHT: f32 = 18.0;
+    /// Sleek, compact notch dimensions when idle (Time + Battery on laptops, Time on desktops).
+    pub const COMPACT_WIDTH: f32 = 172.0;
+    pub const COMPACT_DESKTOP_WIDTH: f32 = 112.0;
+    pub const COMPACT_HEIGHT: f32 = 24.0;
+    /// Compact battery event pill dimensions (plugged in / unplugged / low-battery warning).
+    pub const COMPACT_BATTERY_BANNER_WIDTH: f32 = 258.0;
+    pub const COMPACT_BATTERY_BANNER_HEIGHT: f32 = 38.0;
     /// Compact Now Playing pill dimensions when active media is detected.
     pub const COMPACT_MEDIA_WIDTH: f32 = 344.0;
     pub const COMPACT_MEDIA_HEIGHT: f32 = 38.0;
+    /// Uniform scale multiplier for the compact notch when hovered.
+    pub const COMPACT_MEDIA_HOVER_SCALE: f32 = 1.14;
     pub const NAV_BAR_HEIGHT: f32 = 48.0;
     /// Minimum expanded width so all 8 tabs + utility buttons always stay on one crisp line.
     pub const MIN_EXPANDED_WIDTH: f32 = 656.0;

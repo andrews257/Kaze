@@ -286,6 +286,15 @@ pub struct LocalCalendarInfo {
     pub week_days: Vec<WeekDayItem>,
 }
 
+pub fn read_compact_time() -> String {
+    let st: SYSTEMTIME = unsafe { GetLocalTime() };
+    let hour12 = match st.wHour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{}:{:02}", hour12, st.wMinute)
+}
+
 pub fn read_local_calendar() -> LocalCalendarInfo {
     let st: SYSTEMTIME = unsafe { GetLocalTime() };
 

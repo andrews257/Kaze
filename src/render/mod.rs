@@ -852,6 +852,8 @@ impl GlassRenderer {
             let oled_t = tokens.oled_t.clamp(0.0, 1.0);
             let glass_t = 1.0 - oled_t;
 
+            let compact_banner = state.expand_progress < 0.35 && state.is_battery_banner_active();
+
             if glass_t > 0.005 {
                 // Subtle top-curved liquid-glass reflection band across upper ~38%
                 let hl_h = (body.h * 0.38).clamp(6.0, 140.0);
@@ -879,8 +881,8 @@ impl GlassRenderer {
                     )?;
                 }
 
-                // Ambient media color bleed (crossfades out when Lyrics full-bleed mesh takes over)
-                if state.live.media.active && lyrics_backdrop_alpha < 0.995 {
+                // Ambient media color bleed (crossfades out when Lyrics full-bleed mesh or battery banner takes over)
+                if state.live.media.active && lyrics_backdrop_alpha < 0.995 && !compact_banner {
                     let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                     let mut inner = glow_base;
                     inner.a = if state.expand_progress < 0.35 {
@@ -899,7 +901,7 @@ impl GlassRenderer {
                     let rx = (cw * 0.45).max(80.0);
                     let ry = (ch * 0.85).max(40.0);
                     self.draw_radial_glow(gx, gy, rx, ry, inner, outer)?;
-                } else if compact_hover > 0.01 {
+                } else if compact_hover > 0.01 && !compact_banner {
                     let mut inner = tokens.accent;
                     inner.a = 0.18 * compact_hover * glass_t;
                     let mut outer = tokens.accent;
@@ -922,7 +924,7 @@ impl GlassRenderer {
                 }
             }
 
-            if oled_t > 0.005 && state.live.media.active {
+            if oled_t > 0.005 && state.live.media.active && !compact_banner {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
 
                 if state.expand_progress < 0.35 {
@@ -955,32 +957,33 @@ impl GlassRenderer {
                 }
             }
 
-            // Outer & inner optical rims (fade smoothly between Liquid Glass and OLED hairline)
-            let show_rim = glass_t > 0.01
-                || state.expand_progress >= 0.05
-                || state.config.posture == Posture::FloatingPill
-                || compact_hover >= 0.05;
-            if show_rim {
-                let hover_w = 0.55 - 0.10 * oled_t;
-                let rim_top = lerp_color(tokens.rim_top, tokens.accent_stroke, compact_hover * hover_w);
+            // Outer & inner optical glass rims (Liquid Glass only; fades cleanly out in OLED Black)
+            if glass_t > 0.005 {
+                let rim_top = lerp_color(
+                    tokens.rim_top,
+                    tokens.accent_stroke,
+                    compact_hover * 0.55 * glass_t,
+                );
                 let rim_outer = lerp_color(
                     tokens.rim_outer,
                     tokens.accent_soft_bottom,
-                    compact_hover * (hover_w - 0.10),
+                    compact_hover * 0.45 * glass_t,
                 );
-                let rim = self.vertical_gradient_brush(
-                    body.y,
-                    body.y + body.h,
-                    rim_top,
-                    rim_outer,
-                )?;
-                let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: to_d2d_rect(rim_rect),
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                };
-                self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+                if rim_top.a > 0.002 || rim_outer.a > 0.002 {
+                    let rim = self.vertical_gradient_brush(
+                        body.y,
+                        body.y + body.h,
+                        rim_top,
+                        rim_outer,
+                    )?;
+                    let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(rim_rect),
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+                }
             }
 
             // Inner hairline highlight along the visible glass edge (fades out via rim_inner)

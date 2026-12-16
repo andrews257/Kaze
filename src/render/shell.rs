@@ -2,13 +2,14 @@ use crate::render::{
     apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, lerp_color, lyrics, power,
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
-use crate::state::{AppState, HitAction, HitRegion, RectF, TabId};
-use crate::theme::{metrics, ThemeTokens};
+use crate::state::{AppState, BatteryBannerKind, HitAction, HitRegion, RectF, TabId};
+use crate::theme::{metrics, rgba, ThemeTokens};
+use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::core::Result;
 
-/// Renders the compact notch: sleek frosted glass with hover bloom when idle,
-/// or smooth Now Playing pill with reactive 5-bar equalizer when media is active.
+/// Renders the compact notch: priority battery event banners (even over music / fullscreen),
+/// sleek Time + minimal Battery pill when idle, or reactive Now Playing pill when media is active.
 pub fn draw_compact_notch(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -20,59 +21,467 @@ pub fn draw_compact_notch(
         action: HitAction::ExpandPill,
     });
 
+    if let Some(banner) = state.battery_banner {
+        if state.is_battery_banner_active() {
+            return draw_compact_battery_banner(renderer, state, tokens, body, banner);
+        }
+    }
+
     if !state.live.media.active {
-        let hover_t = state.hover_t(HitAction::ExpandPill);
-        if hover_t > 0.01 {
-            let hover_fill = D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.09 * hover_t,
-            };
-            let pad_x = 4.0 - hover_t * 2.0;
+        return draw_compact_idle_notch(renderer, state, tokens, body);
+    }
+
+    // Smoothly fade in compact media content as the notch widens
+    let media_hover_t = state
+        .hover_t(HitAction::ExpandPill)
+        .max(state.hover_t(HitAction::ToggleLyrics))
+        .max(state.hover_t(HitAction::MediaPrev))
+        .max(state.hover_t(HitAction::MediaPlayPause))
+        .max(state.hover_t(HitAction::MediaNext));
+    let s = if state.expand_progress <= 0.02 {
+        (body.h / metrics::COMPACT_MEDIA_HEIGHT).clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE)
+    } else {
+        1.0 + (metrics::COMPACT_MEDIA_HOVER_SCALE - 1.0) * media_hover_t
+    };
+    let unscaled_body = RectF::new(body.x, body.y, body.w / s, body.h / s);
+
+    let media_alpha = ((unscaled_body.w - 190.0) / 80.0).clamp(0.0, 1.0);
+    if media_alpha <= 0.01 {
+        return Ok(());
+    }
+
+    let hit_start = state.hit_regions.len();
+    let prev_mtx = if (s - 1.0).abs() > 0.001 {
+        Some(renderer.push_scale_at(s, body.x, body.y))
+    } else {
+        None
+    };
+
+    let res = draw_compact_media_inner(renderer, state, tokens, unscaled_body, media_alpha);
+
+    if let Some(mtx) = prev_mtx {
+        renderer.restore_transform(mtx);
+        for hr in &mut state.hit_regions[hit_start..] {
+            hr.rect = RectF::new(
+                body.x + (hr.rect.x - body.x) * s,
+                body.y + (hr.rect.y - body.y) * s,
+                hr.rect.w * s,
+                hr.rect.h * s,
+            );
+        }
+    }
+
+    res
+}
+
+#[inline]
+fn battery_accent_color(pct: u8, ac_online: bool, charging: bool) -> D2D1_COLOR_F {
+    if charging || (ac_online && pct >= 100) {
+        rgba(52, 211, 153, 0.96)
+    } else if !ac_online && pct <= 10 {
+        rgba(248, 113, 113, 0.98)
+    } else if !ac_online && pct <= 20 {
+        rgba(251, 191, 36, 0.96)
+    } else {
+        rgba(244, 247, 252, 0.92)
+    }
+}
+
+fn draw_minimal_battery(
+    renderer: &GlassRenderer,
+    rect: RectF,
+    pct_fill: f32,
+    fill_color: D2D1_COLOR_F,
+    shell_color: D2D1_COLOR_F,
+) -> Result<()> {
+    let radius = (rect.h * 0.32).clamp(2.4, 4.2);
+    let mut bg = shell_color;
+    bg.a *= 0.08;
+    let mut rim = shell_color;
+    rim.a *= 0.36;
+    renderer.draw_rounded_card(rect, radius, bg, Some(rim))?;
+
+    // Right terminal micro-nub
+    let nub_h = (rect.h * 0.42).clamp(3.6, 6.0);
+    let mut nub_col = shell_color;
+    nub_col.a *= 0.42;
+    renderer.draw_rounded_card(
+        RectF::new(
+            rect.x + rect.w + 0.8,
+            rect.y + (rect.h - nub_h) * 0.5,
+            1.6,
+            nub_h,
+        ),
+        0.8,
+        nub_col,
+        None,
+    )?;
+
+    // Liquid pill fill
+    let inset = 1.6;
+    let inner_w = (rect.w - inset * 2.0).max(2.0);
+    let inner_h = (rect.h - inset * 2.0).max(2.0);
+    let clamped = pct_fill.clamp(0.0, 1.0);
+    if clamped > 0.005 {
+        let fill_w = (inner_w * clamped).max(2.4).min(inner_w);
+        renderer.draw_rounded_card(
+            RectF::new(rect.x + inset, rect.y + inset, fill_w, inner_h),
+            (radius - 1.2).max(1.2),
+            fill_color,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_compact_idle_notch(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    let hover_t = state.hover_t(HitAction::ExpandPill);
+    let s = if state.expand_progress <= 0.02 {
+        (body.h / metrics::COMPACT_HEIGHT).clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE)
+    } else {
+        1.0 + (metrics::COMPACT_MEDIA_HOVER_SCALE - 1.0) * hover_t
+    };
+    let ubody = RectF::new(body.x, body.y, body.w / s, body.h / s);
+    let prev_mtx = if (s - 1.0).abs() > 0.001 {
+        Some(renderer.push_scale_at(s, body.x, body.y))
+    } else {
+        None
+    };
+
+    let has_status_dot = state.focus_running || !state.live.shelf.is_empty();
+    let power = &state.live.power;
+    // Optical vertical centering: -0.2 DIPs in Notch posture + -0.75 DIPs for DirectWrite
+    // Segoe UI Variable Text digit cap-height (internal top leading > bottom descent).
+    let notch_bias = if state.config.posture == crate::config::Posture::Notch {
+        -0.2
+    } else {
+        0.0
+    };
+    let row_cy = ubody.y + ubody.h * 0.5 + notch_bias;
+    let text_rect_y = ubody.y + notch_bias - 0.75;
+
+    let res = (|| -> Result<()> {
+        if !power.has_battery {
+            renderer.draw_text(
+                &state.idle_time_str,
+                &renderer.font_label,
+                RectF::new(ubody.x, text_rect_y, ubody.w, ubody.h),
+                tokens.text_primary,
+                TextAlign::Center,
+            )?;
+            if has_status_dot {
+                renderer.draw_rounded_card(
+                    RectF::new(
+                        ubody.x + ubody.w - 15.0,
+                        row_cy - 2.0,
+                        4.0,
+                        4.0,
+                    ),
+                    2.0,
+                    tokens.accent,
+                    None,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Left: Crisp Time + optional Focus/Shelf status dot
+        let time_x = ubody.x + 12.0;
+        let time_w = renderer.measure_text_width(&state.idle_time_str, &renderer.font_label);
+        renderer.draw_text(
+            &state.idle_time_str,
+            &renderer.font_label,
+            RectF::new(time_x, text_rect_y, (time_w + 4.0).min(56.0), ubody.h),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        if has_status_dot {
             renderer.draw_rounded_card(
                 RectF::new(
-                    body.x + pad_x,
-                    body.y + 1.5,
-                    (body.w - pad_x * 2.0).max(8.0),
-                    (body.h - 3.0).max(4.0),
+                    time_x + time_w + 4.5,
+                    row_cy - 2.0,
+                    4.0,
+                    4.0,
                 ),
-                6.0,
-                hover_fill,
+                2.0,
+                tokens.accent,
                 None,
             )?;
         }
 
-        // Subtle centered micro-handle / status indicator inside idle notch
-        let bar_w = 24.0 + hover_t * 14.0;
-        let bar_h = 2.4;
-        let bar_rect = RectF::new(
-            body.x + (body.w - bar_w) * 0.5,
-            body.y + (body.h - bar_h) * 0.5,
-            bar_w,
-            bar_h,
-        );
-        let base_bar = if state.focus_running || !state.live.shelf.is_empty() {
-            let mut c = tokens.accent;
-            c.a = 0.55 + hover_t * 0.35;
-            c
+        // Right: Minimal Battery Pill + % (+ mini lightning bolt when charging)
+        let bat_w = 21.0;
+        let bat_h = 10.0;
+        let bat_x = ubody.x + ubody.w - 11.5 - bat_w - 2.0;
+        let bat_y = row_cy - bat_h * 0.5;
+        let fill_col = battery_accent_color(power.percent, power.ac_online, power.charging);
+        draw_minimal_battery(
+            renderer,
+            RectF::new(bat_x, bat_y, bat_w, bat_h),
+            power.percent as f32 / 100.0,
+            fill_col,
+            tokens.text_primary,
+        )?;
+
+        let pct_str = format!("{}%", power.percent);
+        let pct_col = if power.charging || (power.ac_online && power.percent >= 100) || (!power.ac_online && power.percent <= 20) {
+            fill_col
         } else {
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.14 + hover_t * 0.24,
-            }
+            tokens.text_secondary
         };
-        renderer.draw_rounded_card(bar_rect, 1.2, base_bar, None)?;
+        let pct_w = 30.0;
+        let pct_x = bat_x - 4.5 - pct_w;
+        renderer.draw_text(
+            &pct_str,
+            &renderer.font_micro,
+            RectF::new(pct_x, text_rect_y, pct_w, ubody.h),
+            pct_col,
+            TextAlign::RightCenter,
+        )?;
+
+        if power.charging {
+            let text_w = renderer.measure_text_width(&pct_str, &renderer.font_micro);
+            let bolt_cx = (bat_x - 4.5 - text_w - 5.5).max(time_x + time_w + 8.0);
+            let bolt_cy = row_cy - 0.25;
+            let bolt_prev = renderer.push_scale_at(0.50, bolt_cx, bolt_cy);
+            icons::draw_bolt(renderer, bolt_cx, bolt_cy, fill_col)?;
+            renderer.restore_transform(bolt_prev);
+        }
+
+        Ok(())
+    })();
+
+    if let Some(mtx) = prev_mtx {
+        renderer.restore_transform(mtx);
+    }
+    res
+}
+
+fn draw_compact_battery_banner(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    banner: BatteryBannerKind,
+) -> Result<()> {
+    let now = Instant::now();
+    let elapsed = state
+        .battery_banner_started
+        .map(|s| now.saturating_duration_since(s).as_secs_f32())
+        .unwrap_or(0.3);
+    let remaining = state
+        .battery_banner_until
+        .map(|u| u.saturating_duration_since(now).as_secs_f32())
+        .unwrap_or(1.0);
+
+    let in_t = (elapsed / 0.24).clamp(0.0, 1.0);
+    let out_t = (remaining / 0.30).clamp(0.0, 1.0);
+    let width_t = ((body.w - 172.0) / 56.0).clamp(0.0, 1.0);
+    let alpha = (in_t * out_t * width_t).clamp(0.0, 1.0);
+    if alpha <= 0.01 {
         return Ok(());
     }
 
-    // Smoothly fade in compact media content as the notch widens
-    let media_alpha = ((body.w - 190.0) / 80.0).clamp(0.0, 1.0);
-    if media_alpha <= 0.01 {
-        return Ok(());
+    let bt = tokens.with_alpha(alpha);
+    let pulse = 0.5 + 0.5 * state.battery_anim_phase.sin();
+    let sweep = {
+        let t = (elapsed / 0.55).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    };
+
+    let (mut semantic, title, subtitle, pct, is_critical, fill_ratio) = match banner {
+        BatteryBannerKind::PluggedIn { pct } => (
+            rgba(52, 211, 153, alpha),
+            "Charging",
+            "Plugged in".to_string(),
+            pct,
+            false,
+            (pct as f32 / 100.0) * sweep,
+        ),
+        BatteryBannerKind::Unplugged { pct } => {
+            let sub = if state.live.power.remaining_text.is_empty() {
+                "Running on battery".to_string()
+            } else {
+                state.live.power.remaining_text.clone()
+            };
+            let target = pct as f32 / 100.0;
+            let settle = target + (1.0 - sweep) * (1.0 - target).min(0.18);
+            (
+                rgba(245, 180, 75, alpha),
+                "On Battery",
+                sub,
+                pct,
+                false,
+                settle,
+            )
+        }
+        BatteryBannerKind::LowBattery { pct, threshold } => {
+            if threshold <= 10 {
+                let sub = if threshold <= 5 {
+                    "Plug in immediately"
+                } else {
+                    "Plug in now"
+                };
+                (
+                    rgba(248, 113, 113, alpha),
+                    "Critical Battery",
+                    sub.to_string(),
+                    pct,
+                    true,
+                    pct as f32 / 100.0,
+                )
+            } else {
+                (
+                    rgba(251, 191, 36, alpha),
+                    "Low Battery",
+                    "Plug in soon".to_string(),
+                    pct,
+                    false,
+                    pct as f32 / 100.0,
+                )
+            }
+        }
+        BatteryBannerKind::FullyCharged => (
+            rgba(52, 211, 153, alpha),
+            "Fully Charged",
+            "Battery at 100%".to_string(),
+            100,
+            false,
+            sweep,
+        ),
+    };
+
+    // Localized internal semantic glow (keeps OLED outer edges pure #000000)
+    let mut glow_in = semantic;
+    glow_in.a = (if is_critical {
+        0.22 + 0.14 * pulse
+    } else {
+        0.18 + 0.06 * pulse
+    }) * alpha;
+    let mut glow_out = semantic;
+    glow_out.a = 0.0;
+    renderer.draw_radial_glow(
+        body.x + 26.0,
+        body.y + body.h * 0.55,
+        82.0,
+        body.h * 0.78,
+        glow_in,
+        glow_out,
+    )?;
+
+    // Left semantic icon squircle
+    let badge = RectF::new(body.x + 10.0, body.y + (body.h - 24.0) * 0.5, 24.0, 24.0);
+    let mut badge_bg = semantic;
+    badge_bg.a = (if is_critical { 0.22 + 0.10 * pulse } else { 0.18 }) * alpha;
+    let mut badge_rim = semantic;
+    badge_rim.a = 0.44 * alpha;
+    renderer.draw_rounded_card(badge, 7.5, badge_bg, Some(badge_rim))?;
+
+    let b_cx = badge.x + badge.w * 0.5;
+    let b_cy = badge.y + badge.h * 0.5;
+    match banner {
+        BatteryBannerKind::PluggedIn { .. } => {
+            let icon_scale = 0.78 + 0.06 * pulse;
+            let prev = renderer.push_scale_at(icon_scale, b_cx, b_cy);
+            icons::draw_bolt(renderer, b_cx, b_cy, semantic)?;
+            renderer.restore_transform(prev);
+        }
+        BatteryBannerKind::FullyCharged => {
+            icons::draw_check(renderer, b_cx, b_cy, 1.05, semantic)?;
+        }
+        BatteryBannerKind::LowBattery { .. } => {
+            let icon_scale = if is_critical { 0.94 + 0.10 * pulse } else { 1.0 };
+            let prev = renderer.push_scale_at(icon_scale, b_cx, b_cy);
+            renderer.draw_rounded_card(
+                RectF::new(b_cx - 1.1, b_cy - 5.2, 2.2, 6.2),
+                1.1,
+                semantic,
+                None,
+            )?;
+            renderer.draw_rounded_card(
+                RectF::new(b_cx - 1.1, b_cy + 2.6, 2.2, 2.2),
+                1.1,
+                semantic,
+                None,
+            )?;
+            renderer.restore_transform(prev);
+        }
+        BatteryBannerKind::Unplugged { .. } => {
+            renderer.draw_rounded_card(
+                RectF::new(b_cx - 4.2, b_cy - 1.1, 8.4, 2.2),
+                1.1,
+                semantic,
+                None,
+            )?;
+        }
     }
+
+    // Right animated hero battery capsule + percentage
+    let bat_w = 28.0;
+    let bat_h = 12.5;
+    let bat_x = body.x + body.w - 11.0 - bat_w - 2.0;
+    let bat_y = body.y + (body.h - bat_h) * 0.5;
+    if is_critical {
+        semantic.a = (0.72 + 0.28 * pulse) * alpha;
+    } else if matches!(banner, BatteryBannerKind::PluggedIn { .. }) {
+        semantic.a = (0.85 + 0.15 * pulse) * alpha;
+    }
+    draw_minimal_battery(
+        renderer,
+        RectF::new(bat_x, bat_y, bat_w, bat_h),
+        fill_ratio,
+        semantic,
+        bt.text_primary,
+    )?;
+
+    let pct_str = format!("{}%", pct);
+    let pct_w = 38.0;
+    let pct_x = bat_x - 6.0 - pct_w;
+    renderer.draw_text(
+        &pct_str,
+        &renderer.font_label,
+        RectF::new(pct_x, body.y - 0.6, pct_w, body.h),
+        semantic,
+        TextAlign::RightCenter,
+    )?;
+
+    // Center-left title & subtitle
+    let text_x = badge.x + badge.w + 8.0;
+    let text_w = (pct_x - 4.0 - text_x).max(60.0);
+    renderer.draw_text(
+        title,
+        &renderer.font_label,
+        RectF::new(text_x, body.y + 4.5, text_w, 15.0),
+        bt.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    let sub_col = match banner {
+        BatteryBannerKind::Unplugged { .. } => bt.text_muted,
+        _ => semantic,
+    };
+    renderer.draw_text(
+        &subtitle,
+        &renderer.font_micro,
+        RectF::new(text_x, body.y + 19.5, text_w, 13.0),
+        sub_col,
+        TextAlign::LeftCenter,
+    )?;
+
+    Ok(())
+}
+
+fn draw_compact_media_inner(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    media_alpha: f32,
+) -> Result<()> {
     let mt = tokens.with_alpha(media_alpha);
     let ambient = renderer.cached_art_glow.unwrap_or(mt.accent);
     let mut ambient_tint = ambient;

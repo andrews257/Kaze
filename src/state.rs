@@ -1,9 +1,10 @@
 use crate::config::{AppConfig, AppearanceMode, LyricsLayout, Posture, RgbColor, VisibilityMode};
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::lyrics::LyricOffsetStore;
-use crate::sys::power::PowerAction;
+use crate::sys::power::{PowerAction, PowerStatusInfo};
 use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::stats::StatsSort;
+use crate::sys::today::read_compact_time;
 use crate::sys::worker::LiveSnapshot;
 use crate::theme::metrics;
 use std::collections::HashMap;
@@ -174,6 +175,14 @@ impl TabId {
             Self::Power => (684.0, 214.0),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryBannerKind {
+    PluggedIn { pct: u8 },
+    Unplugged { pct: u8 },
+    LowBattery { pct: u8, threshold: u8 },
+    FullyCharged,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -482,6 +491,15 @@ pub struct AppState {
     pub last_tick: Instant,
     pub dirty: bool,
     pub peek_grace_until: Option<Instant>,
+
+    // Compact idle clock & battery event banner animations
+    pub idle_time_str: String,
+    pub battery_banner: Option<BatteryBannerKind>,
+    pub battery_banner_started: Option<Instant>,
+    pub battery_banner_until: Option<Instant>,
+    pub battery_anim_phase: f32,
+    prev_power_sample: Option<(bool, bool, u8)>,
+    last_low_warn_threshold: Option<u8>,
 }
 
 impl AppState {
@@ -604,6 +622,13 @@ impl AppState {
             last_tick: Instant::now(),
             dirty: true,
             peek_grace_until: None,
+            idle_time_str: read_compact_time(),
+            battery_banner: None,
+            battery_banner_started: None,
+            battery_banner_until: None,
+            battery_anim_phase: 0.0,
+            prev_power_sample: None,
+            last_low_warn_threshold: None,
         }
     }
 
@@ -656,6 +681,116 @@ impl AppState {
 
     pub fn lyrics_tab_visible(&self) -> bool {
         self.is_lyrics_sticky() || (self.expanded && self.active_tab == TabId::Lyrics)
+    }
+
+    pub fn is_battery_banner_active(&self) -> bool {
+        !self.expanded
+            && self.battery_banner.is_some()
+            && self
+                .battery_banner_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn trigger_battery_banner(&mut self, kind: BatteryBannerKind, duration_ms: u64) {
+        let now = Instant::now();
+        self.battery_banner = Some(kind);
+        self.battery_banner_started = Some(now);
+        self.battery_banner_until = Some(now + Duration::from_millis(duration_ms));
+        self.battery_anim_phase = 0.0;
+        self.dirty = true;
+    }
+
+    /// Expires an elapsed battery banner; returns true if visibility/layout should update.
+    pub fn refresh_battery_banner(&mut self) -> bool {
+        let Some(until) = self.battery_banner_until else {
+            return false;
+        };
+        if self.expanded || Instant::now() >= until {
+            self.battery_banner = None;
+            self.battery_banner_started = None;
+            self.battery_banner_until = None;
+            return true;
+        }
+        false
+    }
+
+    /// Updates compact idle clock string; returns true if the displayed minute changed.
+    pub fn refresh_idle_clock(&mut self) -> bool {
+        let next = read_compact_time();
+        if next != self.idle_time_str {
+            self.idle_time_str = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Processes fresh battery telemetry, firing Dynamic Island banners on plug/unplug,
+    /// full charge, and descending low-battery thresholds (20%, 15%, 10%, 5%).
+    pub fn sync_power_events(&mut self, info: &PowerStatusInfo) -> bool {
+        let Some((prev_has, prev_ac, prev_pct)) = self.prev_power_sample else {
+            self.prev_power_sample = Some((info.has_battery, info.ac_online, info.percent));
+            if info.has_battery && !info.ac_online {
+                self.last_low_warn_threshold = [5u8, 10, 15, 20]
+                    .into_iter()
+                    .find(|&t| info.percent <= t);
+            }
+            return false;
+        };
+
+        self.prev_power_sample = Some((info.has_battery, info.ac_online, info.percent));
+        let mut changed =
+            prev_has != info.has_battery || prev_ac != info.ac_online || prev_pct != info.percent;
+
+        if !(info.has_battery && prev_has) {
+            return changed;
+        }
+
+        if !prev_ac && info.ac_online {
+            self.last_low_warn_threshold = None;
+            self.trigger_battery_banner(
+                BatteryBannerKind::PluggedIn { pct: info.percent },
+                2800,
+            );
+            changed = true;
+        } else if prev_ac && !info.ac_online {
+            self.last_low_warn_threshold = [5u8, 10, 15, 20]
+                .into_iter()
+                .find(|&t| info.percent <= t);
+            self.trigger_battery_banner(
+                BatteryBannerKind::Unplugged { pct: info.percent },
+                2600,
+            );
+            changed = true;
+        } else if !info.ac_online {
+            if info.percent > 22 {
+                self.last_low_warn_threshold = None;
+            } else if let Some(threshold) = [5u8, 10, 15, 20]
+                .into_iter()
+                .find(|&t| info.percent <= t)
+            {
+                let should_warn = self
+                    .last_low_warn_threshold
+                    .map_or(true, |prev_t| threshold < prev_t);
+                if should_warn {
+                    self.last_low_warn_threshold = Some(threshold);
+                    let dur = if threshold <= 10 { 3800 } else { 3200 };
+                    self.trigger_battery_banner(
+                        BatteryBannerKind::LowBattery {
+                            pct: info.percent,
+                            threshold,
+                        },
+                        dur,
+                    );
+                    changed = true;
+                }
+            }
+        } else if prev_pct < 100 && info.percent >= 100 {
+            self.trigger_battery_banner(BatteryBannerKind::FullyCharged, 2800);
+            changed = true;
+        }
+
+        changed
     }
 
     pub fn visible_tabs(&self) -> Vec<TabId> {
@@ -827,16 +962,59 @@ impl AppState {
         }
     }
 
+    pub fn is_compact_hovered(&self) -> bool {
+        !self.expanded
+            && matches!(
+                self.hover_action,
+                Some(
+                    HitAction::ExpandPill
+                        | HitAction::ToggleLyrics
+                        | HitAction::MediaPrev
+                        | HitAction::MediaPlayPause
+                        | HitAction::MediaNext
+                )
+            )
+    }
+
     pub fn compact_target_size(&self) -> (f32, f32) {
+        if self.is_battery_banner_active() {
+            return (
+                metrics::COMPACT_BATTERY_BANNER_WIDTH,
+                metrics::COMPACT_BATTERY_BANNER_HEIGHT,
+            );
+        }
         if !self.live.media.active {
-            (metrics::COMPACT_WIDTH, metrics::COMPACT_HEIGHT)
-        } else if self.lyrics_mode && self.has_synced_lyrics() {
-            let total_w = (192.0 + self.lyric_display_width).clamp(360.0, 640.0);
-            (total_w, metrics::COMPACT_MEDIA_HEIGHT)
-        } else if self.has_synced_lyrics() || self.is_lyrics_sticky() {
-            (372.0, metrics::COMPACT_MEDIA_HEIGHT)
+            let base_w = if self.live.power.has_battery {
+                metrics::COMPACT_WIDTH
+            } else {
+                metrics::COMPACT_DESKTOP_WIDTH
+            };
+            let base_h = metrics::COMPACT_HEIGHT;
+            if self.is_compact_hovered() {
+                (
+                    base_w * metrics::COMPACT_MEDIA_HOVER_SCALE,
+                    base_h * metrics::COMPACT_MEDIA_HOVER_SCALE,
+                )
+            } else {
+                (base_w, base_h)
+            }
         } else {
-            (metrics::COMPACT_MEDIA_WIDTH, metrics::COMPACT_MEDIA_HEIGHT)
+            let (base_w, base_h) = if self.lyrics_mode && self.has_synced_lyrics() {
+                let total_w = (192.0 + self.lyric_display_width).clamp(360.0, 640.0);
+                (total_w, metrics::COMPACT_MEDIA_HEIGHT)
+            } else if self.has_synced_lyrics() || self.is_lyrics_sticky() {
+                (372.0, metrics::COMPACT_MEDIA_HEIGHT)
+            } else {
+                (metrics::COMPACT_MEDIA_WIDTH, metrics::COMPACT_MEDIA_HEIGHT)
+            };
+            if self.is_compact_hovered() {
+                (
+                    base_w * metrics::COMPACT_MEDIA_HOVER_SCALE,
+                    base_h * metrics::COMPACT_MEDIA_HOVER_SCALE,
+                )
+            } else {
+                (base_w, base_h)
+            }
         }
     }
 
@@ -862,7 +1040,7 @@ impl AppState {
     }
 
     pub fn should_hide(&self) -> bool {
-        if self.expanded || self.is_lyrics_sticky() {
+        if self.expanded || self.is_lyrics_sticky() || self.is_battery_banner_active() {
             return false;
         }
         match self.config.visibility_mode {
@@ -999,6 +1177,7 @@ impl AppState {
             || self.press_anim.is_some()
             || accent_moving
             || oled_moving
+            || self.is_battery_banner_active()
             || self.shelf_drag_hover
             || self.clip_copied_flash.is_some()
             || self.focus_finished_flash.is_some()
@@ -1044,6 +1223,12 @@ impl AppState {
         self.last_tick = now;
 
         let hold_expired = self.refresh_lyrics_hold();
+        let banner_expired = self.refresh_battery_banner();
+        let mut any_moved = hold_expired || banner_expired;
+        if self.is_battery_banner_active() {
+            self.battery_anim_phase = (self.battery_anim_phase + dt * 4.2) % std::f32::consts::TAU;
+            any_moved = true;
+        }
 
         let (tw, th) = self.target_size();
         let target_hide = if self.should_hide() { 1.0 } else { 0.0 };
@@ -1056,8 +1241,6 @@ impl AppState {
         } else {
             0.0
         };
-
-        let mut any_moved = hold_expired;
 
         let oled_diff = target_oled - self.appearance_oled_anim;
         if oled_diff.abs() > 0.001 {

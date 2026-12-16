@@ -67,10 +67,16 @@ impl PowerAction {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PowerStatusInfo {
     pub summary: String,
     pub on_battery: bool,
+    pub has_battery: bool,
+    pub ac_online: bool,
+    pub charging: bool,
+    pub percent: u8,
+    pub battery_saver: bool,
+    pub remaining_text: String,
 }
 
 pub fn read_power_status() -> PowerStatusInfo {
@@ -79,38 +85,60 @@ pub fn read_power_status() -> PowerStatusInfo {
         if GetSystemPowerStatus(&mut sps).is_err() {
             return PowerStatusInfo {
                 summary: "Power ready — confirmation required".to_string(),
-                on_battery: false,
+                ..Default::default()
             };
         }
 
         let has_battery = (sps.BatteryFlag & 128) == 0 && sps.BatteryLifePercent <= 100;
         let ac_online = sps.ACLineStatus == 1;
         let charging = (sps.BatteryFlag & 8) != 0;
+        let percent = if has_battery {
+            sps.BatteryLifePercent.min(100)
+        } else {
+            100
+        };
+        let battery_saver = sps.SystemStatusFlag != 0;
+
+        let remaining_text = if has_battery
+            && !ac_online
+            && sps.BatteryLifeTime != u32::MAX
+            && sps.BatteryLifeTime > 60
+        {
+            let mins = sps.BatteryLifeTime / 60;
+            let h = mins / 60;
+            let m = mins % 60;
+            if h > 0 {
+                format!("{}h {}m left", h, m)
+            } else {
+                format!("{}m left", m)
+            }
+        } else {
+            String::new()
+        };
 
         let summary = if !has_battery {
             "AC Power connected · Desktop".to_string()
         } else if ac_online {
             if charging {
-                format!("{}% · Plugged in & charging", sps.BatteryLifePercent)
+                format!("{}% · Plugged in & charging", percent)
             } else {
-                format!("{}% · Plugged in", sps.BatteryLifePercent)
+                format!("{}% · Plugged in", percent)
             }
-        } else if sps.BatteryLifeTime != u32::MAX && sps.BatteryLifeTime > 60 {
-            let mins = sps.BatteryLifeTime / 60;
-            let h = mins / 60;
-            let m = mins % 60;
-            if h > 0 {
-                format!("Battery {}% · {}h {}m remaining", sps.BatteryLifePercent, h, m)
-            } else {
-                format!("Battery {}% · {}m remaining", sps.BatteryLifePercent, m)
-            }
+        } else if !remaining_text.is_empty() {
+            format!("Battery {}% · {}", percent, remaining_text)
         } else {
-            format!("On battery · {}%", sps.BatteryLifePercent)
+            format!("On battery · {}%", percent)
         };
 
         PowerStatusInfo {
             summary,
             on_battery: has_battery && !ac_online,
+            has_battery,
+            ac_online,
+            charging,
+            percent,
+            battery_saver,
+            remaining_text,
         }
     }
 }
