@@ -46,12 +46,15 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, SetWindowRgn, ValidateRect, HGDIOBJ,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -104,6 +107,7 @@ pub struct GlassRenderer {
     pub round_stroke: ID2D1StrokeStyle,
     noise_brush: Option<ID2D1BitmapBrush>,
     last_composition_policy: (u32, u32),
+    last_rgn_state: Option<(AppearanceMode, i32, i32, i32)>,
     last_bounds: (i32, i32, i32, i32),
     last_px_size: (u32, u32),
     last_dpi_scale: f32,
@@ -391,6 +395,7 @@ impl GlassRenderer {
                 round_stroke,
                 noise_brush,
                 last_composition_policy: (u32::MAX, 0),
+                last_rgn_state: None,
                 last_bounds: (0, 0, 0, 0),
                 last_px_size: (initial_w.max(4), initial_h.max(4)),
                 last_dpi_scale: 1.0,
@@ -415,8 +420,8 @@ impl GlassRenderer {
         }
     }
 
-    /// Applies always-on Windows Acrylic blur behind the window in Liquid Glass mode,
-    /// or disables DWM backdrop composition in OLED Black mode for pure #000000 blending.
+    /// Applies always-on Windows Acrylic blur and native DWM shadow/rounding in Liquid Glass mode,
+    /// or disables DWM backdrop composition & drop shadow in OLED Black mode for pure #000000 blending.
     pub fn sync_frosted_glass(
         &mut self,
         hwnd: HWND,
@@ -440,6 +445,48 @@ impl GlassRenderer {
         if next_policy == self.last_composition_policy {
             return;
         }
+        let prev_is_oled = self.last_composition_policy.0 == ACCENT_DISABLED;
+        let next_is_oled = appearance_mode == AppearanceMode::OledBlack;
+        if self.last_composition_policy.0 == u32::MAX || prev_is_oled != next_is_oled {
+            unsafe {
+                let (nc_policy, corner, margins) = if next_is_oled {
+                    (
+                        DWMNCRP_DISABLED.0,
+                        DWMWCP_DONOTROUND.0,
+                        MARGINS {
+                            cxLeftWidth: 0,
+                            cxRightWidth: 0,
+                            cyTopHeight: 0,
+                            cyBottomHeight: 0,
+                        },
+                    )
+                } else {
+                    (
+                        DWMNCRP_USEWINDOWSTYLE.0,
+                        DWMWCP_ROUND.0,
+                        MARGINS {
+                            cxLeftWidth: -1,
+                            cxRightWidth: -1,
+                            cyTopHeight: -1,
+                            cyBottomHeight: -1,
+                        },
+                    )
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    (&nc_policy as *const i32).cast(),
+                    4,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&corner as *const i32).cast(),
+                    4,
+                );
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+        }
         if let Some(set_wca) = self.set_wca {
             let mut policy = AccentPolicy {
                 accent_state,
@@ -457,6 +504,37 @@ impl GlassRenderer {
             }
         }
         self.last_composition_policy = next_policy;
+    }
+
+    fn sync_window_region(
+        &mut self,
+        hwnd: HWND,
+        appearance_mode: AppearanceMode,
+        px_w: i32,
+        px_h: i32,
+        dpi_scale: f32,
+    ) {
+        unsafe {
+            match appearance_mode {
+                AppearanceMode::OledBlack => {
+                    let diam = (16.0 * dpi_scale).round().max(4.0) as i32;
+                    let target = (AppearanceMode::OledBlack, px_w, px_h, diam);
+                    if self.last_rgn_state != Some(target) {
+                        let rgn = CreateRoundRectRgn(0, 0, px_w + 1, px_h + 1, diam, diam);
+                        if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, false) == 0 {
+                            let _ = DeleteObject(HGDIOBJ(rgn.0));
+                        }
+                        self.last_rgn_state = Some(target);
+                    }
+                }
+                AppearanceMode::LiquidGlass => {
+                    if self.last_rgn_state.map(|s| s.0) == Some(AppearanceMode::OledBlack) {
+                        let _ = SetWindowRgn(hwnd, None, false);
+                        self.last_rgn_state = Some((AppearanceMode::LiquidGlass, 0, 0, 0));
+                    }
+                }
+            }
+        }
     }
 
     /// Logical DIP dimensions of the HWND client canvas.
@@ -557,6 +635,7 @@ impl GlassRenderer {
                 self.last_px_size = new_px;
             }
         }
+        self.sync_window_region(hwnd, state.config.appearance_mode, px_w, px_h, dpi_scale);
 
         let (cw, ch) = Self::canvas_size_dips(state);
         let top_offset = match state.config.posture {
