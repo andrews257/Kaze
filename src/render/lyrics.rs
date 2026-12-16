@@ -146,9 +146,9 @@ pub fn draw_oled_lyrics_backdrop(
     let mut g_top = palette.mid;
     g_top.a = 0.0;
     let mut g_mid = palette.mid;
-    g_mid.a = 0.085 * view_alpha;
+    g_mid.a = 0.18 * view_alpha;
     let mut g_bot = lerp_color(palette.light_a, palette.light_b, 0.5 + 0.5 * s1);
-    g_bot.a = 0.125 * view_alpha;
+    g_bot.a = 0.24 * view_alpha;
     let grad_stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
@@ -186,7 +186,7 @@ pub fn draw_oled_lyrics_backdrop(
             top_floor + avail_h * (0.76 + 0.07 * s1),
             full.w * 0.48,
             (avail_h * 0.58).min((top_floor + avail_h * (0.76 + 0.07 * s1) - top_floor).max(16.0)),
-            0.105 * view_alpha,
+            0.20 * view_alpha,
         ),
         (
             palette.light_b,
@@ -194,7 +194,7 @@ pub fn draw_oled_lyrics_backdrop(
             top_floor + avail_h * (0.80 - 0.07 * c1),
             full.w * 0.48,
             (avail_h * 0.60).min((top_floor + avail_h * (0.80 - 0.07 * c1) - top_floor).max(16.0)),
-            0.100 * view_alpha,
+            0.19 * view_alpha,
         ),
         (
             palette.mid,
@@ -202,22 +202,22 @@ pub fn draw_oled_lyrics_backdrop(
             top_floor + avail_h * (0.68 - 0.06 * c2),
             full.w * 0.44,
             (avail_h * 0.52).min((top_floor + avail_h * (0.68 - 0.06 * c2) - top_floor).max(16.0)),
-            0.090 * view_alpha,
+            0.175 * view_alpha,
         ),
     ];
     draw_radial_pool_list(renderer, full, 0.0, &light_pools)?;
 
     // 3. Deep dark shadow pools pulsing with the beat in the lower area.
     let dark_a = D2D1_COLOR_F {
-        r: palette.dark_a.r * 0.25,
-        g: palette.dark_a.g * 0.25,
-        b: palette.dark_a.b * 0.25,
+        r: palette.dark_a.r * 0.45,
+        g: palette.dark_a.g * 0.45,
+        b: palette.dark_a.b * 0.45,
         a: palette.dark_a.a,
     };
     let dark_b = D2D1_COLOR_F {
-        r: palette.dark_b.r * 0.25,
-        g: palette.dark_b.g * 0.25,
-        b: palette.dark_b.b * 0.25,
+        r: palette.dark_b.r * 0.45,
+        g: palette.dark_b.g * 0.45,
+        b: palette.dark_b.b * 0.45,
         a: palette.dark_b.a,
     };
     let dark_c = lerp_color(dark_a, dark_b, 0.5);
@@ -229,7 +229,7 @@ pub fn draw_oled_lyrics_backdrop(
             full.w * (0.32 + pulse * 0.24),
             (avail_h * (0.36 + pulse * 0.18))
                 .min((top_floor + avail_h * (0.64 + 0.08 * s2) - top_floor).max(16.0)),
-            0.55 * view_alpha,
+            0.38 * view_alpha,
         ),
         (
             dark_b,
@@ -238,7 +238,7 @@ pub fn draw_oled_lyrics_backdrop(
             full.w * (0.31 + pulse * 0.24),
             (avail_h * (0.38 + pulse * 0.18))
                 .min((top_floor + avail_h * (0.78 - 0.07 * c1) - top_floor).max(16.0)),
-            0.52 * view_alpha,
+            0.36 * view_alpha,
         ),
         (
             dark_c,
@@ -247,7 +247,7 @@ pub fn draw_oled_lyrics_backdrop(
             full.w * (0.25 + pulse * 0.20),
             (avail_h * (0.32 + pulse * 0.16))
                 .min((top_floor + avail_h * (0.70 + 0.06 * s1) - top_floor).max(16.0)),
-            0.40 * view_alpha,
+            0.30 * view_alpha,
         ),
     ];
     draw_radial_pool_list(renderer, full, 0.0, &dark_pools)?;
