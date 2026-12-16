@@ -11,11 +11,18 @@ use windows::core::Result;
 pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
-        for (r, dy) in [(8.5f32, 3.0f32), (5.5, 3.0)] {
+        let stroke = 1.5f32;
+        let dot_r = 1.4f32;
+        let outer_r = 10.0f32;
+        // Share one origin for the dot and all three concentric arcs, centered vertically around cy.
+        let origin_y = cy + (outer_r + stroke * 0.5 - dot_r) * 0.5;
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+
+        for r in [4.0f32, 7.0, outer_r] {
             let geom = renderer.d2d_factory.CreatePathGeometry()?;
             let sink = geom.Open()?;
-            let dx = r * 0.72;
-            let y_end = cy + dy - r * 0.68;
+            let dx = r * k;
+            let y_end = origin_y - r * k;
             sink.BeginFigure(
                 D2D_POINT_2F {
                     x: cx - dx,
@@ -38,16 +45,16 @@ pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
             });
             sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
             sink.Close()?;
-            renderer.rt.DrawGeometry(&geom, &brush, 1.5, Some(&renderer.round_stroke));
+            renderer.rt.DrawGeometry(&geom, &brush, stroke, Some(&renderer.round_stroke));
         }
         renderer.rt.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F {
                     x: cx,
-                    y: cy + 4.0,
+                    y: origin_y,
                 },
-                radiusX: 1.5,
-                radiusY: 1.5,
+                radiusX: dot_r,
+                radiusY: dot_r,
             },
             &brush,
         );
