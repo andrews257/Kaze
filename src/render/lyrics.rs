@@ -475,7 +475,7 @@ fn draw_stacked_scrolling_lyrics(
             let mut color = lerp_color(base_text, ambient, focus_ease * 0.05);
             color.a = row_alpha.clamp(0.0, 1.0);
 
-            let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 26.0, text_w, 52.0);
+            let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 32.0, text_w, 64.0);
             let prev = renderer.push_scale_at(scale, stage_cx, y);
             renderer.draw_lyric_text(
                 &line.text,
@@ -621,7 +621,7 @@ fn draw_split_scrolling_lyrics(
             28.0
         } else {
             renderer
-                .measure_wrapped_text_height(&lines[i].text, lyric_font, text_w)
+                .measure_lyric_wrapped_height(&lines[i].text, lyric_font, text_w)
                 .max(28.0)
         };
         eff_h[idx] = raw_h * scale;
@@ -703,8 +703,8 @@ fn draw_split_scrolling_lyrics(
             let mut color = lerp_color(base_text, ambient, focus_ease * 0.03);
             color.a = row_alpha.clamp(0.0, 1.0);
 
-            // Box is unscaled height (`h / scale + 16`), scaled from `(text_x, y)`
-            let box_h = (h / scale) + 16.0;
+            // Box is unscaled height (`h / scale + 24`), scaled from `(text_x, y)`
+            let box_h = (h / scale) + 24.0;
             let line_rect = RectF::new(text_x, y - box_h * 0.5, text_w, box_h);
             let prev = renderer.push_scale_at(scale, text_x, y);
             renderer.draw_lyric_text(

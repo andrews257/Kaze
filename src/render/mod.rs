@@ -39,10 +39,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -1766,6 +1766,42 @@ impl GlassRenderer {
         }
     }
 
+    /// Measures wrapped lyric height accounting for inline Segoe Script "love" spans.
+    pub fn measure_lyric_wrapped_height(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_width: f32,
+    ) -> f32 {
+        let love_ranges = find_standalone_love_ranges(text);
+        if love_ranges.is_empty() {
+            return self.measure_wrapped_text_height(text, format, max_width);
+        }
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        if wide.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, format, max_width.max(40.0), 300.0)
+            else {
+                return 0.0;
+            };
+            apply_love_font_spans(&layout, &love_ranges, format.GetFontSize());
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.ceil()
+            } else {
+                0.0
+            }
+        }
+    }
+
     pub fn draw_text(
         &self,
         text: &str,
@@ -1903,6 +1939,8 @@ impl GlassRenderer {
             }
 
             let base_size = format.GetFontSize();
+            apply_love_font_spans(&layout, &love_ranges, base_size);
+
             let boost = love_glow_boost.clamp(0.0, 1.0);
             let warm_rose = D2D1_COLOR_F {
                 r: 1.0,
@@ -1919,9 +1957,6 @@ impl GlassRenderer {
                     startPosition: start,
                     length: len,
                 };
-                let _ = layout.SetFontFamilyName(w!("Segoe Script"), range);
-                let _ = layout.SetFontSize(base_size * 1.05, range);
-                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_REGULAR, range);
                 let _ = layout.SetDrawingEffect(&self.love_rose_brush, range);
 
                 if glow_a > 0.02 {
@@ -1978,6 +2013,22 @@ impl GlassRenderer {
             );
         }
         Ok(())
+    }
+}
+
+unsafe fn apply_love_font_spans(
+    layout: &IDWriteTextLayout,
+    love_ranges: &[(u32, u32)],
+    base_size: f32,
+) {
+    for &(start, len) in love_ranges {
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: start,
+            length: len,
+        };
+        let _ = layout.SetFontFamilyName(w!("Segoe Script"), range);
+        let _ = layout.SetFontSize(base_size * 1.02, range);
+        let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_REGULAR, range);
     }
 }
 
