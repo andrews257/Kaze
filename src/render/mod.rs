@@ -739,24 +739,27 @@ impl GlassRenderer {
                 if state.live.media.active {
                     let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
 
-                    // Compact Now Playing notch: keep the left-side album-art aura just like Liquid Glass.
+                    // Compact Now Playing notch: glow from the bottom-left corner, dying out before
+                    // reaching the upper bezel edge and before the lateral midpoint / lyrics button.
                     if state.expand_progress < 0.35 {
                         let compact_fade = 1.0 - (state.expand_progress / 0.35).clamp(0.0, 1.0);
                         let mut inner = glow_base;
-                        inner.a = 0.22 * compact_fade;
+                        inner.a = 0.30 * compact_fade;
                         let mut outer = glow_base;
                         outer.a = 0.0;
+                        let rx = (body.w * 0.45).min(196.0).max(72.0);
+                        let ry = (body.h * 0.84).max(16.0);
                         self.draw_radial_glow(
-                            body.x + 26.0,
-                            body.y + body.h * 0.5,
-                            (cw * 0.45).max(80.0),
-                            (ch * 0.85).max(40.0),
+                            body.x + 6.0,
+                            body.y + body.h,
+                            rx,
+                            ry,
                             inner,
                             outer,
                         )?;
                     }
 
-                    // Expanded Lyrics tab: full-bleed ultra-dark liquid color pool reaching every border.
+                    // Expanded Lyrics tab: bottom-weighted dark liquid pool dying out before top border.
                     if state.expand_progress > 0.14 {
                         let raw_exp = ((state.expand_progress - 0.14) / 0.80).clamp(0.0, 1.0);
                         let exp_ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
@@ -774,6 +777,7 @@ impl GlassRenderer {
                                 self,
                                 state,
                                 full,
+                                body.y,
                                 backdrop_alpha,
                                 glow_base,
                             )?;

@@ -96,18 +96,163 @@ fn draw_split_lyrics_tab(
     Ok(())
 }
 
-/// Full-bleed, ultra-dark liquid color pool across the entire OLED Black Lyrics shell.
+fn draw_radial_pool_list(
+    renderer: &GlassRenderer,
+    rect: RectF,
+    radius: f32,
+    pools: &[(D2D1_COLOR_F, f32, f32, f32, f32, f32)],
+) -> Result<()> {
+    for &(base_col, px, py, rx, ry, alpha) in pools {
+        let mut inner = base_col;
+        inner.a = alpha;
+        let mut outer = base_col;
+        outer.a = 0.0;
+        renderer.draw_rounded_radial_glow(rect, radius, px, py, rx, ry, inner, outer)?;
+    }
+    Ok(())
+}
+
+/// Full-bleed, bottom-weighted dark liquid color pool for OLED Black Lyrics mode.
+/// Keeps the upper bezel edge (`y <= body_y`) pure #000000 with zero hard cut.
 pub fn draw_oled_lyrics_backdrop(
     renderer: &GlassRenderer,
     state: &AppState,
     full: RectF,
+    body_y: f32,
     view_alpha: f32,
     ambient: D2D1_COLOR_F,
 ) -> Result<()> {
     if view_alpha <= 0.005 {
         return Ok(());
     }
-    draw_liquid_mesh_layers(renderer, state, full, 0.0, view_alpha, ambient, 0.26)
+    let palette = renderer
+        .cached_art_palette
+        .unwrap_or_else(|| palette_from_seed(ambient));
+    let pulse = if state.live.media.playing {
+        state.liquid_pulse.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (s1, c1) = state.liquid_phase.sin_cos();
+    let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
+
+    // Keep all color strictly below the top bezel seam so the top border stays pure #000000.
+    let top_floor = body_y + 12.0;
+    let avail_h = (full.h - top_floor).max(60.0);
+    let grad_top_y = top_floor + avail_h * 0.06;
+
+    // 1. Vertical base wash: 0.0 alpha at top_floor, blooming smoothly toward the bottom.
+    let mut g_top = palette.mid;
+    g_top.a = 0.0;
+    let mut g_mid = palette.mid;
+    g_mid.a = 0.085 * view_alpha;
+    let mut g_bot = lerp_color(palette.light_a, palette.light_b, 0.5 + 0.5 * s1);
+    g_bot.a = 0.125 * view_alpha;
+    let grad_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: g_top,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.48,
+            color: g_mid,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: g_bot,
+        },
+    ];
+    let mid_x = full.x + full.w * 0.5;
+    renderer.draw_rounded_multi_gradient(
+        full,
+        0.0,
+        D2D_POINT_2F {
+            x: mid_x,
+            y: grad_top_y,
+        },
+        D2D_POINT_2F {
+            x: mid_x,
+            y: full.y + full.h,
+        },
+        &grad_stops,
+    )?;
+
+    // 2. Drifting light & midtone pools weighted toward the bottom, dying out before top_floor.
+    let light_pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 3] = [
+        (
+            palette.light_a,
+            full.x + full.w * (0.24 + 0.12 * c1),
+            top_floor + avail_h * (0.76 + 0.07 * s1),
+            full.w * 0.48,
+            (avail_h * 0.58).min((top_floor + avail_h * (0.76 + 0.07 * s1) - top_floor).max(16.0)),
+            0.105 * view_alpha,
+        ),
+        (
+            palette.light_b,
+            full.x + full.w * (0.76 - 0.12 * s1),
+            top_floor + avail_h * (0.80 - 0.07 * c1),
+            full.w * 0.48,
+            (avail_h * 0.60).min((top_floor + avail_h * (0.80 - 0.07 * c1) - top_floor).max(16.0)),
+            0.100 * view_alpha,
+        ),
+        (
+            palette.mid,
+            full.x + full.w * (0.50 + 0.15 * s2),
+            top_floor + avail_h * (0.68 - 0.06 * c2),
+            full.w * 0.44,
+            (avail_h * 0.52).min((top_floor + avail_h * (0.68 - 0.06 * c2) - top_floor).max(16.0)),
+            0.090 * view_alpha,
+        ),
+    ];
+    draw_radial_pool_list(renderer, full, 0.0, &light_pools)?;
+
+    // 3. Deep dark shadow pools pulsing with the beat in the lower area.
+    let dark_a = D2D1_COLOR_F {
+        r: palette.dark_a.r * 0.25,
+        g: palette.dark_a.g * 0.25,
+        b: palette.dark_a.b * 0.25,
+        a: palette.dark_a.a,
+    };
+    let dark_b = D2D1_COLOR_F {
+        r: palette.dark_b.r * 0.25,
+        g: palette.dark_b.g * 0.25,
+        b: palette.dark_b.b * 0.25,
+        a: palette.dark_b.a,
+    };
+    let dark_c = lerp_color(dark_a, dark_b, 0.5);
+    let dark_pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 3] = [
+        (
+            dark_a,
+            full.x + full.w * (0.72 - 0.13 * c1),
+            top_floor + avail_h * (0.64 + 0.08 * s2),
+            full.w * (0.32 + pulse * 0.24),
+            (avail_h * (0.36 + pulse * 0.18))
+                .min((top_floor + avail_h * (0.64 + 0.08 * s2) - top_floor).max(16.0)),
+            0.55 * view_alpha,
+        ),
+        (
+            dark_b,
+            full.x + full.w * (0.28 + 0.13 * s1),
+            top_floor + avail_h * (0.78 - 0.07 * c1),
+            full.w * (0.31 + pulse * 0.24),
+            (avail_h * (0.38 + pulse * 0.18))
+                .min((top_floor + avail_h * (0.78 - 0.07 * c1) - top_floor).max(16.0)),
+            0.52 * view_alpha,
+        ),
+        (
+            dark_c,
+            mid_x + c2 * full.w * 0.10,
+            top_floor + avail_h * (0.70 + 0.06 * s1),
+            full.w * (0.25 + pulse * 0.20),
+            (avail_h * (0.32 + pulse * 0.16))
+                .min((top_floor + avail_h * (0.70 + 0.06 * s1) - top_floor).max(16.0)),
+            0.40 * view_alpha,
+        ),
+    ];
+    draw_radial_pool_list(renderer, full, 0.0, &dark_pools)?;
+
+    Ok(())
 }
 
 fn draw_liquid_mesh_card(
@@ -122,6 +267,16 @@ fn draw_liquid_mesh_card(
     if tokens.oled_black {
         return Ok(());
     }
+    let palette = renderer
+        .cached_art_palette
+        .unwrap_or_else(|| palette_from_seed(ambient));
+
+    let pulse = if state.live.media.playing {
+        state.liquid_pulse.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
     let rim_top = lerp_color(tokens.card_rim_top, ambient, 0.14 * view_alpha);
     renderer.draw_glass_card(
         stage,
@@ -137,44 +292,13 @@ fn draw_liquid_mesh_card(
     // 2. Deep dark shadow pools pulsing by growing & shrinking with the beat
     let inner_radius = (radius - 1.0).max(1.0);
     let glow_rect = RectF::new(stage.x + 1.0, stage.y + 1.0, stage.w - 2.0, stage.h - 2.0);
-    draw_liquid_mesh_layers(
-        renderer,
-        state,
-        glow_rect,
-        inner_radius,
-        view_alpha,
-        ambient,
-        1.0,
-    )
-}
-
-fn draw_liquid_mesh_layers(
-    renderer: &GlassRenderer,
-    state: &AppState,
-    glow_rect: RectF,
-    inner_radius: f32,
-    view_alpha: f32,
-    ambient: D2D1_COLOR_F,
-    light_scale: f32,
-) -> Result<()> {
-    let palette = renderer
-        .cached_art_palette
-        .unwrap_or_else(|| palette_from_seed(ambient));
-
-    let pulse = if state.live.media.playing {
-        state.liquid_pulse.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let stage = glow_rect;
     let stage_cx = stage.x + stage.w * 0.5;
     let stage_cy = stage.y + stage.h * 0.5;
 
     let (s1, c1) = state.liquid_phase.sin_cos();
     let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
 
-    let grad_alpha = 0.25 * view_alpha * light_scale;
+    let grad_alpha = 0.25 * view_alpha;
     let mut s0_col = palette.light_a;
     let mut s1_col = palette.mid;
     let mut s2_col = palette.light_b;
@@ -219,7 +343,7 @@ fn draw_liquid_mesh_layers(
             stage.y + stage.h * (0.28 + 0.13 * s1),
             stage.w * 0.46,
             stage.h * 0.68,
-            0.23 * view_alpha * light_scale,
+            0.23 * view_alpha,
         ),
         (
             palette.light_b,
@@ -227,7 +351,7 @@ fn draw_liquid_mesh_layers(
             stage.y + stage.h * (0.70 - 0.13 * c1),
             stage.w * 0.46,
             stage.h * 0.68,
-            0.22 * view_alpha * light_scale,
+            0.22 * view_alpha,
         ),
         (
             palette.mid,
@@ -235,45 +359,16 @@ fn draw_liquid_mesh_layers(
             stage.y + stage.h * (0.34 - 0.11 * c2),
             stage.w * 0.44,
             stage.h * 0.62,
-            0.20 * view_alpha * light_scale,
+            0.20 * view_alpha,
         ),
     ];
-
-    for (base_col, px, py, rx, ry, alpha) in light_pools {
-        let mut inner = base_col;
-        inner.a = alpha;
-        let mut outer = base_col;
-        outer.a = 0.0;
-        renderer.draw_rounded_radial_glow(
-            glow_rect,
-            inner_radius,
-            px,
-            py,
-            rx,
-            ry,
-            inner,
-            outer,
-        )?;
-    }
+    draw_radial_pool_list(renderer, glow_rect, inner_radius, &light_pools)?;
 
     // Dark shadow pools that pulse by expanding & contracting with the beat/bass
-    let oled_darken = if light_scale < 0.99 { 0.28 } else { 1.0 };
-    let dark_a = D2D1_COLOR_F {
-        r: palette.dark_a.r * oled_darken,
-        g: palette.dark_a.g * oled_darken,
-        b: palette.dark_a.b * oled_darken,
-        a: palette.dark_a.a,
-    };
-    let dark_b = D2D1_COLOR_F {
-        r: palette.dark_b.r * oled_darken,
-        g: palette.dark_b.g * oled_darken,
-        b: palette.dark_b.b * oled_darken,
-        a: palette.dark_b.a,
-    };
-    let dark_c = lerp_color(dark_a, dark_b, 0.5);
+    let dark_c = lerp_color(palette.dark_a, palette.dark_b, 0.5);
     let dark_pools = [
         (
-            dark_a,
+            palette.dark_a,
             stage.x + stage.w * (0.72 - 0.13 * c1),
             stage.y + stage.h * (0.26 + 0.12 * s2),
             stage.w * (0.32 + pulse * 0.26),
@@ -281,7 +376,7 @@ fn draw_liquid_mesh_layers(
             0.54 * view_alpha,
         ),
         (
-            dark_b,
+            palette.dark_b,
             stage.x + stage.w * (0.28 + 0.13 * s1),
             stage.y + stage.h * (0.74 - 0.12 * c1),
             stage.w * (0.31 + pulse * 0.25),
@@ -297,23 +392,7 @@ fn draw_liquid_mesh_layers(
             0.40 * view_alpha,
         ),
     ];
-
-    for (base_col, px, py, rx, ry, alpha) in dark_pools {
-        let mut inner = base_col;
-        inner.a = alpha;
-        let mut outer = base_col;
-        outer.a = 0.0;
-        renderer.draw_rounded_radial_glow(
-            glow_rect,
-            inner_radius,
-            px,
-            py,
-            rx,
-            ry,
-            inner,
-            outer,
-        )?;
-    }
+    draw_radial_pool_list(renderer, glow_rect, inner_radius, &dark_pools)?;
 
     Ok(())
 }
