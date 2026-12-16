@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, RgbColor};
+use crate::config::{AppConfig, AppearanceMode, RgbColor};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 #[inline]
@@ -24,6 +24,7 @@ pub fn rgb_with_alpha(c: RgbColor, a: f32) -> D2D1_COLOR_F {
 /// Centralized visual tokens for Athena's layered dark liquid-glass surfaces.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
+    pub oled_black: bool,
     /// Subtle D2D sheen drawn over the live DWM Acrylic blur (kept low-alpha so background glows through).
     pub shell_sheen_top: D2D1_COLOR_F,
     pub shell_sheen_bottom: D2D1_COLOR_F,
@@ -84,7 +85,52 @@ impl ThemeTokens {
             rgba(248, 250, 252, 0.98)
         };
 
+        if cfg.appearance_mode == AppearanceMode::OledBlack {
+            return Self {
+                oled_black: true,
+                shell_sheen_top: rgba(0, 0, 0, 1.0),
+                shell_sheen_bottom: rgba(0, 0, 0, 1.0),
+                shell_highlight_top: rgba(0, 0, 0, 0.0),
+                shell_highlight_bottom: rgba(0, 0, 0, 0.0),
+                rim_top: rgba(255, 255, 255, 0.09),
+                rim_outer: rgba(255, 255, 255, 0.045),
+                rim_inner: rgba(0, 0, 0, 0.0),
+
+                // Borderless floating text on pure #000000 (no glass cards)
+                card_top: rgba(0, 0, 0, 0.0),
+                card_bottom: rgba(0, 0, 0, 0.0),
+                card_hover_top: rgba(255, 255, 255, 0.065),
+                card_hover_bottom: rgba(255, 255, 255, 0.065),
+                card_rim_top: rgba(0, 0, 0, 0.0),
+                card_rim_bottom: rgba(0, 0, 0, 0.0),
+                card_catchlight: rgba(0, 0, 0, 0.0),
+
+                // Subtle flat matte wells & active capsules so controls remain tactile
+                surface_sunken: rgba(255, 255, 255, 0.075),
+                surface_sunken_rim: rgba(255, 255, 255, 0.11),
+                nav_dock_bg: rgba(0, 0, 0, 0.0),
+                nav_dock_rim: rgba(0, 0, 0, 0.0),
+
+                nav_pill_active_top: rgba(255, 255, 255, 0.085),
+                nav_pill_active_bottom: rgba(255, 255, 255, 0.085),
+                nav_pill_hover: rgba(255, 255, 255, 0.06),
+
+                text_primary: rgba(255, 255, 255, 0.98),
+                text_secondary: rgba(208, 212, 220, 0.86),
+                text_muted: rgba(142, 148, 160, 0.78),
+
+                accent: rgb_with_alpha(accent, 0.98),
+                accent_soft_top: rgb_with_alpha(accent, 0.16),
+                accent_soft_bottom: rgb_with_alpha(accent, 0.16),
+                accent_stroke: rgb_with_alpha(accent, 0.42),
+                accent_text_on,
+
+                danger: rgba(242, 95, 92, 0.96),
+            };
+        }
+
         Self {
+            oled_black: false,
             // Deep smoked iOS/macOS-style dark liquid glass
             shell_sheen_top: rgba(20, 24, 34, 0.28),
             shell_sheen_bottom: rgba(7, 9, 14, 0.48 + frost * 0.18),

@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, LyricsLayout, Posture, RgbColor, VisibilityMode};
+use crate::config::{AppConfig, AppearanceMode, LyricsLayout, Posture, RgbColor, VisibilityMode};
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::PowerAction;
@@ -223,6 +223,7 @@ pub enum HitAction {
     Collapse,
     SetVisibility(VisibilityMode),
     SetPosture(Posture),
+    SetAppearanceMode(AppearanceMode),
     ToggleLaunchOnStartup,
     FrostSlider,
     SelectAccent(RgbColor),
@@ -836,7 +837,7 @@ impl AppState {
         if !self.expanded {
             self.compact_target_size()
         } else if self.settings_open {
-            (720.0, 470.0)
+            (720.0, 504.0)
         } else if self.active_tab == TabId::Controls {
             match self.controls_view {
                 ControlsSubView::Main => TabId::Controls.expanded_size(),

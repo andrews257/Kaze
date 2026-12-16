@@ -96,6 +96,20 @@ fn draw_split_lyrics_tab(
     Ok(())
 }
 
+/// Full-bleed, ultra-dark liquid color pool across the entire OLED Black Lyrics shell.
+pub fn draw_oled_lyrics_backdrop(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    full: RectF,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+) -> Result<()> {
+    if view_alpha <= 0.005 {
+        return Ok(());
+    }
+    draw_liquid_mesh_layers(renderer, state, full, 0.0, view_alpha, ambient, 0.26)
+}
+
 fn draw_liquid_mesh_card(
     renderer: &GlassRenderer,
     state: &AppState,
@@ -105,16 +119,9 @@ fn draw_liquid_mesh_card(
     view_alpha: f32,
     ambient: D2D1_COLOR_F,
 ) -> Result<()> {
-    let palette = renderer
-        .cached_art_palette
-        .unwrap_or_else(|| palette_from_seed(ambient));
-
-    let pulse = if state.live.media.playing {
-        state.liquid_pulse.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
+    if tokens.oled_black {
+        return Ok(());
+    }
     let rim_top = lerp_color(tokens.card_rim_top, ambient, 0.14 * view_alpha);
     renderer.draw_glass_card(
         stage,
@@ -130,13 +137,44 @@ fn draw_liquid_mesh_card(
     // 2. Deep dark shadow pools pulsing by growing & shrinking with the beat
     let inner_radius = (radius - 1.0).max(1.0);
     let glow_rect = RectF::new(stage.x + 1.0, stage.y + 1.0, stage.w - 2.0, stage.h - 2.0);
+    draw_liquid_mesh_layers(
+        renderer,
+        state,
+        glow_rect,
+        inner_radius,
+        view_alpha,
+        ambient,
+        1.0,
+    )
+}
+
+fn draw_liquid_mesh_layers(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    glow_rect: RectF,
+    inner_radius: f32,
+    view_alpha: f32,
+    ambient: D2D1_COLOR_F,
+    light_scale: f32,
+) -> Result<()> {
+    let palette = renderer
+        .cached_art_palette
+        .unwrap_or_else(|| palette_from_seed(ambient));
+
+    let pulse = if state.live.media.playing {
+        state.liquid_pulse.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let stage = glow_rect;
     let stage_cx = stage.x + stage.w * 0.5;
     let stage_cy = stage.y + stage.h * 0.5;
 
     let (s1, c1) = state.liquid_phase.sin_cos();
     let (s2, c2) = (state.liquid_phase * 2.0).sin_cos();
 
-    let grad_alpha = 0.25 * view_alpha;
+    let grad_alpha = 0.25 * view_alpha * light_scale;
     let mut s0_col = palette.light_a;
     let mut s1_col = palette.mid;
     let mut s2_col = palette.light_b;
@@ -181,7 +219,7 @@ fn draw_liquid_mesh_card(
             stage.y + stage.h * (0.28 + 0.13 * s1),
             stage.w * 0.46,
             stage.h * 0.68,
-            0.23 * view_alpha,
+            0.23 * view_alpha * light_scale,
         ),
         (
             palette.light_b,
@@ -189,7 +227,7 @@ fn draw_liquid_mesh_card(
             stage.y + stage.h * (0.70 - 0.13 * c1),
             stage.w * 0.46,
             stage.h * 0.68,
-            0.22 * view_alpha,
+            0.22 * view_alpha * light_scale,
         ),
         (
             palette.mid,
@@ -197,7 +235,7 @@ fn draw_liquid_mesh_card(
             stage.y + stage.h * (0.34 - 0.11 * c2),
             stage.w * 0.44,
             stage.h * 0.62,
-            0.20 * view_alpha,
+            0.20 * view_alpha * light_scale,
         ),
     ];
 
@@ -219,10 +257,23 @@ fn draw_liquid_mesh_card(
     }
 
     // Dark shadow pools that pulse by expanding & contracting with the beat/bass
-    let dark_c = lerp_color(palette.dark_a, palette.dark_b, 0.5);
+    let oled_darken = if light_scale < 0.99 { 0.28 } else { 1.0 };
+    let dark_a = D2D1_COLOR_F {
+        r: palette.dark_a.r * oled_darken,
+        g: palette.dark_a.g * oled_darken,
+        b: palette.dark_a.b * oled_darken,
+        a: palette.dark_a.a,
+    };
+    let dark_b = D2D1_COLOR_F {
+        r: palette.dark_b.r * oled_darken,
+        g: palette.dark_b.g * oled_darken,
+        b: palette.dark_b.b * oled_darken,
+        a: palette.dark_b.a,
+    };
+    let dark_c = lerp_color(dark_a, dark_b, 0.5);
     let dark_pools = [
         (
-            palette.dark_a,
+            dark_a,
             stage.x + stage.w * (0.72 - 0.13 * c1),
             stage.y + stage.h * (0.26 + 0.12 * s2),
             stage.w * (0.32 + pulse * 0.26),
@@ -230,7 +281,7 @@ fn draw_liquid_mesh_card(
             0.54 * view_alpha,
         ),
         (
-            palette.dark_b,
+            dark_b,
             stage.x + stage.w * (0.28 + 0.13 * s1),
             stage.y + stage.h * (0.74 - 0.12 * c1),
             stage.w * (0.31 + pulse * 0.25),
@@ -692,18 +743,20 @@ fn draw_split_controls_pane(
     let cx = pane.x + pane.w * 0.5;
     let art_rect = RectF::new(cx - art_size * 0.5, top_y, art_size, art_size);
 
-    let mut glow_in = ambient;
-    glow_in.a = 0.22 * view_alpha;
-    let mut glow_out = ambient;
-    glow_out.a = 0.0;
-    renderer.draw_radial_glow(
-        cx,
-        art_rect.y + art_rect.h * 0.5,
-        art_size * 0.72,
-        art_size * 0.72,
-        glow_in,
-        glow_out,
-    )?;
+    if !tokens.oled_black {
+        let mut glow_in = ambient;
+        glow_in.a = 0.22 * view_alpha;
+        let mut glow_out = ambient;
+        glow_out.a = 0.0;
+        renderer.draw_radial_glow(
+            cx,
+            art_rect.y + art_rect.h * 0.5,
+            art_size * 0.72,
+            art_size * 0.72,
+            glow_in,
+            glow_out,
+        )?;
+    }
 
     if !renderer.draw_album_art(art_rect, 12.0)? {
         renderer.draw_glass_card(

@@ -1,4 +1,4 @@
-use crate::config::{ACCENT_PRESETS, Posture, VisibilityMode};
+use crate::config::{ACCENT_PRESETS, AppearanceMode, Posture, VisibilityMode};
 use crate::render::{lerp_color, GlassRenderer, TextAlign};
 use crate::state::{ActiveDrag, AppState, HitAction, HitRegion, RectF};
 use crate::theme::{rgb_with_alpha, ThemeTokens};
@@ -232,9 +232,9 @@ pub fn draw_settings_view(
         TextAlign::RightCenter,
     )?;
 
-    // --- Right Column: Posture, Glass Frost, Accent, and Weather & Location Privacy ---
+    // --- Right Column: Posture, Appearance, Glass Frost, Accent, and Weather & Location Privacy ---
     renderer.draw_text(
-        "Posture & Frosted Glass",
+        "Posture & Appearance",
         &renderer.font_label,
         RectF::new(right_x, content.y, right_w, 20.0),
         tokens.text_primary,
@@ -266,9 +266,35 @@ pub fn draw_settings_view(
         )?;
     }
 
-    // Single clean Glass Frost slider
-    let frost_pct = (state.config.glass_frost * 100.0).round() as i32;
-    let slider_card = RectF::new(right_x, content.y + 60.0, right_w, 56.0);
+    for (idx, mode) in [AppearanceMode::LiquidGlass, AppearanceMode::OledBlack]
+        .iter()
+        .enumerate()
+    {
+        let btn = RectF::new(
+            right_x + idx as f32 * (half_w + 8.0),
+            content.y + 60.0,
+            half_w,
+            30.0,
+        );
+        let active = state.config.appearance_mode == *mode;
+        let action = HitAction::SetAppearanceMode(*mode);
+        state.hit_regions.push(HitRegion { rect: btn, action });
+        renderer.draw_interactive_card(state, btn, 10.0, active, action, tokens)?;
+        renderer.draw_text(
+            mode.label(),
+            &renderer.font_small,
+            btn,
+            if active {
+                tokens.accent
+            } else {
+                tokens.text_primary
+            },
+            TextAlign::Center,
+        )?;
+    }
+
+    // Glass Frost slider (in Liquid Glass) or OLED Black summary (in OLED Black)
+    let slider_card = RectF::new(right_x, content.y + 96.0, right_w, 56.0);
     renderer.draw_glass_card(
         slider_card,
         12.0,
@@ -278,82 +304,117 @@ pub fn draw_settings_view(
         tokens.card_rim_bottom,
     )?;
 
-    renderer.draw_text(
-        "Glass Frost",
-        &renderer.font_small,
-        RectF::new(slider_card.x + 12.0, slider_card.y + 7.0, 120.0, 17.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text(
-        &format!("{}%", frost_pct),
-        &renderer.font_mono,
-        RectF::new(
-            slider_card.x + slider_card.w - 64.0,
-            slider_card.y + 7.0,
-            52.0,
-            17.0,
-        ),
-        tokens.accent,
-        TextAlign::RightCenter,
-    )?;
-
-    let track = RectF::new(
-        slider_card.x + 14.0,
-        slider_card.y + 33.0,
-        slider_card.w - 28.0,
-        10.0,
-    );
-    let track_hit = RectF::new(track.x - 4.0, track.y - 8.0, track.w + 8.0, 26.0);
-    state.frost_slider_rect = Some(track);
-    state.hit_regions.push(HitRegion {
-        rect: track_hit,
-        action: HitAction::FrostSlider,
-    });
-
-    renderer.draw_sunken_field(track, 5.0, tokens)?;
-    let fill_w = (track.w * state.config.glass_frost).max(10.0);
-    renderer.draw_rounded_card(
-        RectF::new(track.x, track.y, fill_w, track.h),
-        5.0,
-        tokens.accent,
-        None,
-    )?;
-
-    let thumb_x = (track.x + track.w * state.config.glass_frost)
-        .clamp(track.x + 5.0, track.x + track.w - 5.0);
-    let thumb_y = track.y + track.h * 0.5;
-    let frost_boost = if state.active_drag == Some(ActiveDrag::Frost) {
-        1.0
+    if state.config.appearance_mode == AppearanceMode::OledBlack {
+        renderer.draw_text(
+            "OLED Black Mode",
+            &renderer.font_small,
+            RectF::new(slider_card.x + 12.0, slider_card.y + 9.0, 160.0, 17.0),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "#000000",
+            &renderer.font_mono,
+            RectF::new(
+                slider_card.x + slider_card.w - 76.0,
+                slider_card.y + 9.0,
+                64.0,
+                17.0,
+            ),
+            tokens.accent,
+            TextAlign::RightCenter,
+        )?;
+        renderer.draw_text(
+            "Pure black backdrop · borderless floating text",
+            &renderer.font_micro,
+            RectF::new(
+                slider_card.x + 12.0,
+                slider_card.y + 30.0,
+                slider_card.w - 24.0,
+                16.0,
+            ),
+            tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )?;
     } else {
-        state.hover_t(HitAction::FrostSlider)
-    };
-    let fr = 7.0 + frost_boost * 2.0;
-    unsafe {
-        let thumb_brush = renderer.solid_brush(tokens.text_primary)?;
-        renderer.rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: thumb_x,
-                    y: thumb_y,
-                },
-                radiusX: fr,
-                radiusY: fr,
-            },
-            &thumb_brush,
+        let frost_pct = (state.config.glass_frost * 100.0).round() as i32;
+        renderer.draw_text(
+            "Glass Frost",
+            &renderer.font_small,
+            RectF::new(slider_card.x + 12.0, slider_card.y + 7.0, 120.0, 17.0),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            &format!("{}%", frost_pct),
+            &renderer.font_mono,
+            RectF::new(
+                slider_card.x + slider_card.w - 64.0,
+                slider_card.y + 7.0,
+                52.0,
+                17.0,
+            ),
+            tokens.accent,
+            TextAlign::RightCenter,
+        )?;
+
+        let track = RectF::new(
+            slider_card.x + 14.0,
+            slider_card.y + 33.0,
+            slider_card.w - 28.0,
+            10.0,
         );
+        let track_hit = RectF::new(track.x - 4.0, track.y - 8.0, track.w + 8.0, 26.0);
+        state.frost_slider_rect = Some(track);
+        state.hit_regions.push(HitRegion {
+            rect: track_hit,
+            action: HitAction::FrostSlider,
+        });
+
+        renderer.draw_sunken_field(track, 5.0, tokens)?;
+        let fill_w = (track.w * state.config.glass_frost).max(10.0);
+        renderer.draw_rounded_card(
+            RectF::new(track.x, track.y, fill_w, track.h),
+            5.0,
+            tokens.accent,
+            None,
+        )?;
+
+        let thumb_x = (track.x + track.w * state.config.glass_frost)
+            .clamp(track.x + 5.0, track.x + track.w - 5.0);
+        let thumb_y = track.y + track.h * 0.5;
+        let frost_boost = if state.active_drag == Some(ActiveDrag::Frost) {
+            1.0
+        } else {
+            state.hover_t(HitAction::FrostSlider)
+        };
+        let fr = 7.0 + frost_boost * 2.0;
+        unsafe {
+            let thumb_brush = renderer.solid_brush(tokens.text_primary)?;
+            renderer.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: thumb_x,
+                        y: thumb_y,
+                    },
+                    radiusX: fr,
+                    radiusY: fr,
+                },
+                &thumb_brush,
+            );
+        }
     }
 
     // Accent color picker
     renderer.draw_text(
         "Accent Personality",
         &renderer.font_label,
-        RectF::new(right_x, content.y + 124.0, right_w, 18.0),
+        RectF::new(right_x, content.y + 160.0, right_w, 18.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
 
-    let swatch_card = RectF::new(right_x, content.y + 146.0, right_w, 84.0);
+    let swatch_card = RectF::new(right_x, content.y + 182.0, right_w, 84.0);
     renderer.draw_glass_card(
         swatch_card,
         12.0,

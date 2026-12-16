@@ -11,7 +11,7 @@ pub mod stats;
 pub mod today;
 pub mod wallpaper;
 
-use crate::config::{Posture, RgbColor};
+use crate::config::{AppearanceMode, Posture, RgbColor};
 use crate::state::{AppState, HitAction, RectF, TabId};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
@@ -79,6 +79,7 @@ type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
 const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
 /// Hardware-accelerated Direct2D + DirectWrite renderer layered over always-on DWM Acrylic blur.
@@ -102,7 +103,7 @@ pub struct GlassRenderer {
     cached_solid: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
     noise_brush: Option<ID2D1BitmapBrush>,
-    last_gradient_color: u32,
+    last_composition_policy: (u32, u32),
     last_bounds: (i32, i32, i32, i32),
     last_px_size: (u32, u32),
     last_dpi_scale: f32,
@@ -389,7 +390,7 @@ impl GlassRenderer {
                 cached_solid,
                 round_stroke,
                 noise_brush,
-                last_gradient_color: 0,
+                last_composition_policy: (u32::MAX, 0),
                 last_bounds: (0, 0, 0, 0),
                 last_px_size: (initial_w.max(4), initial_h.max(4)),
                 last_dpi_scale: 1.0,
@@ -414,19 +415,34 @@ impl GlassRenderer {
         }
     }
 
-    /// Applies always-on Windows Acrylic blur behind the window (even when unfocused / WS_EX_NOACTIVATE).
-    pub fn sync_frosted_glass(&mut self, hwnd: HWND, glass_frost: f32) {
-        let frost = glass_frost.clamp(0.0, 1.0);
-        // ABGR format: deep obsidian dark base (10, 12, 16) and alpha ~38%..86% for rich iOS/macOS smoked glass.
-        let alpha = (96.0 + frost * 124.0).round() as u32;
-        let gradient_color = (alpha << 24) | (16 << 16) | (12 << 8) | 10;
+    /// Applies always-on Windows Acrylic blur behind the window in Liquid Glass mode,
+    /// or disables DWM backdrop composition in OLED Black mode for pure #000000 blending.
+    pub fn sync_frosted_glass(
+        &mut self,
+        hwnd: HWND,
+        glass_frost: f32,
+        appearance_mode: AppearanceMode,
+    ) {
+        let (accent_state, gradient_color) = match appearance_mode {
+            AppearanceMode::OledBlack => (ACCENT_DISABLED, 0),
+            AppearanceMode::LiquidGlass => {
+                let frost = glass_frost.clamp(0.0, 1.0);
+                // ABGR format: deep obsidian dark base (10, 12, 16) and alpha ~38%..86% for rich iOS/macOS smoked glass.
+                let alpha = (96.0 + frost * 124.0).round() as u32;
+                (
+                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    (alpha << 24) | (16 << 16) | (12 << 8) | 10,
+                )
+            }
+        };
 
-        if gradient_color == self.last_gradient_color {
+        let next_policy = (accent_state, gradient_color);
+        if next_policy == self.last_composition_policy {
             return;
         }
         if let Some(set_wca) = self.set_wca {
             let mut policy = AccentPolicy {
-                accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                accent_state,
                 accent_flags: 0,
                 gradient_color,
                 animation_id: 0,
@@ -440,7 +456,7 @@ impl GlassRenderer {
                 let _ = set_wca(hwnd, &mut data);
             }
         }
-        self.last_gradient_color = gradient_color;
+        self.last_composition_policy = next_policy;
     }
 
     /// Logical DIP dimensions of the HWND client canvas.
@@ -486,7 +502,7 @@ impl GlassRenderer {
         dpi_scale: f32,
     ) -> Result<()> {
         self.last_dpi_scale = dpi_scale;
-        self.sync_frosted_glass(hwnd, state.config.glass_frost);
+        self.sync_frosted_glass(hwnd, state.config.glass_frost, state.config.appearance_mode);
         self.sync_album_art(&state.live.media);
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
@@ -713,6 +729,88 @@ impl GlassRenderer {
             )?;
             self.rt.FillRectangle(&to_d2d_rect(full), &sheen_brush);
 
+            let compact_hover = if state.expand_progress < 0.25 {
+                state.hover_t(HitAction::ExpandPill)
+            } else {
+                0.0
+            };
+
+            if tokens.oled_black {
+                if state.live.media.active {
+                    let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
+
+                    // Compact Now Playing notch: keep the left-side album-art aura just like Liquid Glass.
+                    if state.expand_progress < 0.35 {
+                        let compact_fade = 1.0 - (state.expand_progress / 0.35).clamp(0.0, 1.0);
+                        let mut inner = glow_base;
+                        inner.a = 0.22 * compact_fade;
+                        let mut outer = glow_base;
+                        outer.a = 0.0;
+                        self.draw_radial_glow(
+                            body.x + 26.0,
+                            body.y + body.h * 0.5,
+                            (cw * 0.45).max(80.0),
+                            (ch * 0.85).max(40.0),
+                            inner,
+                            outer,
+                        )?;
+                    }
+
+                    // Expanded Lyrics tab: full-bleed ultra-dark liquid color pool reaching every border.
+                    if state.expand_progress > 0.14 {
+                        let raw_exp = ((state.expand_progress - 0.14) / 0.80).clamp(0.0, 1.0);
+                        let exp_ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
+                        let tab_t = state.spring_tab.value.clamp(0.0, 1.0);
+                        let lyrics_tab_alpha = if !state.settings_open && state.active_tab == TabId::Lyrics {
+                            tab_t
+                        } else if !state.settings_open && state.prev_tab == Some(TabId::Lyrics) {
+                            1.0 - tab_t
+                        } else {
+                            0.0
+                        };
+                        let backdrop_alpha = exp_ease * lyrics_tab_alpha;
+                        if backdrop_alpha > 0.005 {
+                            lyrics::draw_oled_lyrics_backdrop(
+                                self,
+                                state,
+                                full,
+                                backdrop_alpha,
+                                glow_base,
+                            )?;
+                        }
+                    }
+                }
+
+                // Keep pure #000000 across the shell; only draw a subtle outer hairline when
+                // expanded, floating, or hovered so a compact top notch blends into the bezel.
+                let show_rim = state.expand_progress >= 0.05
+                    || state.config.posture == Posture::FloatingPill
+                    || compact_hover >= 0.05;
+                if show_rim {
+                    let rim_top =
+                        lerp_color(tokens.rim_top, tokens.accent_stroke, compact_hover * 0.45);
+                    let rim_outer = lerp_color(
+                        tokens.rim_outer,
+                        tokens.accent_soft_bottom,
+                        compact_hover * 0.35,
+                    );
+                    let rim = self.vertical_gradient_brush(
+                        body.y,
+                        body.y + body.h,
+                        rim_top,
+                        rim_outer,
+                    )?;
+                    let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(rim_rect),
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+                }
+                return Ok(());
+            }
+
             // Subtle top-curved liquid-glass reflection band across upper ~38%
             let hl_h = (body.h * 0.38).clamp(6.0, 140.0);
             let hl_brush = self.vertical_gradient_brush(
@@ -727,11 +825,6 @@ impl GlassRenderer {
             );
 
             // Ambient media color bleed (or compact hover bloom)
-            let compact_hover = if state.expand_progress < 0.25 {
-                state.hover_t(HitAction::ExpandPill)
-            } else {
-                0.0
-            };
             if state.live.media.active {
                 let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                 let on_lyrics_tab =
@@ -1018,55 +1111,67 @@ impl GlassRenderer {
         rim_top: D2D1_COLOR_F,
         rim_bottom: D2D1_COLOR_F,
     ) -> Result<()> {
+        if fill_top.a <= 0.001
+            && fill_bottom.a <= 0.001
+            && rim_top.a <= 0.001
+            && rim_bottom.a <= 0.001
+        {
+            return Ok(());
+        }
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rect),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            let fill = self.vertical_gradient_brush(rect.y, rect.y + rect.h, fill_top, fill_bottom)?;
-            self.rt.FillRoundedRectangle(&rr, &fill);
-
-            let stroke =
-                self.vertical_gradient_brush(rect.y, rect.y + rect.h, rim_top, rim_bottom)?;
-            let inset = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(RectF::new(
-                    rect.x + 0.5,
-                    rect.y + 0.5,
-                    rect.w - 1.0,
-                    rect.h - 1.0,
-                )),
-                radiusX: (radius - 0.5).max(1.0),
-                radiusY: (radius - 0.5).max(1.0),
-            };
-            self.rt.DrawRoundedRectangle(&inset, &stroke, 1.0, None);
-
-            // Subtle horizontal catchlight along the top bevel
-            if rect.w > radius * 2.0 + 12.0 && rect.h > 14.0 {
-                let hl_left = D2D1_COLOR_F {
-                    r: rim_top.r,
-                    g: rim_top.g,
-                    b: rim_top.b,
-                    a: 0.0,
+            if fill_top.a > 0.001 || fill_bottom.a > 0.001 {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(rect),
+                    radiusX: radius,
+                    radiusY: radius,
                 };
-                let mut hl_mid = rim_top;
-                hl_mid.a *= 0.85;
-                let x0 = rect.x + radius * 0.75;
-                let x1 = rect.x + rect.w - radius * 0.75;
-                if let Ok(hl_brush) = self.horizontal_fade_brush(x0, x1, hl_left, hl_mid) {
-                    self.rt.DrawLine(
-                        D2D_POINT_2F {
-                            x: x0,
-                            y: rect.y + 1.0,
-                        },
-                        D2D_POINT_2F {
-                            x: x1,
-                            y: rect.y + 1.0,
-                        },
-                        &hl_brush,
-                        0.75,
-                        None,
-                    );
+                let fill =
+                    self.vertical_gradient_brush(rect.y, rect.y + rect.h, fill_top, fill_bottom)?;
+                self.rt.FillRoundedRectangle(&rr, &fill);
+            }
+
+            if rim_top.a > 0.001 || rim_bottom.a > 0.001 {
+                let stroke =
+                    self.vertical_gradient_brush(rect.y, rect.y + rect.h, rim_top, rim_bottom)?;
+                let inset = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(RectF::new(
+                        rect.x + 0.5,
+                        rect.y + 0.5,
+                        rect.w - 1.0,
+                        rect.h - 1.0,
+                    )),
+                    radiusX: (radius - 0.5).max(1.0),
+                    radiusY: (radius - 0.5).max(1.0),
+                };
+                self.rt.DrawRoundedRectangle(&inset, &stroke, 1.0, None);
+
+                // Subtle horizontal catchlight along the top bevel
+                if rim_top.a > 0.01 && rect.w > radius * 2.0 + 12.0 && rect.h > 14.0 {
+                    let hl_left = D2D1_COLOR_F {
+                        r: rim_top.r,
+                        g: rim_top.g,
+                        b: rim_top.b,
+                        a: 0.0,
+                    };
+                    let mut hl_mid = rim_top;
+                    hl_mid.a *= 0.85;
+                    let x0 = rect.x + radius * 0.75;
+                    let x1 = rect.x + rect.w - radius * 0.75;
+                    if let Ok(hl_brush) = self.horizontal_fade_brush(x0, x1, hl_left, hl_mid) {
+                        self.rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: x0,
+                                y: rect.y + 1.0,
+                            },
+                            D2D_POINT_2F {
+                                x: x1,
+                                y: rect.y + 1.0,
+                            },
+                            &hl_brush,
+                            0.75,
+                            None,
+                        );
+                    }
                 }
             }
         }

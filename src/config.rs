@@ -34,6 +34,30 @@ impl VisibilityMode {
     }
 }
 
+/// Visual surface appearance of Athena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppearanceMode {
+    /// Default translucent smoked liquid-glass surfaces with layered glass cards.
+    LiquidGlass,
+    /// True #000000 OLED-friendly Dynamic Island surface with borderless floating text.
+    OledBlack,
+}
+
+impl Default for AppearanceMode {
+    fn default() -> Self {
+        Self::LiquidGlass
+    }
+}
+
+impl AppearanceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "Liquid Glass",
+            Self::OledBlack => "OLED Black",
+        }
+    }
+}
+
 /// Top attachment posture of Athena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Posture {
@@ -111,6 +135,7 @@ pub const ACCENT_PRESETS: [(&str, RgbColor); 7] = [
 pub struct AppConfig {
     pub visibility_mode: VisibilityMode,
     pub posture: Posture,
+    pub appearance_mode: AppearanceMode,
     /// Controls frosted glass density over live background blur (0.0 = very clear glass, 1.0 = deep smoked frost).
     pub glass_frost: f32,
     pub accent: RgbColor,
@@ -139,6 +164,7 @@ impl Default for AppConfig {
         Self {
             visibility_mode: VisibilityMode::SmartFullscreenHide,
             posture: Posture::Notch,
+            appearance_mode: AppearanceMode::LiquidGlass,
             glass_frost: 0.28,
             accent: ACCENT_PRESETS[0].1,
             accent_from_wallpaper: true,

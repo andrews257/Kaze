@@ -1249,6 +1249,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::SetAppearanceMode(mode) => {
+            rt.state.config.appearance_mode = mode;
+            rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
         HitAction::ToggleLaunchOnStartup => {
             toggle_launch_on_startup(rt);
         }

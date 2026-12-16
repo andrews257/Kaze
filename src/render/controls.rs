@@ -588,7 +588,7 @@ fn draw_now_playing_square(
     )?;
 
     let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 14.0, 52.0, 52.0);
-    if state.live.media.active {
+    if state.live.media.active && !tokens.oled_black {
         let mut inner = renderer.cached_art_glow.unwrap_or(tokens.accent);
         inner.a = 0.24;
         let mut outer = inner;
