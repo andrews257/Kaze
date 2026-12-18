@@ -25,7 +25,10 @@ use crate::sys::tray::{
     CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
 use crate::sys::today::WeatherSource;
-use crate::sys::worker::{SystemCommand, SystemWorker, WM_SYSTEM_UPDATE};
+use crate::sys::worker::{
+    PickerFeedback, PickerFeedbackStatus, SecretString, SystemCommand, SystemWorker,
+    WM_SYSTEM_UPDATE,
+};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -691,6 +694,14 @@ unsafe extern "system" fn wnd_proc(
                             present_now(rt);
                         }
                     }
+                } else if rt.state.wifi_password_active {
+                    if let Some(c) = ch {
+                        if !c.is_control() && rt.state.wifi_password.chars().count() < 64 {
+                            rt.state.wifi_password.push(c);
+                            rt.state.dirty = true;
+                            present_now(rt);
+                        }
+                    }
                 } else if rt.state.city_input_active {
                     if let Some(c) = ch {
                         if !c.is_control() && rt.state.city_buffer.chars().count() < 64 {
@@ -760,6 +771,22 @@ unsafe extern "system" fn wnd_proc(
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.hex_input_active = false;
                         rt.state.hex_error = false;
+                        set_no_activate(rt.hwnd, true);
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    }
+                } else if rt.state.wifi_password_active {
+                    if vk == VK_BACK.0 {
+                        rt.state.wifi_password.pop();
+                        rt.state.dirty = true;
+                        present_now(rt);
+                    } else if vk == VK_RETURN.0 {
+                        rt.state.wifi_password_active = false;
+                        set_no_activate(rt.hwnd, true);
+                        handle_hit_action(rt, HitAction::ConnectSelectedWifi, 0.0, 0.0);
+                    } else if vk == VK_ESCAPE.0 {
+                        rt.state.wifi_password.clear();
+                        rt.state.wifi_password_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
                         present_now(rt);
@@ -1214,6 +1241,8 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.todo_input_active = false;
     rt.state.apps_search_active = false;
     rt.state.city_input_active = false;
+    rt.state.wifi_password.clear();
+    rt.state.wifi_password_active = false;
     rt.state.hex_error = false;
     rt.state.active_drag = None;
     rt.shelf_drag_pending = None;
@@ -1466,8 +1495,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.subview_target = 1.0;
             rt.state.picker_scroll_target = 0.0;
             rt.state.picker_scroll_anim = 0.0;
+            rt.state.selected_wifi_ssid = None;
+            rt.state.wifi_password.clear();
+            rt.state.wifi_password_active = false;
+            rt.state.spring_picker_detail.set(0.0);
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
+            set_no_activate(rt.hwnd, true);
             let _ = rt.worker.tx.send(SystemCommand::ScanWifi(true));
             ensure_anim_timer(rt);
             present_now(rt);
@@ -1478,6 +1512,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.subview_target = 1.0;
             rt.state.picker_scroll_target = 0.0;
             rt.state.picker_scroll_anim = 0.0;
+            rt.state.selected_bluetooth_address = None;
+            rt.state.spring_picker_detail.set(0.0);
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::ScanBluetooth(false));
@@ -1500,6 +1536,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.controls_view = ControlsSubView::Main;
             rt.state.subview_target = 0.0;
             rt.state.picker_scroll_target = 0.0;
+            rt.state.wifi_password.clear();
+            rt.state.wifi_password_active = false;
+            set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
             present_now(rt);
@@ -1525,22 +1564,170 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::OpenSoundSettings => {
             let _ = rt.worker.tx.send(SystemCommand::OpenSoundSettings);
         }
-        HitAction::ConnectWifiIdx(idx) => {
-            if let Some(net) = rt.state.live.wifi_networks.get(idx).cloned() {
-                let _ = rt.worker.tx.send(SystemCommand::ConnectWifi {
-                    profile: net.profile_name,
-                    has_profile: net.has_profile,
-                });
+        HitAction::SelectWifiIdx(idx) => {
+            if let Some(ssid) = rt
+                .state
+                .live
+                .wifi_networks
+                .get(idx)
+                .map(|network| network.ssid.clone())
+            {
+                if rt.state.selected_wifi_ssid.as_deref() != Some(ssid.as_str()) {
+                    rt.state.selected_wifi_ssid = Some(ssid);
+                    rt.state.wifi_password.clear();
+                    rt.state.wifi_password_active = false;
+                    rt.state.spring_picker_detail.set(0.0);
+                    set_no_activate(rt.hwnd, true);
+                }
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+                present_now(rt);
             }
         }
-        HitAction::ToggleBluetoothIdx(idx) => {
-            if let Some(dev) = rt.state.live.bt_devices.get(idx).cloned() {
-                let _ = rt.worker.tx.send(SystemCommand::ToggleBluetoothDevice {
-                    address: dev.address,
-                    paired: dev.paired,
-                    connected: dev.connected,
+        HitAction::SelectBluetoothIdx(idx) => {
+            if let Some(address) = rt
+                .state
+                .live
+                .bt_devices
+                .get(idx)
+                .map(|device| device.address)
+            {
+                if rt.state.selected_bluetooth_address != Some(address) {
+                    rt.state.selected_bluetooth_address = Some(address);
+                    rt.state.spring_picker_detail.set(0.0);
+                }
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+                present_now(rt);
+            }
+        }
+        HitAction::FocusWifiPassword => {
+            rt.state.wifi_password_active = true;
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::ConnectSelectedWifi => {
+            let Some(ssid) = rt.state.selected_wifi_ssid.clone() else {
+                return;
+            };
+            let Some(network) = rt
+                .state
+                .live
+                .wifi_networks
+                .iter()
+                .find(|network| network.ssid == ssid)
+                .cloned()
+            else {
+                return;
+            };
+            let target = format!("wifi:{ssid}");
+            if !network.has_profile && !network.security_supported_by_kaze() {
+                rt.state.live.picker_feedback = Some(PickerFeedback {
+                    target,
+                    message: format!(
+                        "{} networks need Windows network settings to connect.",
+                        network.security_label()
+                    ),
+                    status: PickerFeedbackStatus::Error,
+                    allow_settings_fallback: true,
+                });
+            } else if network.security_requires_password()
+                && !network.has_profile
+                && rt.state.wifi_password.is_empty()
+            {
+                rt.state.live.picker_feedback = Some(PickerFeedback {
+                    target,
+                    message: "Enter the network password to connect.".to_string(),
+                    status: PickerFeedbackStatus::Error,
+                    allow_settings_fallback: false,
+                });
+            } else {
+                let password = SecretString::new(std::mem::take(&mut rt.state.wifi_password));
+                rt.state.live.picker_feedback = Some(PickerFeedback {
+                    target,
+                    message: format!("Connecting to {ssid}..."),
+                    status: PickerFeedbackStatus::Working,
+                    allow_settings_fallback: false,
+                });
+                rt.state.wifi_password_active = false;
+                set_no_activate(rt.hwnd, true);
+                let sent = rt.worker.tx.send(SystemCommand::ConnectWifi {
+                    ssid,
+                    profile: network.profile_name,
+                    has_profile: network.has_profile,
+                    auth_algorithm: network.auth_algorithm,
+                    cipher_algorithm: network.cipher_algorithm,
+                    password,
+                });
+                if sent.is_err() {
+                    rt.state.live.picker_feedback = Some(PickerFeedback {
+                        target: format!("wifi:{}", network.ssid),
+                        message: "The Wi-Fi worker is unavailable.".to_string(),
+                        status: PickerFeedbackStatus::Error,
+                        allow_settings_fallback: false,
+                    });
+                }
+            }
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::ActOnSelectedBluetooth => {
+            let Some(address) = rt.state.selected_bluetooth_address else {
+                return;
+            };
+            let Some(device) = rt
+                .state
+                .live
+                .bt_devices
+                .iter()
+                .find(|device| device.address == address)
+                .cloned()
+            else {
+                return;
+            };
+            let target = format!("bluetooth:{address:016X}");
+            let command = if device.paired {
+                rt.worker.tx.send(SystemCommand::ToggleBluetoothDevice {
+                    address,
+                    connected: device.connected,
+                })
+            } else {
+                rt.worker
+                    .tx
+                    .send(SystemCommand::PairBluetoothDevice { address })
+            };
+            rt.state.live.picker_feedback = Some(PickerFeedback {
+                target,
+                message: if !device.paired {
+                    "Pairing device...".to_string()
+                } else if device.connected {
+                    "Disconnecting device...".to_string()
+                } else {
+                    "Connecting device...".to_string()
+                },
+                status: PickerFeedbackStatus::Working,
+                allow_settings_fallback: false,
+            });
+            if command.is_err() {
+                rt.state.live.picker_feedback = Some(PickerFeedback {
+                    target: format!("bluetooth:{address:016X}"),
+                    message: "The Bluetooth worker is unavailable.".to_string(),
+                    status: PickerFeedbackStatus::Error,
+                    allow_settings_fallback: !device.paired,
                 });
             }
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::OpenWifiSettings => {
+            let _ = rt.worker.tx.send(SystemCommand::OpenWifiSettings);
+        }
+        HitAction::OpenBluetoothSettings => {
+            let _ = rt.worker.tx.send(SystemCommand::OpenBluetoothSettings);
         }
         HitAction::SelectAudioOutput(idx) => {
             if let Some(dev) = rt.state.live.audio.outputs.get(idx).cloned() {

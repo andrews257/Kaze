@@ -258,8 +258,13 @@ pub enum HitAction {
     RefreshBluetooth,
     RefreshAudioDevices,
     OpenSoundSettings,
-    ConnectWifiIdx(usize),
-    ToggleBluetoothIdx(usize),
+    SelectWifiIdx(usize),
+    SelectBluetoothIdx(usize),
+    FocusWifiPassword,
+    ConnectSelectedWifi,
+    ActOnSelectedBluetooth,
+    OpenWifiSettings,
+    OpenBluetoothSettings,
     SelectAudioOutput(usize),
     SelectAudioInput(usize),
     ToggleMute,
@@ -364,6 +369,11 @@ pub struct AppState {
     pub picker_scroll_target: f32,
     pub picker_scroll_anim: f32,
     pub picker_max_scroll: f32,
+    pub selected_wifi_ssid: Option<String>,
+    pub selected_bluetooth_address: Option<u64>,
+    pub wifi_password: String,
+    pub wifi_password_active: bool,
+    pub spring_picker_detail: Spring,
     pub wave_phase: f32,
 
     // Fullscreen auto-hide & top-edge peek state
@@ -527,6 +537,11 @@ impl AppState {
             picker_scroll_target: 0.0,
             picker_scroll_anim: 0.0,
             picker_max_scroll: 0.0,
+            selected_wifi_ssid: None,
+            selected_bluetooth_address: None,
+            wifi_password: String::new(),
+            wifi_password_active: false,
+            spring_picker_detail: Spring::new(1.0),
             wave_phase: 0.0,
             fullscreen_active: false,
             peeking: false,
@@ -1169,6 +1184,7 @@ impl AppState {
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
             || self.spring_lyric.is_moving(1.0, 0.004)
+            || self.spring_picker_detail.is_moving(1.0, 0.004)
             || self.media_clock_slew.abs() > 0.004
             || lyric_scrolling
             || self.spring_power_confirm.is_moving(target_power, 0.004)
@@ -1271,6 +1287,9 @@ impl AppState {
             .step(target_media, dt, 300.0, 33.0, 0.004);
         any_moved |= self.spring_tab.step(1.0, dt, 560.0, 46.0, 0.004);
         any_moved |= self.spring_lyric.step(1.0, dt, 500.0, 42.0, 0.004);
+        any_moved |= self
+            .spring_picker_detail
+            .step(1.0, dt, 520.0, 44.0, 0.004);
         any_moved |= self.spring_power_confirm.step(target_power, dt, 380.0, 36.0, 0.004);
 
         if self.media_clock_slew.abs() > 0.004 {

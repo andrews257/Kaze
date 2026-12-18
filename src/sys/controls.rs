@@ -1,4 +1,8 @@
 use std::mem::size_of;
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
+use windows::Devices::Enumeration::{DeviceInformationPairing, DevicePairingResultStatus};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
@@ -15,7 +19,12 @@ use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_any, wlan_connection_mode_profile, WlanCloseHandle, WlanConnect,
     WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanScan,
-    WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WlanSetProfile, DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_80211_SHARED_KEY,
+    DOT11_AUTH_ALGO_OWE, DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA,
+    DOT11_AUTH_ALGO_WPA3_ENT, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK,
+    DOT11_CIPHER_ALGO_CCMP, DOT11_CIPHER_ALGO_GCMP, DOT11_CIPHER_ALGO_TKIP,
+    WLAN_AVAILABLE_NETWORK,
+    WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -37,9 +46,8 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_SETTINGCHANGE,
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 use windows::core::{w, BSTR, GUID, PCWSTR, VARIANT};
 
@@ -49,8 +57,101 @@ pub struct WifiNetwork {
     pub profile_name: String,
     pub signal: u32,
     pub secured: bool,
+    pub auth_algorithm: i32,
+    pub cipher_algorithm: i32,
     pub connected: bool,
     pub has_profile: bool,
+}
+
+impl WifiNetwork {
+    pub fn security_label(&self) -> &'static str {
+        WifiSecurity::from_auth_algorithm(self.auth_algorithm).label()
+    }
+
+    pub fn security_requires_password(&self) -> bool {
+        WifiSecurity::from_auth_algorithm(self.auth_algorithm).needs_password()
+    }
+
+    pub fn security_supported_by_kaze(&self) -> bool {
+        WifiSecurity::from_auth_algorithm(self.auth_algorithm).supported_by_kaze()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiSecurity {
+    Open,
+    Wep,
+    WpaPersonal,
+    Wpa2Personal,
+    Wpa3Personal,
+    EnhancedOpen,
+    Enterprise,
+    Unknown,
+}
+
+impl WifiSecurity {
+    pub fn from_auth_algorithm(auth: i32) -> Self {
+        match auth {
+            value if value == DOT11_AUTH_ALGO_80211_OPEN.0 => Self::Open,
+            value if value == DOT11_AUTH_ALGO_80211_SHARED_KEY.0 => Self::Wep,
+            value if value == DOT11_AUTH_ALGO_WPA_PSK.0 => Self::WpaPersonal,
+            value if value == DOT11_AUTH_ALGO_RSNA_PSK.0 => Self::Wpa2Personal,
+            value if value == DOT11_AUTH_ALGO_WPA3_SAE.0 => Self::Wpa3Personal,
+            value if value == DOT11_AUTH_ALGO_OWE.0 => Self::EnhancedOpen,
+            value
+                if value == DOT11_AUTH_ALGO_WPA.0
+                    || value == DOT11_AUTH_ALGO_RSNA.0
+                    || value == DOT11_AUTH_ALGO_WPA3_ENT.0 =>
+            {
+                Self::Enterprise
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Wep => "WEP (unsupported)",
+            Self::WpaPersonal => "WPA Personal",
+            Self::Wpa2Personal => "WPA2 Personal",
+            Self::Wpa3Personal => "WPA3 Personal",
+            Self::EnhancedOpen => "Enhanced Open",
+            Self::Enterprise => "Enterprise",
+            Self::Unknown => "Unknown security",
+        }
+    }
+
+    pub fn needs_password(self) -> bool {
+        matches!(
+            self,
+            Self::Wep | Self::WpaPersonal | Self::Wpa2Personal | Self::Wpa3Personal
+        )
+    }
+
+    pub fn supported_by_kaze(self) -> bool {
+        matches!(
+            self,
+            Self::Open
+                | Self::WpaPersonal
+                | Self::Wpa2Personal
+                | Self::Wpa3Personal
+                | Self::EnhancedOpen
+        )
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Wep => 1,
+            Self::WpaPersonal => 2,
+            Self::Wpa2Personal => 3,
+            Self::Wpa3Personal => 4,
+            Self::EnhancedOpen => 3,
+            Self::Enterprise => 5,
+            Self::Unknown => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -199,11 +300,19 @@ pub fn scan_wifi_networks(trigger_rescan: bool) -> Vec<WifiNetwork> {
                     let has_profile = (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0
                         && !profile_name.is_empty();
                     let secured = net.bSecurityEnabled.as_bool();
+                    let auth_algorithm = net.dot11DefaultAuthAlgorithm.0;
+                    let cipher_algorithm = net.dot11DefaultCipherAlgorithm.0;
                     let signal = net.wlanSignalQuality;
 
                     if let Some(existing) = results.iter_mut().find(|n| n.ssid == ssid) {
                         existing.connected |= connected;
                         existing.has_profile |= has_profile;
+                        if WifiSecurity::from_auth_algorithm(auth_algorithm).priority()
+                            > WifiSecurity::from_auth_algorithm(existing.auth_algorithm).priority()
+                        {
+                            existing.auth_algorithm = auth_algorithm;
+                            existing.cipher_algorithm = cipher_algorithm;
+                        }
                         if existing.profile_name.is_empty() {
                             existing.profile_name = profile_name;
                         }
@@ -216,6 +325,8 @@ pub fn scan_wifi_networks(trigger_rescan: bool) -> Vec<WifiNetwork> {
                             profile_name,
                             signal,
                             secured,
+                            auth_algorithm,
+                            cipher_algorithm,
                             connected,
                             has_profile,
                         });
@@ -238,47 +349,181 @@ pub fn scan_wifi_networks(trigger_rescan: bool) -> Vec<WifiNetwork> {
     }
 }
 
-pub fn connect_wifi_network(profile_name: &str, has_profile: bool) {
-    if !has_profile || profile_name.is_empty() {
-        // Open native Windows available-networks flyout so new WPA2/WPA3 passwords stay secure
-        unsafe {
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                w!("ms-availablenetworks:"),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-        }
-        return;
+pub fn connect_wifi_network(
+    ssid: &str,
+    profile_name: &str,
+    has_profile: bool,
+    auth_algorithm: i32,
+    cipher_algorithm: i32,
+    password: &str,
+) -> Result<(), String> {
+    if ssid.is_empty() {
+        return Err("The selected Wi-Fi network has no SSID.".to_string());
     }
-
     unsafe {
         let mut neg_ver = 0u32;
         let mut handle = HANDLE::default();
         if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
-            return;
+            return Err("Windows could not open the Wi-Fi service.".to_string());
         }
         let mut iface_list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(handle, None, &mut iface_list_ptr) == 0 && !iface_list_ptr.is_null() {
-            if (*iface_list_ptr).dwNumberOfItems > 0 {
-                let guid = (*iface_list_ptr).InterfaceInfo[0].InterfaceGuid;
-                let wide: Vec<u16> = profile_name.encode_utf16().chain(Some(0)).collect();
-                let params = WLAN_CONNECTION_PARAMETERS {
-                    wlanConnectionMode: wlan_connection_mode_profile,
-                    strProfile: PCWSTR(wide.as_ptr()),
-                    pDot11Ssid: std::ptr::null_mut(),
-                    pDesiredBssidList: std::ptr::null_mut(),
-                    dot11BssType: dot11_BSS_type_any,
-                    dwFlags: 0,
-                };
-                let _ = WlanConnect(handle, &guid, &params, None);
+        let result = (|| {
+            if WlanEnumInterfaces(handle, None, &mut iface_list_ptr) != 0
+                || iface_list_ptr.is_null()
+                || (*iface_list_ptr).dwNumberOfItems == 0
+            {
+                return Err("Windows did not find a Wi-Fi adapter.".to_string());
             }
+
+            let guid = (*iface_list_ptr).InterfaceInfo[0].InterfaceGuid;
+            let selected_profile = if has_profile && !profile_name.is_empty() {
+                profile_name
+            } else {
+                let xml = build_wifi_profile_xml(
+                    ssid,
+                    auth_algorithm,
+                    cipher_algorithm,
+                    password,
+                )?;
+                let mut profile_xml: Vec<u16> = xml.encode_utf16().chain(Some(0)).collect();
+                let mut reason = 0u32;
+                let status = WlanSetProfile(
+                    handle,
+                    &guid,
+                    0,
+                    PCWSTR(profile_xml.as_ptr()),
+                    PCWSTR::null(),
+                    true,
+                    None,
+                    &mut reason,
+                );
+                profile_xml.fill(0);
+                if status != 0 {
+                    return Err(format!(
+                        "Windows could not save the Wi-Fi profile (error {status}, reason {reason})."
+                    ));
+                }
+                ssid
+            };
+
+            let wide: Vec<u16> = selected_profile.encode_utf16().chain(Some(0)).collect();
+            let params = WLAN_CONNECTION_PARAMETERS {
+                wlanConnectionMode: wlan_connection_mode_profile,
+                strProfile: PCWSTR(wide.as_ptr()),
+                pDot11Ssid: std::ptr::null_mut(),
+                pDesiredBssidList: std::ptr::null_mut(),
+                dot11BssType: dot11_BSS_type_any,
+                dwFlags: 0,
+            };
+            let status = WlanConnect(handle, &guid, &params, None);
+            if status != 0 {
+                return Err(format!(
+                    "Windows rejected the Wi-Fi connection request (error {status})."
+                ));
+            }
+            Ok(())
+        })();
+
+        if !iface_list_ptr.is_null() {
             WlanFreeMemory(iface_list_ptr.cast());
         }
         let _ = WlanCloseHandle(handle, None);
+
+        result?;
     }
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if scan_wifi_networks(false)
+            .iter()
+            .any(|network| network.ssid == ssid && network.connected)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err("Windows did not confirm a Wi-Fi connection before the timeout.".to_string())
+}
+
+fn build_wifi_profile_xml(
+    ssid: &str,
+    auth_algorithm: i32,
+    cipher_algorithm: i32,
+    password: &str,
+) -> Result<String, String> {
+    let security = WifiSecurity::from_auth_algorithm(auth_algorithm);
+    if !security.supported_by_kaze() {
+        return Err(format!(
+            "{} networks need a different authentication method.",
+            security.label()
+        ));
+    }
+    if ssid.chars().any(|ch| !is_xml_char(ch)) {
+        return Err("This network name contains characters Windows cannot save in a profile.".into());
+    }
+    if password.chars().any(|ch| !is_xml_char(ch)) {
+        return Err("The password contains characters Windows cannot save in a profile.".into());
+    }
+
+    let (authentication, encryption) = match security {
+        WifiSecurity::Open => ("open", "none"),
+        WifiSecurity::EnhancedOpen => ("OWE", "AES"),
+        WifiSecurity::WpaPersonal => ("WPAPSK", wifi_encryption(cipher_algorithm)?),
+        WifiSecurity::Wpa2Personal => ("WPA2PSK", wifi_encryption(cipher_algorithm)?),
+        WifiSecurity::Wpa3Personal => ("WPA3SAE", "AES"),
+        _ => return Err(format!("{} networks are not supported.", security.label())),
+    };
+
+    let mut shared_key = String::new();
+    if security.needs_password() {
+        let is_hex_key = password.len() == 64 && password.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let valid_passphrase = (8..=63).contains(&password.as_bytes().len());
+        if !valid_passphrase && !(is_hex_key && security != WifiSecurity::Wpa3Personal) {
+            return Err(
+                "Enter a Wi-Fi password between 8 and 63 characters (or a 64-digit WPA key)."
+                    .to_string(),
+            );
+        }
+        let key_type = if is_hex_key { "networkKey" } else { "passPhrase" };
+        shared_key = format!(
+            "<sharedKey><keyType>{key_type}</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
+            escape_xml(password)
+        );
+    }
+
+    Ok(format!(
+        "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{}</name><SSIDConfig><SSID><name>{}</name></SSID><nonBroadcast>false</nonBroadcast></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><autoSwitch>false</autoSwitch><MSM><security><authEncryption><authentication>{authentication}</authentication><encryption>{encryption}</encryption><useOneX>false</useOneX></authEncryption>{shared_key}</security></MSM></WLANProfile>",
+        escape_xml(ssid),
+        escape_xml(ssid)
+    ))
+}
+
+fn wifi_encryption(cipher_algorithm: i32) -> Result<&'static str, String> {
+    if cipher_algorithm == DOT11_CIPHER_ALGO_CCMP.0 {
+        Ok("AES")
+    } else if cipher_algorithm == DOT11_CIPHER_ALGO_GCMP.0 {
+        Ok("GCMP")
+    } else if cipher_algorithm == DOT11_CIPHER_ALGO_TKIP.0 {
+        Ok("TKIP")
+    } else {
+        Err("This Wi-Fi network uses an unsupported encryption method.".to_string())
+    }
+}
+
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn is_xml_char(ch: char) -> bool {
+    matches!(ch, '\u{9}' | '\u{A}' | '\u{D}')
+        || ('\u{20}'..='\u{D7FF}').contains(&ch)
+        || ('\u{E000}'..='\u{FFFD}').contains(&ch)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
 }
 
 pub fn scan_bluetooth_devices(issue_inquiry: bool) -> Vec<BluetoothDeviceItem> {
@@ -339,31 +584,81 @@ pub fn scan_bluetooth_devices(issue_inquiry: bool) -> Vec<BluetoothDeviceItem> {
     }
 }
 
-pub fn toggle_bluetooth_device(address: u64, paired: bool, currently_connected: bool) {
-    if !paired {
-        unsafe {
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                w!("ms-settings:bluetooth"),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-        }
-        return;
+pub fn pair_bluetooth_device(address: u64) -> Result<(), String> {
+    let pairing = pairing_for_address(address)?;
+    if pairing
+        .IsPaired()
+        .map_err(|error| format!("Windows could not read pairing state: {error}"))?
+    {
+        return Ok(());
+    }
+    if !pairing
+        .CanPair()
+        .map_err(|error| format!("Windows could not check pairing support: {error}"))?
+    {
+        return Err("Windows can't pair this device from Kaze. Use Bluetooth Settings instead.".into());
     }
 
+    let result = pairing
+        .PairAsync()
+        .map_err(|error| format!("Windows could not start pairing: {error}"))?
+        .get()
+        .map_err(|error| format!("Bluetooth pairing did not complete: {error}"))?;
+    let status = result
+        .Status()
+        .map_err(|error| format!("Windows could not read the pairing result: {error}"))?;
+    match status {
+        DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => Ok(()),
+        DevicePairingResultStatus::AuthenticationTimeout => {
+            Err("Pairing timed out. Make sure the device is discoverable and try again.".into())
+        }
+        DevicePairingResultStatus::PairingCanceled => Err("Pairing was canceled.".into()),
+        DevicePairingResultStatus::AuthenticationFailure
+        | DevicePairingResultStatus::ConnectionRejected => {
+            Err("The device rejected pairing. Check its PIN or confirmation prompt.".into())
+        }
+        DevicePairingResultStatus::AccessDenied
+        | DevicePairingResultStatus::AuthenticationNotAllowed => {
+            Err("Windows denied pairing. Use Bluetooth Settings to finish pairing.".into())
+        }
+        _ => Err(format!(
+            "Windows couldn't pair this device (status {}).",
+            status.0
+        )),
+    }
+}
+
+fn pairing_for_address(address: u64) -> Result<DeviceInformationPairing, String> {
+    if let Ok(device) = BluetoothLEDevice::FromBluetoothAddressAsync(address) {
+        if let Ok(device) = device.get() {
+            if let Ok(info) = device.DeviceInformation() {
+                if let Ok(pairing) = info.Pairing() {
+                    return Ok(pairing);
+                }
+            }
+        }
+    }
+
+    let device = BluetoothDevice::FromBluetoothAddressAsync(address)
+        .map_err(|error| format!("Windows couldn't find the Bluetooth device: {error}"))?
+        .get()
+        .map_err(|error| format!("Windows couldn't open the Bluetooth device: {error}"))?;
+    device
+        .DeviceInformation()
+        .and_then(|info| info.Pairing())
+        .map_err(|error| format!("Windows couldn't access device pairing: {error}"))
+}
+
+pub fn toggle_bluetooth_device(address: u64, currently_connected: bool) -> Result<(), String> {
     unsafe {
         let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
             dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
         };
         let mut radio_handle = HANDLE::default();
-        let Ok(rfind) = BluetoothFindFirstRadio(&radio_params, &mut radio_handle) else {
-            return;
-        };
+        let rfind = BluetoothFindFirstRadio(&radio_params, &mut radio_handle)
+            .map_err(|_| "Windows couldn't find a Bluetooth radio.".to_string())?;
 
-        let mut info = BLUETOOTH_DEVICE_INFO {
+        let info = BLUETOOTH_DEVICE_INFO {
             dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
             Address: BLUETOOTH_ADDRESS {
                 Anonymous: windows::Win32::Devices::Bluetooth::BLUETOOTH_ADDRESS_0 {
@@ -397,16 +692,12 @@ pub fn toggle_bluetooth_device(address: u64, paired: bool, currently_connected: 
         let _ = CloseHandle(radio_handle);
         let _ = BluetoothFindRadioClose(rfind);
 
-        // If device uses a custom/LE-only profile, open Windows Bluetooth Quick Settings fallback
-        if !any_ok && !currently_connected {
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                w!("ms-settings:bluetooth"),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
+        if any_ok {
+            Ok(())
+        } else if currently_connected {
+            Err("Windows couldn't disconnect this device's Bluetooth services.".into())
+        } else {
+            Err("Windows couldn't connect this device's Bluetooth services.".into())
         }
     }
 }

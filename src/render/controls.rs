@@ -1,5 +1,6 @@
 use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, HitRegion, RectF};
+use crate::sys::worker::PickerFeedbackStatus;
 use crate::theme::ThemeTokens;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
@@ -974,6 +975,47 @@ fn draw_now_playing_square(
     Ok(())
 }
 
+fn picker_columns(content: RectF) -> (RectF, RectF) {
+    let gap = 12.0;
+    let list_y = content.y + 42.0;
+    let list_h = (content.y + content.h - list_y).max(48.0);
+    let available_w = (content.w - gap).max(0.0);
+    let list_w = available_w * 0.43;
+    (
+        RectF::new(content.x, list_y, list_w, list_h),
+        RectF::new(
+            content.x + list_w + gap,
+            list_y,
+            available_w - list_w,
+            list_h,
+        ),
+    )
+}
+
+fn draw_picker_feedback(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    target: &str,
+    rect: RectF,
+) -> Result<Option<bool>> {
+    let Some(feedback) = state
+        .live
+        .picker_feedback
+        .as_ref()
+        .filter(|feedback| feedback.target == target)
+    else {
+        return Ok(None);
+    };
+    let color = match feedback.status {
+        PickerFeedbackStatus::Working => tokens.text_secondary,
+        PickerFeedbackStatus::Success => tokens.accent,
+        PickerFeedbackStatus::Error => tokens.danger,
+    };
+    renderer.draw_text_wrapped(&feedback.message, &renderer.font_micro, rect, color)?;
+    Ok(Some(feedback.allow_settings_fallback))
+}
+
 fn draw_wifi_picker(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -994,34 +1036,66 @@ fn draw_wifi_picker(
         interactive,
     )?;
 
-    let list_y = content.y + 42.0;
-    let list_rect = RectF::new(
-        content.x,
-        list_y,
-        content.w,
-        (content.y + content.h - list_y).max(48.0),
-    );
+    let (list_rect, detail_rect) = picker_columns(content);
+    let list_y = list_rect.y;
 
     if !wifi_on {
         if interactive {
             state.picker_max_scroll = 0.0;
         }
-        return draw_picker_empty(renderer, tokens, list_rect, "Wi-Fi is turned off");
+        draw_picker_empty(renderer, tokens, list_rect, "Wi-Fi is turned off")?;
+        return draw_picker_empty(
+            renderer,
+            tokens,
+            detail_rect,
+            "Turn on Wi-Fi to browse networks",
+        );
     }
     if state.live.wifi_networks.is_empty() {
         if interactive {
             state.picker_max_scroll = 0.0;
         }
-        return draw_picker_empty(
+        draw_picker_empty(
             renderer,
             tokens,
             list_rect,
-            "Scanning for nearby Wi-Fi networks...",
+            if state.live.picker_scanning {
+                "Scanning nearby networks..."
+            } else {
+                "No networks found"
+            },
+        )?;
+        return draw_picker_empty(
+            renderer,
+            tokens,
+            detail_rect,
+            "Select a network to see connection details",
         );
     }
 
-    let row_h = 44.0;
-    let gap = 7.0;
+    if interactive
+        && !state
+            .selected_wifi_ssid
+            .as_ref()
+            .is_some_and(|ssid| state.live.wifi_networks.iter().any(|net| &net.ssid == ssid))
+    {
+        let next_selected = state
+            .live
+            .wifi_networks
+            .iter()
+            .find(|network| network.connected)
+            .or_else(|| state.live.wifi_networks.first())
+            .map(|network| network.ssid.clone());
+        if state.selected_wifi_ssid != next_selected {
+            state.selected_wifi_ssid = next_selected;
+            state.wifi_password.clear();
+            state.spring_picker_detail.set(0.0);
+        }
+    }
+    let selected_ssid = state.selected_wifi_ssid.as_deref();
+
+    let row_h = 48.0;
+    let gap = 6.0;
     let total = state.live.wifi_networks.len();
     let total_h = total as f32 * row_h + (total.saturating_sub(1) as f32) * gap;
     let max_scroll = (total_h - list_rect.h).max(0.0);
@@ -1044,11 +1118,12 @@ fn draw_wifi_picker(
         }
 
         let row = RectF::new(list_rect.x, ry, row_w, row_h);
-        let action = HitAction::ConnectWifiIdx(idx);
+        let action = HitAction::SelectWifiIdx(idx);
+        let selected = selected_ssid == Some(net.ssid.as_str());
         let hovered = interactive && state.hover_action == Some(action);
         push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
 
-        let (ft, fb, rt, rb) = if net.connected {
+        let (ft, fb, rt, rb) = if selected {
             (
                 tokens.accent_soft_top,
                 tokens.accent_soft_bottom,
@@ -1086,7 +1161,7 @@ fn draw_wifi_picker(
         renderer.draw_text(
             &net.ssid,
             &renderer.font_label,
-            RectF::new(row.x + 42.0, row.y + 5.0, row.w - 180.0, 18.0),
+            RectF::new(row.x + 42.0, row.y + 4.0, row.w - 116.0, 18.0),
             tokens.text_primary,
             TextAlign::LeftCenter,
         )?;
@@ -1094,17 +1169,15 @@ fn draw_wifi_picker(
         let status = if net.connected {
             "Connected"
         } else if net.has_profile {
-            "Saved · Click to connect"
-        } else if net.secured {
-            "Secured · Click to connect"
+            "Saved"
         } else {
-            "Open · Click to connect"
+            net.security_label()
         };
         renderer.draw_text(
             status,
-            &renderer.font_small,
-            RectF::new(row.x + 42.0, row.y + 22.0, row.w - 180.0, 16.0),
-            if net.connected {
+            &renderer.font_micro,
+            RectF::new(row.x + 42.0, row.y + 23.0, row.w - 116.0, 16.0),
+            if selected || net.connected {
                 tokens.accent
             } else {
                 tokens.text_muted
@@ -1127,6 +1200,223 @@ fn draw_wifi_picker(
 
     draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)?;
     renderer.pop_clip();
+    draw_wifi_details(renderer, state, tokens, detail_rect, interactive)
+}
+
+fn draw_wifi_details(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    detail_rect: RectF,
+    interactive: bool,
+) -> Result<()> {
+    let alpha = state.spring_picker_detail.value.clamp(0.0, 1.0);
+    let panel = detail_rect.offset((1.0 - alpha) * 10.0, 0.0);
+    let visual = tokens.with_alpha(alpha);
+    renderer.draw_glass_card(
+        panel,
+        14.0,
+        visual.card_top,
+        visual.card_bottom,
+        visual.card_rim_top,
+        visual.card_rim_bottom,
+    )?;
+
+    let Some(network) = state
+        .selected_wifi_ssid
+        .as_ref()
+        .and_then(|ssid| {
+            state
+                .live
+                .wifi_networks
+                .iter()
+                .find(|net| &net.ssid == ssid)
+        })
+        .cloned()
+    else {
+        renderer.draw_text(
+            "Network details",
+            &renderer.font_label,
+            RectF::new(panel.x + 14.0, panel.y + 16.0, panel.w - 28.0, 22.0),
+            visual.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text_wrapped(
+            "Select a network from the list to see its security and connection options.",
+            &renderer.font_small,
+            RectF::new(panel.x + 14.0, panel.y + 50.0, panel.w - 28.0, 54.0),
+            visual.text_secondary,
+        )?;
+        return Ok(());
+    };
+
+    renderer.draw_text(
+        &network.ssid,
+        &renderer.font_label,
+        RectF::new(panel.x + 14.0, panel.y + 14.0, panel.w - 28.0, 24.0),
+        visual.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    let status = if network.connected {
+        "Connected"
+    } else if network.has_profile {
+        "Saved network"
+    } else {
+        "Available network"
+    };
+    renderer.draw_text(
+        status,
+        &renderer.font_small,
+        RectF::new(panel.x + 14.0, panel.y + 42.0, panel.w - 28.0, 18.0),
+        if network.connected {
+            visual.accent
+        } else {
+            visual.text_secondary
+        },
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        &format!(
+            "{}  ·  Signal {}%",
+            network.security_label(),
+            network.signal
+        ),
+        &renderer.font_micro,
+        RectF::new(panel.x + 14.0, panel.y + 66.0, panel.w - 28.0, 18.0),
+        visual.text_muted,
+        TextAlign::LeftCenter,
+    )?;
+
+    let needs_password = !network.has_profile && network.security_requires_password();
+    let unsupported = !network.has_profile && !network.security_supported_by_kaze();
+    let password_rect = RectF::new(panel.x + 14.0, panel.y + 98.0, panel.w - 28.0, 34.0);
+    let mut feedback_y = panel.y + 142.0;
+    if needs_password && !unsupported {
+        let focused = state.wifi_password_active;
+        if interactive {
+            state.hit_regions.push(HitRegion {
+                rect: password_rect,
+                action: HitAction::FocusWifiPassword,
+            });
+        }
+        renderer.draw_interactive_card(
+            state,
+            password_rect,
+            8.0,
+            focused,
+            HitAction::FocusWifiPassword,
+            &visual,
+        )?;
+        let masked = "•".repeat(state.wifi_password.chars().count());
+        let password_label = if masked.is_empty() {
+            if focused {
+                "Type network password"
+            } else {
+                "Network password"
+            }
+        } else {
+            &masked
+        };
+        renderer.draw_text(
+            password_label,
+            &renderer.font_small,
+            RectF::new(
+                password_rect.x + 12.0,
+                password_rect.y,
+                password_rect.w - 24.0,
+                password_rect.h,
+            ),
+            if masked.is_empty() {
+                visual.text_muted
+            } else {
+                visual.text_primary
+            },
+            TextAlign::LeftCenter,
+        )?;
+        feedback_y = panel.y + 140.0;
+    } else if unsupported {
+        renderer.draw_text_wrapped(
+            "This security type needs Windows network settings to connect.",
+            &renderer.font_micro,
+            RectF::new(panel.x + 14.0, panel.y + 102.0, panel.w - 28.0, 34.0),
+            visual.text_secondary,
+        )?;
+        feedback_y = panel.y + 142.0;
+    }
+
+    let target = format!("wifi:{}", network.ssid);
+    let feedback_rect = RectF::new(
+        panel.x + 14.0,
+        feedback_y,
+        panel.w - 28.0,
+        (panel.h - feedback_y + panel.y - 54.0).max(28.0),
+    );
+    let settings_fallback = draw_picker_feedback(renderer, state, &visual, &target, feedback_rect)?
+        .unwrap_or(false)
+        || unsupported;
+    let working = state.live.picker_feedback.as_ref().is_some_and(|feedback| {
+        feedback.target == target && feedback.status == PickerFeedbackStatus::Working
+    });
+
+    let button_y = panel.y + panel.h - 46.0;
+    if settings_fallback {
+        let settings_rect = RectF::new(panel.x + 14.0, button_y, 142.0, 32.0);
+        if interactive {
+            state.hit_regions.push(HitRegion {
+                rect: settings_rect,
+                action: HitAction::OpenWifiSettings,
+            });
+        }
+        renderer.draw_interactive_card(
+            state,
+            settings_rect,
+            9.0,
+            false,
+            HitAction::OpenWifiSettings,
+            &visual,
+        )?;
+        renderer.draw_text(
+            "Windows Wi-Fi",
+            &renderer.font_small,
+            settings_rect,
+            visual.text_secondary,
+            TextAlign::Center,
+        )?;
+    }
+
+    let connect_rect = RectF::new(panel.x + panel.w - 112.0, button_y, 98.0, 32.0);
+    let connect_label = if network.connected {
+        "Connected"
+    } else if working {
+        "Connecting..."
+    } else {
+        "Connect"
+    };
+    if interactive && !network.connected && !working && !unsupported {
+        state.hit_regions.push(HitRegion {
+            rect: connect_rect,
+            action: HitAction::ConnectSelectedWifi,
+        });
+    }
+    renderer.draw_interactive_card(
+        state,
+        connect_rect,
+        9.0,
+        network.connected || working,
+        HitAction::ConnectSelectedWifi,
+        &visual,
+    )?;
+    renderer.draw_text(
+        connect_label,
+        &renderer.font_small,
+        connect_rect,
+        if network.connected || working {
+            visual.accent
+        } else {
+            visual.text_primary
+        },
+        TextAlign::Center,
+    )?;
     Ok(())
 }
 
@@ -1150,34 +1440,69 @@ fn draw_bt_picker(
         interactive,
     )?;
 
-    let list_y = content.y + 42.0;
-    let list_rect = RectF::new(
-        content.x,
-        list_y,
-        content.w,
-        (content.y + content.h - list_y).max(48.0),
-    );
+    let (list_rect, detail_rect) = picker_columns(content);
+    let list_y = list_rect.y;
 
     if !bt_on {
         if interactive {
             state.picker_max_scroll = 0.0;
         }
-        return draw_picker_empty(renderer, tokens, list_rect, "Bluetooth is turned off");
+        draw_picker_empty(renderer, tokens, list_rect, "Bluetooth is turned off")?;
+        return draw_picker_empty(
+            renderer,
+            tokens,
+            detail_rect,
+            "Turn on Bluetooth to browse devices",
+        );
     }
     if state.live.bt_devices.is_empty() {
         if interactive {
             state.picker_max_scroll = 0.0;
         }
-        return draw_picker_empty(
+        draw_picker_empty(
             renderer,
             tokens,
             list_rect,
-            "No Bluetooth devices found — click Scan",
+            if state.live.picker_scanning {
+                "Scanning nearby devices..."
+            } else {
+                "No Bluetooth devices found"
+            },
+        )?;
+        return draw_picker_empty(
+            renderer,
+            tokens,
+            detail_rect,
+            "Select a device to see pairing and connection options",
         );
     }
 
-    let row_h = 44.0;
-    let gap = 7.0;
+    if interactive
+        && !state.selected_bluetooth_address.is_some_and(|address| {
+            state
+                .live
+                .bt_devices
+                .iter()
+                .any(|dev| dev.address == address)
+        })
+    {
+        let next_selected = state
+            .live
+            .bt_devices
+            .iter()
+            .find(|device| device.connected)
+            .or_else(|| state.live.bt_devices.iter().find(|device| device.paired))
+            .or_else(|| state.live.bt_devices.first())
+            .map(|device| device.address);
+        if state.selected_bluetooth_address != next_selected {
+            state.selected_bluetooth_address = next_selected;
+            state.spring_picker_detail.set(0.0);
+        }
+    }
+    let selected_address = state.selected_bluetooth_address;
+
+    let row_h = 48.0;
+    let gap = 6.0;
     let total = state.live.bt_devices.len();
     let total_h = total as f32 * row_h + (total.saturating_sub(1) as f32) * gap;
     let max_scroll = (total_h - list_rect.h).max(0.0);
@@ -1200,11 +1525,12 @@ fn draw_bt_picker(
         }
 
         let row = RectF::new(list_rect.x, ry, row_w, row_h);
-        let action = HitAction::ToggleBluetoothIdx(idx);
+        let action = HitAction::SelectBluetoothIdx(idx);
+        let selected = selected_address == Some(dev.address);
         let hovered = interactive && state.hover_action == Some(action);
         push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
 
-        let (ft, fb, rt, rb) = if dev.connected {
+        let (ft, fb, rt, rb) = if selected {
             (
                 tokens.accent_soft_top,
                 tokens.accent_soft_bottom,
@@ -1242,45 +1568,193 @@ fn draw_bt_picker(
         renderer.draw_text(
             &dev.name,
             &renderer.font_label,
-            RectF::new(row.x + 42.0, row.y + 5.0, row.w - 170.0, 18.0),
+            RectF::new(row.x + 42.0, row.y + 4.0, row.w - 56.0, 18.0),
             tokens.text_primary,
             TextAlign::LeftCenter,
         )?;
 
         let status = if dev.connected {
-            "Connected · Click to disconnect"
+            "Connected"
         } else if dev.paired {
-            "Paired · Click to connect"
+            "Paired"
         } else {
-            "Nearby · Click to pair"
+            "Nearby · Not paired"
         };
         renderer.draw_text(
             status,
-            &renderer.font_small,
-            RectF::new(row.x + 42.0, row.y + 22.0, row.w - 170.0, 16.0),
-            if dev.connected {
+            &renderer.font_micro,
+            RectF::new(row.x + 42.0, row.y + 23.0, row.w - 56.0, 16.0),
+            if selected || dev.connected {
                 tokens.accent
             } else {
                 tokens.text_muted
             },
             TextAlign::LeftCenter,
         )?;
-
-        renderer.draw_text(
-            if dev.connected { "Disconnect" } else { "Connect" },
-            &renderer.font_small,
-            RectF::new(row.x + row.w - 94.0, row.y, 80.0, row.h),
-            if dev.connected || hovered {
-                tokens.accent
-            } else {
-                tokens.text_secondary
-            },
-            TextAlign::RightCenter,
-        )?;
     }
 
     draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)?;
     renderer.pop_clip();
+    draw_bluetooth_details(renderer, state, tokens, detail_rect, interactive)
+}
+
+fn draw_bluetooth_details(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    detail_rect: RectF,
+    interactive: bool,
+) -> Result<()> {
+    let alpha = state.spring_picker_detail.value.clamp(0.0, 1.0);
+    let panel = detail_rect.offset((1.0 - alpha) * 10.0, 0.0);
+    let visual = tokens.with_alpha(alpha);
+    renderer.draw_glass_card(
+        panel,
+        14.0,
+        visual.card_top,
+        visual.card_bottom,
+        visual.card_rim_top,
+        visual.card_rim_bottom,
+    )?;
+
+    let Some(device) = state
+        .selected_bluetooth_address
+        .and_then(|address| {
+            state
+                .live
+                .bt_devices
+                .iter()
+                .find(|dev| dev.address == address)
+        })
+        .cloned()
+    else {
+        renderer.draw_text(
+            "Device details",
+            &renderer.font_label,
+            RectF::new(panel.x + 14.0, panel.y + 16.0, panel.w - 28.0, 22.0),
+            visual.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text_wrapped(
+            "Select a device from the list to pair or manage its connection.",
+            &renderer.font_small,
+            RectF::new(panel.x + 14.0, panel.y + 50.0, panel.w - 28.0, 54.0),
+            visual.text_secondary,
+        )?;
+        return Ok(());
+    };
+
+    renderer.draw_text(
+        &device.name,
+        &renderer.font_label,
+        RectF::new(panel.x + 14.0, panel.y + 14.0, panel.w - 28.0, 24.0),
+        visual.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    let status = if device.connected {
+        "Connected"
+    } else if device.paired {
+        "Paired · Ready to connect"
+    } else {
+        "Not paired"
+    };
+    renderer.draw_text(
+        status,
+        &renderer.font_small,
+        RectF::new(panel.x + 14.0, panel.y + 42.0, panel.w - 28.0, 18.0),
+        if device.connected {
+            visual.accent
+        } else {
+            visual.text_secondary
+        },
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        &format!("Device address  {:012X}", device.address),
+        &renderer.font_micro,
+        RectF::new(panel.x + 14.0, panel.y + 68.0, panel.w - 28.0, 18.0),
+        visual.text_muted,
+        TextAlign::LeftCenter,
+    )?;
+
+    let target = format!("bluetooth:{:016X}", device.address);
+    let feedback_rect = RectF::new(
+        panel.x + 14.0,
+        panel.y + 100.0,
+        panel.w - 28.0,
+        (panel.h - 200.0).max(28.0),
+    );
+    let settings_fallback =
+        draw_picker_feedback(renderer, state, &visual, &target, feedback_rect)?.unwrap_or(false);
+    let working = state.live.picker_feedback.as_ref().is_some_and(|feedback| {
+        feedback.target == target && feedback.status == PickerFeedbackStatus::Working
+    });
+
+    let button_y = panel.y + panel.h - 46.0;
+    if settings_fallback {
+        let settings_rect = RectF::new(panel.x + 14.0, button_y, 142.0, 32.0);
+        if interactive {
+            state.hit_regions.push(HitRegion {
+                rect: settings_rect,
+                action: HitAction::OpenBluetoothSettings,
+            });
+        }
+        renderer.draw_interactive_card(
+            state,
+            settings_rect,
+            9.0,
+            false,
+            HitAction::OpenBluetoothSettings,
+            &visual,
+        )?;
+        renderer.draw_text(
+            "Windows Bluetooth",
+            &renderer.font_small,
+            settings_rect,
+            visual.text_secondary,
+            TextAlign::Center,
+        )?;
+    }
+
+    let action_rect = RectF::new(panel.x + panel.w - 112.0, button_y, 98.0, 32.0);
+    let action_label = if working {
+        if device.paired {
+            "Working..."
+        } else {
+            "Pairing..."
+        }
+    } else if device.connected {
+        "Disconnect"
+    } else if device.paired {
+        "Connect"
+    } else {
+        "Pair device"
+    };
+    if interactive && !working {
+        state.hit_regions.push(HitRegion {
+            rect: action_rect,
+            action: HitAction::ActOnSelectedBluetooth,
+        });
+    }
+    renderer.draw_interactive_card(
+        state,
+        action_rect,
+        9.0,
+        working,
+        HitAction::ActOnSelectedBluetooth,
+        &visual,
+    )?;
+    renderer.draw_text(
+        action_label,
+        &renderer.font_small,
+        action_rect,
+        if working {
+            visual.text_muted
+        } else {
+            visual.text_primary
+        },
+        TextAlign::Center,
+    )?;
     Ok(())
 }
 

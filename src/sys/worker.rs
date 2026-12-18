@@ -7,9 +7,9 @@ use crate::sys::audio::{
 };
 use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
 use crate::sys::controls::{
-    connect_wifi_network, read_controls_snapshot, scan_bluetooth_devices, scan_wifi_networks,
-    set_brightness, set_keep_awake, toggle_bluetooth_device, toggle_dark_mode, toggle_night_light,
-    toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
+    connect_wifi_network, pair_bluetooth_device, read_controls_snapshot, scan_bluetooth_devices,
+    scan_wifi_networks, set_brightness, set_keep_awake, toggle_bluetooth_device, toggle_dark_mode,
+    toggle_night_light, toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
 };
 use crate::sys::lyrics::{fetch_synced_lyrics_outcome, LyricLine, LyricsFetchOutcome, TrackLyrics};
 use crate::sys::media::{MediaController, MediaState};
@@ -41,6 +41,62 @@ pub const WM_SYSTEM_UPDATE: u32 = WM_APP + 2;
 
 type WeatherSlot = Arc<Mutex<Option<(u64, Result<WeatherFetchOutcome, String>)>>>;
 
+#[derive(Clone, Default)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.as_mut_vec().fill(0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerFeedbackStatus {
+    Working,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerFeedback {
+    pub target: String,
+    pub message: String,
+    pub status: PickerFeedbackStatus,
+    pub allow_settings_fallback: bool,
+}
+
+fn publish_picker_feedback(
+    snapshot: &Arc<Mutex<LiveSnapshot>>,
+    hwnd_raw: isize,
+    feedback: PickerFeedback,
+) {
+    if let Ok(mut guard) = snapshot.lock() {
+        guard.picker_feedback = Some(feedback);
+    }
+    unsafe {
+        let target = HWND(hwnd_raw as *mut _);
+        let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+    }
+}
+
 struct LyricsCacheEntry {
     lines: Arc<Vec<LyricLine>>,
     cached_at: Instant,
@@ -68,9 +124,19 @@ pub enum SystemCommand {
     ToggleKeepAwake,
     SetBrightness(u8),
     ScanWifi(bool),
-    ConnectWifi { profile: String, has_profile: bool },
+    ConnectWifi {
+        ssid: String,
+        profile: String,
+        has_profile: bool,
+        auth_algorithm: i32,
+        cipher_algorithm: i32,
+        password: SecretString,
+    },
     ScanBluetooth(bool),
-    ToggleBluetoothDevice { address: u64, paired: bool, connected: bool },
+    PairBluetoothDevice { address: u64 },
+    ToggleBluetoothDevice { address: u64, connected: bool },
+    OpenWifiSettings,
+    OpenBluetoothSettings,
     ExecutePower(PowerAction),
     SetStatsSort(StatsSort),
     ToggleSpeedTest,
@@ -119,6 +185,7 @@ pub struct LiveSnapshot {
     pub wifi_networks: Arc<Vec<WifiNetwork>>,
     pub bt_devices: Arc<Vec<BluetoothDeviceItem>>,
     pub picker_scanning: bool,
+    pub picker_feedback: Option<PickerFeedback>,
 }
 
 pub struct SystemWorker {
@@ -296,6 +363,7 @@ impl SystemWorker {
                             &mut last_weather_fetch,
                             &mut last_manual_weather_refresh,
                             &snap_clone,
+                            hwnd_raw,
                         );
                         while let Ok(extra) = rx.try_recv() {
                             if matches!(extra, SystemCommand::MediaWake) {
@@ -326,6 +394,7 @@ impl SystemWorker {
                                 &mut last_weather_fetch,
                                 &mut last_manual_weather_refresh,
                                 &snap_clone,
+                                hwnd_raw,
                             );
                         }
                     }
@@ -788,6 +857,7 @@ impl SystemWorker {
         last_weather_fetch: &mut Instant,
         last_manual_weather_refresh: &mut Option<Instant>,
         snap: &Arc<Mutex<LiveSnapshot>>,
+        hwnd_raw: isize,
     ) {
         match cmd {
             SystemCommand::MediaPlayPause => media.toggle_play_pause(),
@@ -897,17 +967,58 @@ impl SystemWorker {
                     g.wifi_networks = Arc::new(nets);
                     g.picker_scanning = false;
                 }
+                let target = HWND(hwnd_raw as *mut _);
+                unsafe {
+                    let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                }
             }
             SystemCommand::ConnectWifi {
+                ssid,
                 profile,
                 has_profile,
+                auth_algorithm,
+                cipher_algorithm,
+                password,
             } => {
-                connect_wifi_network(&profile, has_profile);
-                std::thread::sleep(Duration::from_millis(250));
+                let target_key = format!("wifi:{ssid}");
+                publish_picker_feedback(
+                    snap,
+                    hwnd_raw,
+                    PickerFeedback {
+                        target: target_key.clone(),
+                        message: format!("Connecting to {ssid}..."),
+                        status: PickerFeedbackStatus::Working,
+                        allow_settings_fallback: false,
+                    },
+                );
+                let result = connect_wifi_network(
+                    &ssid,
+                    &profile,
+                    has_profile,
+                    auth_algorithm,
+                    cipher_algorithm,
+                    password.as_str(),
+                );
                 let nets = scan_wifi_networks(false);
                 if let Ok(mut g) = snap.lock() {
                     g.wifi_networks = Arc::new(nets);
+                    g.picker_scanning = false;
                 }
+                let feedback = match result {
+                    Ok(()) => PickerFeedback {
+                        target: target_key,
+                        message: format!("Connected to {ssid}."),
+                        status: PickerFeedbackStatus::Success,
+                        allow_settings_fallback: false,
+                    },
+                    Err(error) => PickerFeedback {
+                        target: target_key,
+                        message: error,
+                        status: PickerFeedbackStatus::Error,
+                        allow_settings_fallback: true,
+                    },
+                };
+                publish_picker_feedback(snap, hwnd_raw, feedback);
             }
             SystemCommand::ScanBluetooth(inquiry) => {
                 let devs = scan_bluetooth_devices(inquiry);
@@ -915,19 +1026,145 @@ impl SystemWorker {
                     g.bt_devices = Arc::new(devs);
                     g.picker_scanning = false;
                 }
+                let target = HWND(hwnd_raw as *mut _);
+                unsafe {
+                    let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                }
             }
-            SystemCommand::ToggleBluetoothDevice {
-                address,
-                paired,
-                connected,
-            } => {
-                toggle_bluetooth_device(address, paired, connected);
-                std::thread::sleep(Duration::from_millis(250));
+            SystemCommand::PairBluetoothDevice { address } => {
+                let target_key = format!("bluetooth:{address:016X}");
+                publish_picker_feedback(
+                    snap,
+                    hwnd_raw,
+                    PickerFeedback {
+                        target: target_key.clone(),
+                        message: "Pairing device...".to_string(),
+                        status: PickerFeedbackStatus::Working,
+                        allow_settings_fallback: false,
+                    },
+                );
+                let mut result = pair_bluetooth_device(address);
+                if result.is_ok() {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    loop {
+                        let devices = scan_bluetooth_devices(false);
+                        if devices
+                            .iter()
+                            .any(|device| device.address == address && device.paired)
+                        {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            result = Err(
+                                "Windows completed pairing but has not reported the device yet."
+                                    .to_string(),
+                            );
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                }
                 let devs = scan_bluetooth_devices(false);
                 if let Ok(mut g) = snap.lock() {
                     g.bt_devices = Arc::new(devs);
                 }
+                let feedback = match result {
+                    Ok(()) => PickerFeedback {
+                        target: target_key,
+                        message: "Device paired. You can connect now.".to_string(),
+                        status: PickerFeedbackStatus::Success,
+                        allow_settings_fallback: false,
+                    },
+                    Err(error) => PickerFeedback {
+                        target: target_key,
+                        message: error,
+                        status: PickerFeedbackStatus::Error,
+                        allow_settings_fallback: true,
+                    },
+                };
+                publish_picker_feedback(snap, hwnd_raw, feedback);
             }
+            SystemCommand::ToggleBluetoothDevice { address, connected } => {
+                let target_key = format!("bluetooth:{address:016X}");
+                let action_label = if connected {
+                    "Disconnecting"
+                } else {
+                    "Connecting"
+                };
+                publish_picker_feedback(
+                    snap,
+                    hwnd_raw,
+                    PickerFeedback {
+                        target: target_key.clone(),
+                        message: format!("{action_label} device..."),
+                        status: PickerFeedbackStatus::Working,
+                        allow_settings_fallback: false,
+                    },
+                );
+                let mut result = toggle_bluetooth_device(address, connected);
+                let expected_connected = !connected;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut devs = scan_bluetooth_devices(false);
+                if result.is_ok() {
+                    loop {
+                        if devs.iter().any(|device| {
+                            device.address == address && device.connected == expected_connected
+                        }) {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            result = Err("Windows did not confirm the connection change.".into());
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(300));
+                        devs = scan_bluetooth_devices(false);
+                    }
+                }
+                if let Ok(mut g) = snap.lock() {
+                    g.bt_devices = Arc::new(devs);
+                }
+                let feedback = match result {
+                    Ok(()) if expected_connected => PickerFeedback {
+                        target: target_key,
+                        message: "Device connected.".to_string(),
+                        status: PickerFeedbackStatus::Success,
+                        allow_settings_fallback: false,
+                    },
+                    Ok(()) => PickerFeedback {
+                        target: target_key,
+                        message: "Device disconnected.".to_string(),
+                        status: PickerFeedbackStatus::Success,
+                        allow_settings_fallback: false,
+                    },
+                    Err(error) => PickerFeedback {
+                        target: target_key,
+                        message: error,
+                        status: PickerFeedbackStatus::Error,
+                        allow_settings_fallback: true,
+                    },
+                };
+                publish_picker_feedback(snap, hwnd_raw, feedback);
+            }
+            SystemCommand::OpenWifiSettings => unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-settings:network-wifi"),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            },
+            SystemCommand::OpenBluetoothSettings => unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-settings:bluetooth"),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            },
             SystemCommand::ExecutePower(action) => {
                 // Brief yield so the collapse frame renders cleanly before Lock/Sleep
                 std::thread::sleep(Duration::from_millis(80));
