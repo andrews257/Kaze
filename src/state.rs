@@ -261,6 +261,7 @@ pub enum HitAction {
     SelectWifiIdx(usize),
     SelectBluetoothIdx(usize),
     FocusWifiPassword,
+    ToggleWifiPasswordVisibility,
     ConnectSelectedWifi,
     ActOnSelectedBluetooth,
     OpenWifiSettings,
@@ -373,6 +374,7 @@ pub struct AppState {
     pub selected_bluetooth_address: Option<u64>,
     pub wifi_password: String,
     pub wifi_password_active: bool,
+    pub wifi_password_visible: bool,
     pub spring_picker_detail: Spring,
     pub wave_phase: f32,
 
@@ -541,6 +543,7 @@ impl AppState {
             selected_bluetooth_address: None,
             wifi_password: String::new(),
             wifi_password_active: false,
+            wifi_password_visible: false,
             spring_picker_detail: Spring::new(1.0),
             wave_phase: 0.0,
             fullscreen_active: false,

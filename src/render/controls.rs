@@ -1157,6 +1157,14 @@ fn draw_wifi_picker(
                 tokens.text_secondary
             },
         )?;
+        if net.secured {
+            icons::draw_lock(
+                renderer,
+                row.x + 30.0,
+                row.y + row.h * 0.5 + 5.0,
+                tokens.text_secondary,
+            )?;
+        }
 
         renderer.draw_text(
             &net.ssid,
@@ -1308,14 +1316,17 @@ fn draw_wifi_details(
             &visual,
         )?;
         let masked = "•".repeat(state.wifi_password.chars().count());
-        let password_label = if masked.is_empty() {
+        let password_is_empty = state.wifi_password.is_empty();
+        let password_label = if state.wifi_password_visible && !state.wifi_password.is_empty() {
+            state.wifi_password.as_str()
+        } else if password_is_empty {
             if focused {
                 "Type network password"
             } else {
                 "Network password"
             }
         } else {
-            &masked
+            masked.as_str()
         };
         renderer.draw_text(
             password_label,
@@ -1323,15 +1334,49 @@ fn draw_wifi_details(
             RectF::new(
                 password_rect.x + 12.0,
                 password_rect.y,
-                password_rect.w - 24.0,
+                password_rect.w - 54.0,
                 password_rect.h,
             ),
-            if masked.is_empty() {
+            if password_is_empty {
                 visual.text_muted
             } else {
                 visual.text_primary
             },
             TextAlign::LeftCenter,
+        )?;
+        let eye_rect = RectF::new(
+            password_rect.x + password_rect.w - 36.0,
+            password_rect.y + 3.0,
+            30.0,
+            password_rect.h - 6.0,
+        );
+        if interactive {
+            state.hit_regions.push(HitRegion {
+                rect: eye_rect,
+                action: HitAction::ToggleWifiPasswordVisibility,
+            });
+        }
+        renderer.draw_interactive_card(
+            state,
+            eye_rect,
+            6.0,
+            false,
+            HitAction::ToggleWifiPasswordVisibility,
+            &visual,
+        )?;
+        let eye_color = if state.wifi_password_visible
+            || state.hover_action == Some(HitAction::ToggleWifiPasswordVisibility)
+        {
+            visual.accent
+        } else {
+            visual.text_muted
+        };
+        icons::draw_eye(
+            renderer,
+            eye_rect.x + eye_rect.w * 0.5,
+            eye_rect.y + eye_rect.h * 0.5,
+            eye_color,
+            state.wifi_password_visible,
         )?;
         feedback_y = panel.y + 140.0;
     } else if unsupported {

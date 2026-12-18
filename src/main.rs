@@ -787,6 +787,7 @@ unsafe extern "system" fn wnd_proc(
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.wifi_password.clear();
                         rt.state.wifi_password_active = false;
+                        rt.state.wifi_password_visible = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
                         present_now(rt);
@@ -1498,6 +1499,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.selected_wifi_ssid = None;
             rt.state.wifi_password.clear();
             rt.state.wifi_password_active = false;
+            rt.state.wifi_password_visible = false;
             rt.state.spring_picker_detail.set(0.0);
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
@@ -1538,6 +1540,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.picker_scroll_target = 0.0;
             rt.state.wifi_password.clear();
             rt.state.wifi_password_active = false;
+            rt.state.wifi_password_visible = false;
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
@@ -1576,6 +1579,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                     rt.state.selected_wifi_ssid = Some(ssid);
                     rt.state.wifi_password.clear();
                     rt.state.wifi_password_active = false;
+                    rt.state.wifi_password_visible = false;
                     rt.state.spring_picker_detail.set(0.0);
                     set_no_activate(rt.hwnd, true);
                 }
@@ -1602,6 +1606,14 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::FocusWifiPassword => {
+            rt.state.wifi_password_active = true;
+            set_no_activate(rt.hwnd, false);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            present_now(rt);
+        }
+        HitAction::ToggleWifiPasswordVisibility => {
+            rt.state.wifi_password_visible = !rt.state.wifi_password_visible;
             rt.state.wifi_password_active = true;
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
@@ -1652,6 +1664,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                     allow_settings_fallback: false,
                 });
                 rt.state.wifi_password_active = false;
+                rt.state.wifi_password_visible = false;
                 set_no_activate(rt.hwnd, true);
                 let sent = rt.worker.tx.send(SystemCommand::ConnectWifi {
                     ssid,
