@@ -56,7 +56,7 @@ impl AudioSpectrum {
         let shared = Self::new_idle();
         let bg = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
-            .name("athena-wasapi-spectrum".into())
+            .name("kaze-wasapi-spectrum".into())
             .spawn(move || run_capture_loop(&bg));
         shared
     }

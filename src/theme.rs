@@ -38,7 +38,7 @@ fn lerp_rgba(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     }
 }
 
-/// Centralized visual tokens for Athena's layered dark liquid-glass surfaces.
+/// Centralized visual tokens for Kaze's layered dark liquid-glass surfaces.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     /// Continuous appearance transition progress (`0.0` = Liquid Glass, `1.0` = OLED Black).

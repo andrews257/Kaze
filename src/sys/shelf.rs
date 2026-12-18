@@ -159,7 +159,7 @@ impl ShelfStore {
 }
 
 fn shelf_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Athena").join("shelf.json"))
+    crate::config::app_data_dir().map(|dir| dir.join("shelf.json"))
 }
 
 pub fn format_size(bytes: u64, is_dir: bool) -> String {
@@ -177,17 +177,17 @@ pub fn format_size(bytes: u64, is_dir: bool) -> String {
     }
 }
 
-// --- OLE Drop Target (drag files INTO Athena) ---
+// --- OLE Drop Target (drag files INTO Kaze) ---
 
 #[implement(IDropTarget)]
-pub struct AthenaDropTarget {
+pub struct KazeDropTarget {
     hwnd: HWND,
     tx: mpsc::Sender<SystemCommand>,
     has_files: Cell<bool>,
     dragging_out: Arc<AtomicBool>,
 }
 
-impl AthenaDropTarget {
+impl KazeDropTarget {
     pub fn new(hwnd: HWND, tx: mpsc::Sender<SystemCommand>, dragging_out: Arc<AtomicBool>) -> Self {
         Self {
             hwnd,
@@ -198,7 +198,7 @@ impl AthenaDropTarget {
     }
 }
 
-impl IDropTarget_Impl for AthenaDropTarget_Impl {
+impl IDropTarget_Impl for KazeDropTarget_Impl {
     fn DragEnter(
         &self,
         pdataobj: Option<&IDataObject>,
@@ -302,7 +302,7 @@ impl IDropTarget_Impl for AthenaDropTarget_Impl {
     }
 }
 
-// --- OLE Drop Source & CF_HDROP DataObject (drag files OUT of Athena) ---
+// --- OLE Drop Source & CF_HDROP DataObject (drag files OUT of Kaze) ---
 
 #[implement(IDropSource)]
 struct FileDropSource;

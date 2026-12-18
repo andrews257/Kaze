@@ -110,7 +110,7 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             return true;
         }
 
-        // Also treat maximized / work-area-filling windows on Athena's monitor as obscured.
+        // Also treat maximized / work-area-filling windows on Kaze's monitor as obscured.
         if hmon == primary_hmon {
             if IsZoomed(fg).as_bool() {
                 return true;
@@ -128,7 +128,7 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
     }
 }
 
-/// Checks if the cursor is in the top-center trigger strip (to slide down Athena)
+/// Checks if the cursor is in the top-center trigger strip (to slide down Kaze)
 /// or inside the visible peeking notch bounds.
 pub fn is_cursor_in_top_trigger(
     monitor_rect: RECT,

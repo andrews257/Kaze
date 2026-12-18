@@ -255,7 +255,7 @@ pub fn pick_folder_dialog() -> Option<String> {
 }
 
 fn folder_config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Athena").join("wallpaper_folder.txt"))
+    crate::config::app_data_dir().map(|dir| dir.join("wallpaper_folder.txt"))
 }
 
 fn load_custom_folder() -> Option<String> {

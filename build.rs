@@ -27,8 +27,8 @@ fn find_rc_exe() -> Option<PathBuf> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/athena.rc");
-    println!("cargo:rerun-if-changed=assets/athena.ico");
+    println!("cargo:rerun-if-changed=assets/kaze.rc");
+    println!("cargo:rerun-if-changed=assets/kaze.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -40,11 +40,11 @@ fn main() {
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_path = out_dir.join("athena.res");
+    let res_path = out_dir.join("kaze.res");
     let status = Command::new(&rc_exe)
         .args(["/nologo", "/fo"])
         .arg(&res_path)
-        .arg("assets/athena.rc")
+        .arg("assets/kaze.rc")
         .status()
         .expect("failed to invoke rc.exe");
     assert!(status.success(), "rc.exe failed with status {status}");

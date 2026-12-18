@@ -155,9 +155,9 @@ pub fn draw_shelf_tab(
         )?;
         renderer.draw_text(
             if state.shelf_drag_hover {
-                "Release to drop files onto Athena"
+                "Release to drop files onto Kaze"
             } else {
-                "Drag files or folders onto Athena (or click + Add)"
+                "Drag files or folders onto Kaze (or click + Add)"
             },
             &renderer.font_title,
             RectF::new(zone_rect.x + 20.0, zone_rect.y + zone_rect.h * 0.5 - 24.0, zone_rect.w - 40.0, 24.0),

@@ -412,9 +412,9 @@ fn draw_disabled_prompt(
         "Clipboard History is Off"
     };
     let body = if first_run {
-        "When enabled, Athena stores copied text, links, and images locally on this computer (%APPDATA%\\Athena\\clipboard) so you can search and reuse them. Nothing is uploaded."
+        "When enabled, Kaze stores copied text, links, and images locally on this computer (%APPDATA%\\Kaze\\clipboard) so you can search and reuse them. Nothing is uploaded."
     } else {
-        "Athena is not capturing copied text, links, or images. Enable it below or in Settings to save clipboard items locally."
+        "Kaze is not capturing copied text, links, or images. Enable it below or in Settings to save clipboard items locally."
     };
 
     renderer.draw_text(

@@ -124,7 +124,7 @@ impl TabId {
             Self::Stats => "Live CPU, GPU, RAM gauges, top apps, and on-demand speed test.",
             Self::Clipboard => "Searchable disk-backed clipboard history for text, links, and images.",
             Self::Apps => "Instant Start Menu & app launcher with lazily cached icons.",
-            Self::Shelf => "Dropshelf: drag files onto Athena to hold them, then drag out anywhere.",
+            Self::Shelf => "Dropshelf: drag files onto Kaze to hold them, then drag out anywhere.",
             Self::Wallpaper => "Thumbnail carousel to preview and switch desktop wallpapers.",
             Self::Power => "Quick Lock, Sleep, Restart, and Shut down with safety confirmation.",
         }

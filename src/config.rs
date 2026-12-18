@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// Controls when the Athena notch/pill is visible on screen.
+/// Controls when the Kaze notch/pill is visible on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VisibilityMode {
     /// Always visible on desktop and windowed apps; hides when a fullscreen app/game is active
@@ -34,7 +34,7 @@ impl VisibilityMode {
     }
 }
 
-/// Visual surface appearance of Athena.
+/// Visual surface appearance of Kaze.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AppearanceMode {
     /// Default translucent smoked liquid-glass surfaces with layered glass cards.
@@ -58,7 +58,7 @@ impl AppearanceMode {
     }
 }
 
-/// Top attachment posture of Athena.
+/// Top attachment posture of Kaze.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Posture {
     /// Flush against the top screen edge (y = 0) with rounded bottom corners.
@@ -143,7 +143,7 @@ pub struct AppConfig {
     pub accent_from_wallpaper: bool,
     /// Horizontal width of the top-edge hover zone (in DIPs) when hidden.
     pub hover_trigger_width: f32,
-    /// Whether Athena launches automatically when the user signs in to Windows.
+    /// Whether Kaze launches automatically when the user signs in to Windows.
     pub launch_on_startup: bool,
     /// Whether live weather fetching & display is enabled.
     pub weather_enabled: bool,
@@ -182,7 +182,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Athena").join("config.json"))
+        app_data_dir().map(|dir| dir.join("config.json"))
     }
 
     pub fn load() -> Self {
@@ -207,5 +207,58 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
         }
+    }
+}
+
+pub fn app_data_dir() -> Option<PathBuf> {
+    Some(resolve_app_data_dir(PathBuf::from(
+        std::env::var_os("APPDATA")?,
+    )))
+}
+
+fn resolve_app_data_dir(appdata: PathBuf) -> PathBuf {
+    let current = appdata.join("Kaze");
+    let legacy = appdata.join("Athena");
+
+    if current.exists() || !legacy.exists() {
+        return current;
+    }
+
+    if fs::rename(&legacy, &current).is_ok() {
+        current
+    } else {
+        legacy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_app_data_dir;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn migrates_existing_app_data_to_kaze_directory() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let appdata = std::env::temp_dir().join(format!(
+            "kaze_app_data_migration_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let legacy = appdata.join("Athena");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), b"existing settings").unwrap();
+
+        let resolved = resolve_app_data_dir(appdata.clone());
+
+        assert_eq!(resolved, appdata.join("Kaze"));
+        assert_eq!(
+            fs::read(resolved.join("config.json")).unwrap(),
+            b"existing settings"
+        );
+        fs::remove_dir_all(appdata).unwrap();
     }
 }

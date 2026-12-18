@@ -22,7 +22,7 @@ if (-not $iscc) {
     Write-Error "Inno Setup 6 (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup -e"
 }
 
-& $iscc (Join-Path $PSScriptRoot "athena.iss")
+& $iscc (Join-Path $PSScriptRoot "kaze.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Get-ChildItem (Join-Path $root "dist") -Filter "Athena-Setup-*.exe" | Select-Object Name, Length, FullName
+Get-ChildItem (Join-Path $root "dist") -Filter "Kaze-Setup-*.exe" | Select-Object Name, Length, FullName

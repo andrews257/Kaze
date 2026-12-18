@@ -426,7 +426,7 @@ fn friendly_exe_name(exe: &str) -> String {
         "explorer" => "Explorer".to_string(),
         "dwm" => "Desktop Window Mgr".to_string(),
         "svchost" => "Service Host".to_string(),
-        "athena" => "Athena".to_string(),
+        "kaze" => "Kaze".to_string(),
         "discord" => "Discord".to_string(),
         "spotify" => "Spotify".to_string(),
         "applemusic" => "Apple Music".to_string(),
@@ -679,7 +679,7 @@ fn run_speed_test(state: &Arc<Mutex<SpeedTestState>>, cancel: &Arc<AtomicBool>) 
         };
 
         let h_net = internet_open(
-            w!("AthenaSpeedTest/1.0"),
+            w!("KazeSpeedTest/1.0"),
             0,
             PCWSTR::null(),
             PCWSTR::null(),

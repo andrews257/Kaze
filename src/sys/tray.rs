@@ -31,7 +31,7 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let hicon = load_embedded_tray_icon().unwrap_or_else(create_athena_tray_icon);
+        let hicon = load_embedded_tray_icon().unwrap_or_else(create_kaze_tray_icon);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -42,7 +42,7 @@ impl TrayIcon {
             ..Default::default()
         };
 
-        let tip: Vec<u16> = "Athena — Glass Control Hub".encode_utf16().collect();
+        let tip: Vec<u16> = "Kaze — Glass Control Hub".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -64,9 +64,9 @@ impl TrayIcon {
             };
 
             let toggle_label: Vec<u16> = if expanded {
-                "Collapse Athena\0".encode_utf16().collect()
+                "Collapse Kaze\0".encode_utf16().collect()
             } else {
-                "Expand Athena\0".encode_utf16().collect()
+                "Expand Kaze\0".encode_utf16().collect()
             };
             let _ = AppendMenuW(
                 hmenu,
@@ -115,7 +115,7 @@ impl TrayIcon {
 
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let quit_label: Vec<u16> = "Quit Athena\0".encode_utf16().collect();
+            let quit_label: Vec<u16> = "Quit Kaze\0".encode_utf16().collect();
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT as usize, PCWSTR(quit_label.as_ptr()));
 
             let mut pt = POINT::default();
@@ -192,8 +192,8 @@ fn load_embedded_tray_icon() -> Option<HICON> {
     }
 }
 
-/// Fallback: generates a crisp 32x32 ARGB tray icon depicting Athena's dark-glass notch & sage ring.
-fn create_athena_tray_icon() -> HICON {
+/// Fallback: generates a crisp 32x32 ARGB tray icon for Kaze.
+fn create_kaze_tray_icon() -> HICON {
     const SIZE: i32 = 32;
     let mut pixels = vec![0u32; (SIZE * SIZE) as usize];
 

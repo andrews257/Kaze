@@ -265,7 +265,7 @@ impl TodayStore {
 }
 
 fn today_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Athena").join("today.json"))
+    crate::config::app_data_dir().map(|dir| dir.join("today.json"))
 }
 
 // --- Local Clock & Weekly Calendar ---
@@ -492,7 +492,7 @@ pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
             let http_query_info: Option<HttpQueryInfoWFn> =
                 GetProcAddress(hmod, s!("HttpQueryInfoW")).map(|p| std::mem::transmute(p));
 
-            let h_net = internet_open(w!("Athena/0.1 (Windows)"), 0, PCWSTR::null(), PCWSTR::null(), 0);
+            let h_net = internet_open(w!("Kaze/0.1 (Windows)"), 0, PCWSTR::null(), PCWSTR::null(), 0);
             if h_net.is_null() {
                 return HttpGetOutcome::TransientError;
             }

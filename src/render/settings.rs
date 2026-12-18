@@ -190,7 +190,7 @@ pub fn draw_settings_view(
         TextAlign::LeftCenter,
     )?;
     renderer.draw_text(
-        "in %APPDATA%\\Athena\\clipboard. Off by default.",
+        "in %APPDATA%\\Kaze\\clipboard. Off by default.",
         &renderer.font_micro,
         RectF::new(clip_card.x + 12.0, clip_card.y + 47.0, clip_card.w - 24.0, 15.0),
         tokens.text_secondary,
@@ -236,9 +236,16 @@ pub fn draw_settings_view(
     renderer.draw_text(
         "Posture & Appearance",
         &renderer.font_label,
-        RectF::new(right_x, content.y, right_w, 20.0),
+        RectF::new(right_x, content.y, right_w - 108.0, 20.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        &format!("Version {}", env!("CARGO_PKG_VERSION")),
+        &renderer.font_micro,
+        RectF::new(right_x + right_w - 100.0, content.y, 100.0, 20.0),
+        tokens.text_muted,
+        TextAlign::RightCenter,
     )?;
 
     let half_w = (right_w - 8.0) * 0.5;

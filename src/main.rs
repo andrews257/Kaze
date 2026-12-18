@@ -15,7 +15,7 @@ use crate::sys::fullscreen::{
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::read_power_status;
 use crate::sys::shelf::{
-    start_ole_drag_out, AthenaDropTarget, WM_SHELF_DRAG_LEAVE, WM_SHELF_DRAG_OVER,
+    start_ole_drag_out, KazeDropTarget, WM_SHELF_DRAG_LEAVE, WM_SHELF_DRAG_OVER,
     WM_SHELF_DROPPED,
 };
 use crate::sys::spectrum::AudioSpectrum;
@@ -99,14 +99,19 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
 
-        let _mutex = CreateMutexW(None, false, w!("Local\\AthenaNotchSingleInstance"));
+        let _mutex = CreateMutexW(None, false, w!("Local\\KazeNotchSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            OleUninitialize();
+            return;
+        }
+        let _legacy_mutex = CreateMutexW(None, false, w!("Local\\AthenaNotchSingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             OleUninitialize();
             return;
         }
 
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let class_name = w!("AthenaGlassNotchWnd");
+        let class_name = w!("KazeGlassNotchWnd");
 
         let hicon = LoadImageW(
             hinstance,
@@ -139,7 +144,7 @@ fn main() {
         let _hwnd = match CreateWindowExW(
             ex_style,
             class_name,
-            w!("Athena"),
+            w!("Kaze"),
             WS_POPUP | WS_VISIBLE,
             0,
             0,
@@ -256,7 +261,7 @@ unsafe extern "system" fn wnd_proc(
 
             let shelf_dragging_out = Arc::new(AtomicBool::new(false));
             let drop_target: IDropTarget =
-                AthenaDropTarget::new(hwnd, worker.tx.clone(), Arc::clone(&shelf_dragging_out))
+                KazeDropTarget::new(hwnd, worker.tx.clone(), Arc::clone(&shelf_dragging_out))
                     .into();
             let _ = RegisterDragDrop(hwnd, &drop_target);
 

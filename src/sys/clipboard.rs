@@ -386,7 +386,7 @@ impl ClipboardStore {
 }
 
 fn clipboard_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Athena").join("clipboard"))
+    crate::config::app_data_dir().map(|dir| dir.join("clipboard"))
 }
 
 /// Validates that `filename` from persisted clipboard history is a plain single-segment filename
@@ -790,7 +790,7 @@ mod tests {
 
     #[test]
     fn validates_clipboard_image_filenames_against_traversal() {
-        let base = Path::new(r"C:\Users\demo\AppData\Roaming\Athena\clipboard");
+        let base = Path::new(r"C:\Users\demo\AppData\Roaming\Kaze\clipboard");
         assert_eq!(
             safe_clipboard_image_path(base, "img_1700000000_1.png"),
             Some(base.join("img_1700000000_1.png"))

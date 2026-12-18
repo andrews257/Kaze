@@ -585,7 +585,7 @@ impl GlassRenderer {
         (dst_x, base_y - slide_px, px_w, px_h)
     }
 
-    /// Renders and presents Athena cleanly at `monitor_rect` top-center.
+    /// Renders and presents Kaze cleanly at `monitor_rect` top-center.
     pub fn render_and_present(
         &mut self,
         hwnd: HWND,

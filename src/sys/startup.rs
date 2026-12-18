@@ -7,7 +7,8 @@ use windows::Win32::System::Registry::{
 use windows::core::{w, PCWSTR};
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE_NAME: PCWSTR = w!("Athena");
+const VALUE_NAME: PCWSTR = w!("Kaze");
+const LEGACY_VALUE_NAME: PCWSTR = w!("Athena");
 
 pub fn format_startup_command(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
@@ -17,7 +18,7 @@ fn encode_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Registers or removes Athena in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+/// Registers or removes Kaze in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 /// so Windows launches the current executable automatically on sign-in.
 pub fn sync_startup_registration(enabled: bool) -> bool {
     if enabled {
@@ -51,6 +52,7 @@ pub fn sync_startup_registration(enabled: bool) -> bool {
                 let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
                 RegSetValueExW(hkey, VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
             };
+            let _ = RegDeleteValueW(hkey, LEGACY_VALUE_NAME);
             let _ = RegCloseKey(hkey);
             ok
         }
@@ -62,6 +64,7 @@ pub fn sync_startup_registration(enabled: bool) -> bool {
                 return open_res == ERROR_FILE_NOT_FOUND;
             }
             let del_res = RegDeleteValueW(hkey, VALUE_NAME);
+            let _ = RegDeleteValueW(hkey, LEGACY_VALUE_NAME);
             let _ = RegCloseKey(hkey);
             del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND
         }
@@ -107,8 +110,8 @@ mod tests {
 
     #[test]
     fn quotes_executable_path_and_nul_terminates() {
-        let cmd = format_startup_command(Path::new(r"D:\My creations\Athena\athena.exe"));
-        assert_eq!(cmd, r#""D:\My creations\Athena\athena.exe""#);
+        let cmd = format_startup_command(Path::new(r"D:\My creations\Kaze\kaze.exe"));
+        assert_eq!(cmd, r#""D:\My creations\Kaze\kaze.exe""#);
         let wide = encode_utf16_nul(&cmd);
         assert_eq!(wide.last(), Some(&0));
     }

@@ -13,7 +13,7 @@ struct SavedLyricOffset {
     updated_unix: u64,
 }
 
-/// Persistent LRU-capped store of per-track manual lyric timing nudges (`%APPDATA%\Athena\lyric_offsets.json`).
+/// Persistent LRU-capped store of per-track manual lyric timing nudges (`%APPDATA%\Kaze\lyric_offsets.json`).
 #[derive(Debug, Clone, Default)]
 pub struct LyricOffsetStore {
     entries: HashMap<String, SavedLyricOffset>,
@@ -29,8 +29,7 @@ impl LyricOffsetStore {
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("Athena").join("lyric_offsets.json"))
+        crate::config::app_data_dir().map(|dir| dir.join("lyric_offsets.json"))
     }
 
     pub fn load_default() -> Self {
@@ -1251,7 +1250,7 @@ mod tests {
     #[test]
     fn persists_and_resolves_per_track_lyric_offsets() {
         let path = std::env::temp_dir().join(format!(
-            "athena_test_lyric_offsets_{}.json",
+            "kaze_test_lyric_offsets_{}.json",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

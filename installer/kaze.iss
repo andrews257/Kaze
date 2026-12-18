@@ -1,7 +1,7 @@
-#define MyAppName "Athena"
+#define MyAppName "Kaze"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "Athena"
-#define MyAppExeName "athena.exe"
+#define MyAppPublisher "Kaze"
+#define MyAppExeName "kaze.exe"
 
 [Setup]
 AppId={{8D4F6A2E-5C31-4B89-9E71-2A7E1C4B9F03}
@@ -9,14 +9,15 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-AppMutex=Local\AthenaNotchSingleInstance
+AppMutex=Local\KazeNotchSingleInstance,Local\AthenaNotchSingleInstance
+UsePreviousAppDir=yes
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
-OutputBaseFilename=Athena-Setup-{#MyAppVersion}
-SetupIconFile=..\assets\athena.ico
+OutputBaseFilename=Kaze-Setup-{#MyAppVersion}
+SetupIconFile=..\assets\kaze.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 Compression=lzma2/ultra64
@@ -32,17 +33,24 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "startup"; Description: "Launch Athena automatically when Windows starts"; GroupDescription: "Startup:"; Flags: checkedonce
+Name: "startup"; Description: "Launch Kaze automatically when Windows starts"; GroupDescription: "Startup:"; Flags: checkedonce
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{app}\athena.exe"
+Type: files; Name: "{userprograms}\Athena\Athena.lnk"
+Type: dirifempty; Name: "{userprograms}\Athena"
+Type: files; Name: "{userdesktop}\Athena.lnk"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Athena"; ValueData: """{app}\{#MyAppExeName}"""; Tasks: startup; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Kaze"; ValueData: """{app}\{#MyAppExeName}"""; Tasks: startup; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Athena"; Flags: deletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
