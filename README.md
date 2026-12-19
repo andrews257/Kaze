@@ -1,0 +1,346 @@
+<div align="center">
+
+<img src="assets/kaze.png" alt="Kaze logo" width="360">
+
+# Kaze
+
+**A native Windows notch and control hub that lives at the top edge of your screen.**
+
+Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a glass control center with synced lyrics, weather, live stats, clipboard history, an app launcher, a drag-and-drop shelf, and more.
+
+[![Release](https://img.shields.io/github/v/release/andrews257/Kaze?include_prereleases&label=release)](https://github.com/andrews257/Kaze/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4)
+![Built with](https://img.shields.io/badge/built%20with-Rust-orange)
+![No Electron](https://img.shields.io/badge/no-Electron%20%2F%20WebView-brightgreen)
+
+</div>
+
+> **Status: early release (v0.1.0).** Kaze is new and rough around the edges. Bug reports and feedback are very welcome.
+
+<div align="center">
+<img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
+</div>
+
+---
+
+## Table of contents
+
+- [Highlights](#highlights)
+- [Screenshots](#screenshots)
+- [Two looks](#two-looks)
+- [Install](#install)
+- [Features](#features)
+- [Using Kaze](#using-kaze)
+- [Settings and customization](#settings-and-customization)
+- [Privacy and network use](#privacy-and-network-use)
+- [Performance and architecture](#performance-and-architecture)
+- [Build from source](#build-from-source)
+- [Known limitations](#known-limitations)
+- [Uninstall](#uninstall)
+
+---
+
+## Highlights
+
+- **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
+- **Tiny.** The release executable is about 1.2 MB and the installer about 2.5 MB. Only a handful of crates (`serde`, `serde_json`, `semver`, `windows`) are used.
+- **Light on memory.** RAM use stayed under 80 MB in testing on the author's laptop.
+- **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
+- **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or pure OLED Black.
+- **No telemetry.** No analytics, tracking or crash reporting. See [Privacy](#privacy-and-network-use) for every network call Kaze makes.
+
+---
+
+## Screenshots
+
+**Collapsed**
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/pill-playing-glass.png" alt="Now Playing pill"><br><sub>Now Playing pill, with the current lyric line</sub></td>
+    <td align="center"><img src="docs/screenshots/pill-idle.png" alt="Idle pill showing time and battery"><br><sub>Idle pill: time and battery</sub></td>
+  </tr>
+</table>
+
+**Expanded**
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/stats.png" alt="Stats tab" width="480"><br><sub>Stats: live gauges, top apps and a speed test</sub></td>
+    <td align="center"><img src="docs/screenshots/lyrics-glass-red.png" alt="Lyrics tab with a red accent from the album art" width="480"><br><sub>Lyrics: the accent and backdrop follow the album art</sub></td>
+  </tr>
+</table>
+
+---
+
+## Two looks
+
+Switch between them any time in **Settings → Appearance**. In both, the accent color follows the album art while music is playing.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/controls-glass.png" alt="Controls tab in Liquid Glass mode" width="480"><br><sub><b>Liquid Glass</b> (default): Acrylic blur and layered dark glass</sub></td>
+    <td align="center"><img src="docs/screenshots/controls-oled.png" alt="Controls tab in OLED Black mode" width="480"><br><sub><b>OLED Black</b>: pure black, no blur or borders</sub></td>
+  </tr>
+</table>
+
+---
+
+## Install
+
+1. Download `Kaze-Setup-<version>.exe` from the [latest release](https://github.com/andrews257/Kaze/releases).
+2. Run it. Kaze installs to `%LOCALAPPDATA%\Programs\Kaze` and does not need administrator rights.
+3. Optionally tick the options to create a desktop shortcut and to launch Kaze when Windows starts.
+
+> **SmartScreen warning:** Kaze's executables are not code-signed yet, so Windows SmartScreen or Defender may warn you on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
+
+**Requirements:** Windows 10 or 11, x64. Windows 11 is recommended, since some visuals (rounded corners, Segoe UI Variable fonts) are Windows 11 features. Kaze falls back gracefully on Windows 10.
+
+### Updating
+
+Kaze checks GitHub Releases for new versions on startup and every 12 hours. You can also check manually in **Settings**. When a newer version is found (pre-releases included), Settings shows **Install** and **Later** buttons. Nothing is installed without your click.
+
+---
+
+## Features
+
+### Compact notch
+
+- **Idle pill:** the time and, on devices with a battery, the percentage, a charging bolt and a mini battery bar. A small accent dot appears while a Focus timer is running or the Shelf holds items.
+- **Battery banners:** the pill briefly expands when you plug in, unplug, reach 100%, or hit 20%, 15%, 10% and 5%.
+- **Now Playing pill:** album art, track title (or the current lyric line), previous / play-pause / next buttons and a 5-bar reactive equalizer. Works with anything that reports to Windows media controls.
+- Grows slightly on hover.
+
+### Tabs
+
+| Tab | What it does |
+|---|---|
+| **Controls** | Wi-Fi, Bluetooth and Audio pickers, Stay Awake, volume and brightness sliders, Night Light, Dark Mode, and a Now Playing card. |
+| **Lyrics** | Synced lyrics with a reactive audio visualizer. Appears when lyrics mode is on. |
+| **Today** | Clock and date, weather, week strip, focus timer and quick to-dos. |
+| **Stats** | Live CPU, GPU and RAM gauges, top apps, and an on-demand speed test. |
+| **Clipboard** | Searchable clipboard history for text, links and images. Opt-in. |
+| **Apps** | Start Menu app launcher with search. |
+| **Shelf** | A temporary drag-and-drop file shelf. |
+| **Wallpaper** | Browse and apply wallpapers from a thumbnail carousel. |
+| **Power** | Lock, Sleep, Restart and Shut down, each with a confirmation step. |
+
+### Controls
+
+- **Wi-Fi picker:** scan networks, see signal and security, connect to saved networks, and join Open, Enhanced Open, WPA, WPA2 and WPA3 Personal networks with a password. Enterprise and WEP networks hand off to Windows Settings.
+- **Bluetooth picker:** see connected, paired and nearby devices, then pair, connect or disconnect.
+- **Audio picker:** output and mic volume, mute, and switching the default input and output devices.
+- **Brightness:** laptop panels and external monitors via WMI, LCD IOCTL or DDC/CI. Shows `N/A` where the hardware doesn't support it.
+- **Night Light and Dark Mode** toggles.
+
+### Lyrics
+
+- Synced `.lrc` lyrics fetched from [LRCLIB](https://lrclib.net) for whatever is playing.
+- **Two layouts:** *Stacked* (centered lyrics plus a compact player bar) and *Split* (album art and controls on the left, lyrics on the right).
+- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT, driving the equalizer and a pulsing color backdrop derived from the album art.
+- **Per-track timing nudge** in 0.5 s steps (up to ±10 s), remembered for each track.
+- Skipping tracks while in lyrics mode keeps the notch visible for 12 seconds while the next lyrics load.
+
+### Today
+
+- Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind. Refreshes every 30 minutes.
+- Focus timer with 5, 15, 25 and 45 minute presets.
+- To-dos saved locally.
+
+### Stats
+
+- CPU, GPU and RAM ring gauges, updated about once per second **only while the tab is open**.
+- Top 5 apps by CPU or RAM, grouped by executable.
+- A speed test (latency, download, upload) that runs only when you click **Run Test**.
+
+### Clipboard
+
+- **Off by default.** The first time you open the tab, Kaze asks before capturing anything.
+- Captures text, links and images. Keeps up to 100 unpinned items. Pinned items are never trimmed.
+- Search, filter by type, click to copy back, pin, delete, and clear unpinned items.
+
+### Apps
+
+- Scans your Start Menu shortcuts (noise like "uninstall" or "readme" is filtered out), loads icons lazily, and filters as you type.
+- Press **Enter** to launch the top match.
+
+### Shelf
+
+- Drag files or folders onto Kaze and it jumps to the Shelf tab.
+- Drag them back out into Explorer, browsers or any other app. **Drag All** moves everything at once.
+- Stores **paths only**. Files are never copied.
+
+### Wallpaper
+
+- Scans up to 60 images from your chosen folder, your current wallpaper's folder, `Pictures\Wallpapers`, `Pictures` and the Windows wallpaper folder.
+- Pick a custom folder, preview thumbnails, and apply with one click.
+
+### Power
+
+- Lock, Sleep, Restart and Shut down, each behind an inline confirmation.
+- Shows a live battery or AC power summary.
+
+---
+
+## Using Kaze
+
+**Expand**
+- Click the compact notch.
+- Left-click the tray icon.
+- Drag files onto the notch (opens the Shelf).
+
+**Collapse**
+- Click the chevron in the top-right.
+- Click anywhere outside the panel.
+- Press `Esc` while Kaze has keyboard focus.
+- Left-click the tray icon.
+
+**Quit:** right-click the tray icon → **Quit Kaze**.
+
+**Tray menu:** Expand/Collapse, Customize & Settings, visibility mode (Smart / Always visible / Auto-hide), Launch on Windows startup, Quit.
+
+### Visibility modes
+
+| Mode | Behavior |
+|---|---|
+| **Smart** *(default)* | Visible on the desktop and over windowed apps. Hides for fullscreen apps and games, presentations, and maximized windows. |
+| **Always visible** | Stays on top of everything, including fullscreen apps. |
+| **Auto-hide** | Hidden until you move the cursor to the top-center of the screen. |
+
+Kaze never auto-hides while expanded, while a battery banner is showing, or while lyrics mode is active.
+
+> There are currently **no global keyboard shortcuts**.
+
+---
+
+## Settings and customization
+
+Open Settings from the gear icon or the tray menu.
+
+- **Updates:** check manually, install or postpone.
+- **Visibility and fullscreen behavior:** Smart, Always visible or Auto-hide.
+- **Launch on Windows startup:** on by default.
+- **Clipboard history:** on/off toggle and **Clear History**.
+- **Posture:** *Top Notch* (flush with the top edge) or *Floating Pill* (a small gap below the edge).
+- **Appearance:** *Liquid Glass* or *OLED Black*.
+- **Glass Frost:** 0 to 100% slider (Liquid Glass only).
+- **Accent color:** seven presets, a custom `#RRGGBB` value, or automatic color from your wallpaper.
+
+| Preset | Color |
+|---|---|
+| Sage Mint (default) | `#5CE0A8` |
+| Glacier Cyan | `#4DC8F0` |
+| Warm Amber | `#F4B35E` |
+| Coral Rose | `#F2727D` |
+| Cobalt | `#5E9CFF` |
+| Violet Dusk | `#A685F7` |
+| Silver | `#D8DEE9` |
+
+While media is playing, the accent follows the album art.
+
+- **Weather and location:** master toggle, optional IP-based location (off by default), or a manual city.
+
+**Advanced:** the width of the auto-hide trigger zone (`hover_trigger_width`, default 340) can only be changed by editing `config.json`.
+
+### Where your data lives
+
+Everything is stored locally in `%APPDATA%\Kaze\`:
+
+| File | Contents |
+|---|---|
+| `config.json` | App settings |
+| `today.json` | To-dos, temperature unit, cached weather and location |
+| `clipboard\` | Clipboard history and saved images |
+| `shelf.json` | Paths of items on the Shelf |
+| `lyric_offsets.json` | Per-track lyric timing nudges (max 500) |
+| `wallpaper_folder.txt` | Your custom wallpaper folder |
+
+Update installers are staged temporarily in `%TEMP%`, along with an updater log.
+
+---
+
+## Privacy and network use
+
+Kaze has **no telemetry, analytics, tracking or crash reporting**. All network traffic is HTTPS and happens only for the reasons below.
+
+| Service | When | What is sent |
+|---|---|---|
+| **GitHub Releases** (`api.github.com`, `github.com`) | On startup, every 12 hours, and when you check manually. Downloads the installer only when you click Install. | A standard request for the release list. |
+| **[LRCLIB](https://lrclib.net)** | Whenever media is playing, to fetch synced lyrics. | Track title, artist, album (if known) and duration. |
+| **[Open-Meteo](https://open-meteo.com)** (forecast and geocoding) | Only if weather is enabled and a location is set. | Coordinates, or your manual city name. |
+| **[ipwho.is](https://ipwho.is)** | Only if you turn on **Auto IP Location** (off by default). | Your IP address, as with any web request. |
+| **Cloudflare** (`speed.cloudflare.com`, plus ping to `1.1.1.1` and `8.8.8.8`) | Only when you click **Run Test**. | Test traffic. |
+
+Everything else stays on your machine: settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, the audio visualizer, lyric offsets, and Wi-Fi and Bluetooth control (handled through Windows APIs). Wi-Fi passwords you type are held only briefly in memory and wiped afterwards.
+
+---
+
+## Performance and architecture
+
+- **Stack:** Rust (2021 edition) with Win32, Direct2D, DirectWrite, DWM/Acrylic, WIC, WASAPI, WinRT (media sessions, radios, Bluetooth), the WLAN API, PDH, OLE drag and drop, and WinINet.
+- **Release profile:** size-optimized, LTO, single codegen unit, stripped, `panic = "abort"`, static CRT.
+- **Single executable** with the icon and version info embedded. No sidecar DLLs or asset folders.
+- **Memory:** stayed under 80 MB in testing on the author's laptop. Your numbers will vary with what you use.
+- **Idle-friendly:** the UI thread sleeps when nothing is animating. Stats polling, icon extraction, wallpaper thumbnails and audio capture run only while the relevant tab or playback is active.
+
+---
+
+## Build from source
+
+**Prerequisites**
+
+- [Rust](https://rustup.rs) (stable, MSVC toolchain, `x86_64-pc-windows-msvc`)
+- Visual Studio 2022 C++ Build Tools with the Windows 10/11 SDK
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only for building the installer): `winget install --id JRSoftware.InnoSetup -e`
+
+**Build the executable**
+
+```powershell
+cargo build --release --locked
+```
+
+The output is `target\release\kaze.exe`.
+
+**Build the installer**
+
+```powershell
+.\installer\build_installer.ps1
+```
+
+The output is `dist\Kaze-Setup-<tag>.exe`.
+
+---
+
+## Known limitations
+
+- Windows only, and x64 only.
+- Works on the **primary monitor** only.
+- No global hotkey to summon Kaze.
+- Executables are **unsigned**, so expect a SmartScreen warning. The updater also doesn't verify a signature or checksum, though it validates the asset name, the GitHub download URL and the file header.
+- Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
+- Brightness control depends on your display hardware.
+- Wi-Fi networks using enterprise (802.1X), WEP or unknown security can't be joined inside Kaze.
+- The focus timer isn't saved across restarts and has no completion sound.
+- The media progress bar is display-only (no click to seek).
+- Lyric lookups run whenever media is playing, and there is no setting to turn them off yet.
+- There is no setting to disable update checks or to ignore pre-releases yet.
+
+---
+
+## Uninstall
+
+Use **Settings → Apps → Installed apps → Kaze**. This removes the program, shortcuts and the startup entry. Your data in `%APPDATA%\Kaze\` is kept. Delete that folder if you want a completely clean removal.
+
+---
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+---
+
+<div align="center">
+
+Made by [@andrews257](https://github.com/andrews257)
+
+</div>
