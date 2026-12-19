@@ -7,12 +7,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-pub const WM_UPDATE_AVAILABLE: u32 = WM_APP + 3;
-pub const WM_UPDATE_FAILED: u32 = WM_APP + 4;
+pub const WM_UPDATE_STATE: u32 = WM_APP + 5;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/andrews257/Kaze/releases";
 const ASSET_URL_PREFIX: &str = "https://github.com/andrews257/Kaze/releases/download/";
@@ -26,163 +25,223 @@ const ASSET_HEADERS: &str = "Accept: application/octet-stream\r\n";
 
 #[derive(Debug, Clone)]
 pub struct UpdateCandidate {
-    pub tag: String,
-    pub current_version: String,
     pub version: Version,
     pub asset_name: String,
     asset_url: String,
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateCandidate),
+    Installing,
+    Failed(String),
+}
+
+enum UpdaterCommand {
+    CheckNow,
+    Install(UpdateCandidate),
+}
+
 pub struct UpdateService {
-    pending: Arc<Mutex<Option<UpdateCandidate>>>,
-    last_error: Arc<Mutex<Option<String>>>,
-    decision_tx: mpsc::Sender<bool>,
+    status: Arc<Mutex<UpdateStatus>>,
+    command_tx: mpsc::Sender<UpdaterCommand>,
 }
 
 impl UpdateService {
     pub fn start(hwnd: HWND) -> Self {
-        let pending = Arc::new(Mutex::new(None));
-        let pending_worker = Arc::clone(&pending);
-        let last_error = Arc::new(Mutex::new(None));
-        let error_worker = Arc::clone(&last_error);
-        let (decision_tx, decision_rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(UpdateStatus::Idle));
+        let status_worker = Arc::clone(&status);
+        let (command_tx, command_rx) = mpsc::channel();
         let hwnd_raw = hwnd.0 as isize;
 
         thread::spawn(move || {
             let current_version = env!("CARGO_PKG_VERSION").to_string();
+            let mut next_auto_check = Instant::now();
             loop {
-                cleanup_previous_installer(&current_version);
-                if let Some(candidate) = check_for_update(&current_version) {
-                    if let Ok(mut slot) = pending_worker.lock() {
-                        *slot = Some(candidate);
-                    }
-                    let posted = unsafe {
-                        PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_UPDATE_AVAILABLE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        )
-                    }
-                    .is_ok();
-                    if posted {
-                        match decision_rx.recv() {
-                            Ok(true) => {
-                                if let Err(error) = download_and_install(&pending_worker, hwnd_raw)
-                                {
-                                    log_updater_issue(&error);
-                                    if let Ok(mut slot) = error_worker.lock() {
-                                        *slot = Some(error);
-                                    }
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            HWND(hwnd_raw as *mut _),
-                                            WM_UPDATE_FAILED,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
-                                } else {
-                                    return;
-                                }
-                            }
-                            Ok(false) => {
-                                if let Ok(mut slot) = pending_worker.lock() {
-                                    *slot = None;
-                                }
-                            }
-                            Err(_) => return,
+                let now = Instant::now();
+                if now >= next_auto_check {
+                    cleanup_previous_installer(&current_version);
+                    match check_for_update(&current_version) {
+                        Ok(Some(candidate)) => {
+                            set_status_if_not_busy(
+                                &status_worker,
+                                UpdateStatus::Available(candidate),
+                            );
+                            post_update_message(hwnd_raw, WM_UPDATE_STATE);
                         }
-                    } else if let Ok(mut slot) = pending_worker.lock() {
-                        *slot = None;
+                        Ok(None) => {
+                            set_status_if_not_busy(&status_worker, UpdateStatus::UpToDate);
+                            post_update_message(hwnd_raw, WM_UPDATE_STATE);
+                        }
+                        Err(error) => {
+                            log_updater_issue(&error);
+                            set_status_if_not_busy(&status_worker, UpdateStatus::Idle);
+                            post_update_message(hwnd_raw, WM_UPDATE_STATE);
+                        }
                     }
+                    next_auto_check = Instant::now() + UPDATE_INTERVAL;
                 }
-                thread::sleep(UPDATE_INTERVAL);
+
+                let timeout = next_auto_check.saturating_duration_since(Instant::now());
+                match command_rx.recv_timeout(timeout) {
+                    Ok(UpdaterCommand::CheckNow) => {
+                        set_status(&status_worker, UpdateStatus::Checking);
+                        post_update_message(hwnd_raw, WM_UPDATE_STATE);
+                        match check_for_update(&current_version) {
+                            Ok(Some(candidate)) => {
+                                set_status(&status_worker, UpdateStatus::Available(candidate));
+                            }
+                            Ok(None) => {
+                                set_status(&status_worker, UpdateStatus::UpToDate);
+                            }
+                            Err(error) => {
+                                log_updater_issue(&error);
+                                set_status(&status_worker, UpdateStatus::Failed(error));
+                            }
+                        }
+                        post_update_message(hwnd_raw, WM_UPDATE_STATE);
+                    }
+                    Ok(UpdaterCommand::Install(candidate)) => {
+                        set_status(&status_worker, UpdateStatus::Installing);
+                        post_update_message(hwnd_raw, WM_UPDATE_STATE);
+                        if let Err(error) = download_and_install(&candidate, hwnd_raw) {
+                            log_updater_issue(&error);
+                            set_status(&status_worker, UpdateStatus::Failed(error));
+                            post_update_message(hwnd_raw, WM_UPDATE_STATE);
+                        } else {
+                            return;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
             }
         });
 
-        Self {
-            pending,
-            last_error,
-            decision_tx,
+        Self { status, command_tx }
+    }
+
+    pub fn request_check(&self) {
+        let Ok(mut status) = self.status.lock() else {
+            return;
+        };
+        if matches!(*status, UpdateStatus::Checking | UpdateStatus::Installing) {
+            return;
+        }
+        *status = UpdateStatus::Checking;
+        drop(status);
+        if self.command_tx.send(UpdaterCommand::CheckNow).is_err() {
+            self.set_status(UpdateStatus::Failed(
+                "The update service is no longer available.".to_string(),
+            ));
         }
     }
 
-    pub fn take_candidate(&self) -> Option<UpdateCandidate> {
-        self.pending.lock().ok()?.clone()
+    pub fn install_from_settings(&self) {
+        self.queue_install();
     }
 
-    pub fn respond(&self, approved: bool) {
-        let _ = self.decision_tx.send(approved);
-    }
-
-    pub fn clear_candidate(&self) {
-        if let Ok(mut slot) = self.pending.lock() {
-            *slot = None;
+    pub fn dismiss_update(&self) {
+        if matches!(self.status().ok(), Some(UpdateStatus::Available(_))) {
+            self.set_status(UpdateStatus::Idle);
         }
     }
 
-    pub fn take_error(&self) -> Option<String> {
-        self.last_error.lock().ok()?.take()
+    pub fn status(&self) -> Result<UpdateStatus, String> {
+        self.status
+            .lock()
+            .map(|status| status.clone())
+            .map_err(|_| "Update status is unavailable.".to_string())
+    }
+
+    fn queue_install(&self) {
+        let Some(UpdateStatus::Available(candidate)) = self.status().ok() else {
+            return;
+        };
+        self.set_status(UpdateStatus::Installing);
+        if self
+            .command_tx
+            .send(UpdaterCommand::Install(candidate))
+            .is_err()
+        {
+            self.set_status(UpdateStatus::Failed(
+                "The update service is no longer available.".to_string(),
+            ));
+        }
+    }
+
+    fn set_status(&self, next: UpdateStatus) {
+        set_status(&self.status, next);
     }
 }
 
-fn check_for_update(current_version: &str) -> Option<UpdateCandidate> {
-    let current = Version::parse(current_version).ok()?;
+fn set_status(status: &Arc<Mutex<UpdateStatus>>, next: UpdateStatus) {
+    if let Ok(mut status) = status.lock() {
+        *status = next;
+    }
+}
+
+fn set_status_if_not_busy(status: &Arc<Mutex<UpdateStatus>>, next: UpdateStatus) {
+    if let Ok(mut status) = status.lock() {
+        if !matches!(*status, UpdateStatus::Checking | UpdateStatus::Installing) {
+            *status = next;
+        }
+    }
+}
+
+fn post_update_message(hwnd_raw: isize, message: u32) {
+    unsafe {
+        let _ = PostMessageW(HWND(hwnd_raw as *mut _), message, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn check_for_update(current_version: &str) -> Result<Option<UpdateCandidate>, String> {
+    let current = Version::parse(current_version)
+        .map_err(|_| "The installed app version is not valid semantic version data.".to_string())?;
     let mut releases = Vec::new();
     let mut page = 1usize;
 
     loop {
         let url = format!("{RELEASES_URL}?per_page={RELEASE_PAGE_SIZE}&page={page}");
-        let body = match https_get_bytes(
-            &url,
-            Some(GITHUB_HEADERS),
-            MAX_RELEASES_BODY,
-            8_000,
-        ) {
+        let body = match https_get_bytes(&url, Some(GITHUB_HEADERS), MAX_RELEASES_BODY, 8_000) {
             HttpGetBytesOutcome::Ok(body) => body,
             HttpGetBytesOutcome::NotFound => {
-                log_updater_issue("GitHub release check returned a non-success status.");
-                return None;
+                return Err("GitHub did not return a successful release response.".to_string());
             }
             HttpGetBytesOutcome::TransientError => {
-                log_updater_issue("GitHub release check failed or timed out.");
-                return None;
+                return Err("The GitHub release check failed or timed out.".to_string());
             }
         };
         let page_releases: Vec<Value> = match serde_json::from_slice(&body) {
             Ok(releases) => releases,
-            Err(_) => {
-                log_updater_issue("GitHub release response was not valid JSON.");
-                return None;
-            }
+            Err(_) => return Err("GitHub returned an invalid release response.".to_string()),
         };
         let page_len = page_releases.len();
         releases.extend(page_releases);
         if page_len < RELEASE_PAGE_SIZE {
             break;
         }
-        page = page.checked_add(1)?;
+        page = page
+            .checked_add(1)
+            .ok_or_else(|| "The release page counter overflowed.".to_string())?;
     }
 
-    match select_update_candidate(&releases, &current, current_version) {
-        Some(candidate) => Some(candidate),
+    match select_update_candidate(&releases, &current) {
+        Some(candidate) => Ok(Some(candidate)),
         None => {
             if highest_release_version(&releases).is_some_and(|version| version > current) {
-                log_updater_issue(
-                    "The newest semantic release has no installer matching its tag name.",
-                );
+                Err("A newer release exists, but its matching installer was not found.".to_string())
+            } else {
+                Ok(None)
             }
-            None
         }
     }
 }
 
-fn select_update_candidate(
-    releases: &[Value],
-    current: &Version,
-    current_version: &str,
-) -> Option<UpdateCandidate> {
+fn select_update_candidate(releases: &[Value], current: &Version) -> Option<UpdateCandidate> {
     let (version, tag, release) = highest_release(releases)?;
     if version <= *current {
         return None;
@@ -206,8 +265,6 @@ fn select_update_candidate(
     }
 
     Some(UpdateCandidate {
-        tag,
-        current_version: current_version.to_string(),
         version,
         asset_name,
         asset_url,
@@ -244,15 +301,7 @@ fn parse_tag_version(tag: &str) -> Option<Version> {
     Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
-fn download_and_install(
-    pending: &Arc<Mutex<Option<UpdateCandidate>>>,
-    hwnd_raw: isize,
-) -> Result<(), String> {
-    let candidate = pending
-        .lock()
-        .map_err(|_| "Could not read the approved update.".to_string())?
-        .take()
-        .ok_or_else(|| "The approved update is no longer available.".to_string())?;
+fn download_and_install(candidate: &UpdateCandidate, hwnd_raw: isize) -> Result<(), String> {
     let body = match https_get_bytes(
         &candidate.asset_url,
         Some(ASSET_HEADERS),
@@ -367,9 +416,8 @@ mod tests {
             }),
         ];
         let current = Version::parse("0.8.0").unwrap();
-        let candidate =
-            select_update_candidate(&releases, &current, "0.8.0").expect("newer update");
-        assert_eq!(candidate.tag, "v0.10.0-beta.2");
+        let candidate = select_update_candidate(&releases, &current).expect("newer update");
+        assert_eq!(candidate.asset_name, "Kaze-Setup-v0.10.0-beta.2.exe");
     }
 
     #[test]
@@ -398,9 +446,8 @@ mod tests {
             }),
         ];
         let current = Version::parse("0.1.0").unwrap();
-        let candidate =
-            select_update_candidate(&releases, &current, "0.1.0").expect("newer update");
-        assert_eq!(candidate.tag, "0.2.0");
+        let candidate = select_update_candidate(&releases, &current).expect("newer update");
+        assert_eq!(candidate.asset_name, "Kaze-Setup-0.2.0.exe");
     }
 
     #[test]
@@ -414,7 +461,7 @@ mod tests {
             }]
         })];
         let current = Version::parse("0.1.0").unwrap();
-        assert!(select_update_candidate(&releases, &current, "0.1.0").is_none());
+        assert!(select_update_candidate(&releases, &current).is_none());
 
         let releases = vec![json!({
             "draft": false,
@@ -424,7 +471,7 @@ mod tests {
                 "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.1.0/Kaze-Setup-v0.2.0.exe"
             }]
         })];
-        assert!(select_update_candidate(&releases, &current, "0.1.0").is_none());
+        assert!(select_update_candidate(&releases, &current).is_none());
     }
 
     #[test]
@@ -438,8 +485,7 @@ mod tests {
             }]
         })];
         let current = Version::parse("0.1.0-beta").unwrap();
-        let candidate =
-            select_update_candidate(&releases, &current, "0.1.0-beta").expect("stable update");
+        let candidate = select_update_candidate(&releases, &current).expect("stable update");
         assert_eq!(candidate.version, Version::new(0, 2, 0));
     }
 

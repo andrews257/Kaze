@@ -5,6 +5,7 @@ use crate::sys::power::{PowerAction, PowerStatusInfo};
 use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::stats::StatsSort;
 use crate::sys::today::read_compact_time;
+use crate::sys::updater::UpdateStatus;
 use crate::sys::worker::LiveSnapshot;
 use crate::theme::metrics;
 use std::collections::HashMap;
@@ -229,6 +230,9 @@ pub enum HitAction {
     ExpandPill,
     SelectTab(TabId),
     ToggleSettings,
+    CheckForUpdates,
+    InstallUpdate,
+    DismissUpdate,
     Collapse,
     SetVisibility(VisibilityMode),
     SetPosture(Posture),
@@ -360,6 +364,7 @@ pub struct AppState {
     pub expanded: bool,
     pub active_tab: TabId,
     pub settings_open: bool,
+    pub update_status: UpdateStatus,
 
     // Live hardware/media state synced from background SystemWorker
     pub live: LiveSnapshot,
@@ -531,6 +536,7 @@ impl AppState {
             expanded: false,
             active_tab: TabId::Controls,
             settings_open: false,
+            update_status: UpdateStatus::Idle,
             live: LiveSnapshot::default(),
             controls_view: ControlsSubView::Main,
             active_picker: ControlsSubView::WifiPicker,

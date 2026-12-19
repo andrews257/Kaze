@@ -1,12 +1,13 @@
 use crate::config::{ACCENT_PRESETS, AppearanceMode, Posture, VisibilityMode};
 use crate::render::{lerp_color, GlassRenderer, TextAlign};
 use crate::state::{ActiveDrag, AppState, HitAction, HitRegion, RectF};
+use crate::sys::updater::UpdateStatus;
 use crate::theme::{rgb_with_alpha, ThemeTokens};
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::core::Result;
 
-/// Clean glassmorphism Settings view: Visibility, Posture, Glass Frost, Accent, Clipboard, and Weather Privacy.
+/// Clean glassmorphism Settings view for app preferences, updates, clipboard, and weather privacy.
 pub fn draw_settings_view(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -21,13 +22,120 @@ pub fn draw_settings_view(
     let right_x = content.x + left_w + col_gap;
 
     // --- Left Column: Visibility, Startup & Clipboard History ---
-    renderer.draw_text(
-        "Visibility & Fullscreen Behavior",
-        &renderer.font_label,
-        RectF::new(left_x, content.y, left_w, 20.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
+    let update_action = match &state.update_status {
+        UpdateStatus::Available(candidate) => {
+            renderer.draw_text(
+                &format!("v{} found - install?", candidate.version),
+                &renderer.font_micro,
+                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
+                tokens.accent,
+                TextAlign::LeftCenter,
+            )?;
+            let install = RectF::new(left_x + left_w - 110.0, content.y, 56.0, 20.0);
+            let later = RectF::new(left_x + left_w - 50.0, content.y, 50.0, 20.0);
+            for (rect, action, label) in [
+                (install, HitAction::InstallUpdate, "Install"),
+                (later, HitAction::DismissUpdate, "Later"),
+            ] {
+                state.hit_regions.push(HitRegion { rect, action });
+                renderer.draw_interactive_card(state, rect, 7.0, false, action, tokens)?;
+                renderer.draw_text(
+                    label,
+                    &renderer.font_micro,
+                    rect,
+                    tokens.text_primary,
+                    TextAlign::Center,
+                )?;
+            }
+            None
+        }
+        UpdateStatus::Checking => {
+            renderer.draw_text(
+                "Visibility & Fullscreen Behavior",
+                &renderer.font_label,
+                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
+                tokens.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+            draw_update_status_button(
+                renderer,
+                state,
+                RectF::new(left_x + left_w - 112.0, content.y, 112.0, 20.0),
+                "Checking...",
+                tokens,
+            )?;
+            None
+        }
+        UpdateStatus::Installing => {
+            renderer.draw_text(
+                "Installing update...",
+                &renderer.font_micro,
+                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
+                tokens.accent,
+                TextAlign::LeftCenter,
+            )?;
+            draw_update_status_button(
+                renderer,
+                state,
+                RectF::new(left_x + left_w - 112.0, content.y, 112.0, 20.0),
+                "Please wait",
+                tokens,
+            )?;
+            None
+        }
+        UpdateStatus::UpToDate => {
+            renderer.draw_text(
+                "Visibility & Fullscreen Behavior",
+                &renderer.font_label,
+                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
+                tokens.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+            Some("Up to date")
+        }
+        UpdateStatus::Failed(error) => {
+            renderer.draw_text(
+                error,
+                &renderer.font_micro,
+                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
+                tokens.danger,
+                TextAlign::LeftCenter,
+            )?;
+            Some("Try again")
+        }
+        UpdateStatus::Idle => {
+            renderer.draw_text(
+                "Visibility & Fullscreen Behavior",
+                &renderer.font_label,
+                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
+                tokens.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+            Some("Check for updates")
+        }
+    };
+    if let Some(label) = update_action {
+        let rect = RectF::new(left_x + left_w - 112.0, content.y, 112.0, 20.0);
+        state.hit_regions.push(HitRegion {
+            rect,
+            action: HitAction::CheckForUpdates,
+        });
+        renderer.draw_interactive_card(
+            state,
+            rect,
+            7.0,
+            false,
+            HitAction::CheckForUpdates,
+            tokens,
+        )?;
+        renderer.draw_text(
+            label,
+            &renderer.font_micro,
+            rect,
+            tokens.text_primary,
+            TextAlign::Center,
+        )?;
+    }
 
     let modes = [
         VisibilityMode::SmartFullscreenHide,
@@ -809,4 +917,28 @@ pub fn draw_settings_view(
     )?;
 
     Ok(())
+}
+
+fn draw_update_status_button(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    rect: RectF,
+    label: &str,
+    tokens: &ThemeTokens,
+) -> Result<()> {
+    renderer.draw_interactive_card(
+        state,
+        rect,
+        7.0,
+        false,
+        HitAction::CheckForUpdates,
+        tokens,
+    )?;
+    renderer.draw_text(
+        label,
+        &renderer.font_micro,
+        rect,
+        tokens.text_muted,
+        TextAlign::Center,
+    )
 }
