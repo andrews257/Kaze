@@ -82,6 +82,10 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
     <td align="center"><img src="docs/screenshots/controls-glass.png" alt="Controls tab in Liquid Glass mode" width="480"><br><sub><b>Liquid Glass</b> (default): Acrylic blur and layered dark glass</sub></td>
     <td align="center"><img src="docs/screenshots/controls-oled.png" alt="Controls tab in OLED Black mode" width="480"><br><sub><b>OLED Black</b>: pure black, no blur or borders</sub></td>
   </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/lyrics-glass.png" alt="Lyrics tab in Liquid Glass mode" width="480"><br><sub>Lyrics in Liquid Glass</sub></td>
+    <td align="center"><img src="docs/screenshots/lyrics-oled.png" alt="Lyrics tab in OLED Black mode" width="480"><br><sub>Lyrics in OLED Black</sub></td>
+  </tr>
 </table>
 
 ---
