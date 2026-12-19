@@ -1,5 +1,10 @@
 #define MyAppName "Kaze"
+#ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
+#endif
+#ifndef MyAppTag
+#define MyAppTag MyAppVersion
+#endif
 #define MyAppPublisher "Kaze"
 #define MyAppExeName "kaze.exe"
 
@@ -16,7 +21,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
-OutputBaseFilename=Kaze-Setup-{#MyAppVersion}
+OutputBaseFilename=Kaze-Setup-{#MyAppTag}
 SetupIconFile=..\assets\kaze.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -53,4 +58,4 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Athena"; Flags: deletevalue
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall

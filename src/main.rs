@@ -24,6 +24,7 @@ use crate::sys::tray::{
     TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
     CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
+use crate::sys::updater::{UpdateService, WM_UPDATE_AVAILABLE, WM_UPDATE_FAILED};
 use crate::sys::today::WeatherSource;
 use crate::sys::worker::{
     PickerFeedback, PickerFeedbackStatus, SecretString, SystemCommand, SystemWorker,
@@ -58,6 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, KillTimer, LoadCursorW, LoadImageW, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongW, ShowWindow, TranslateMessage,
     GWL_EXSTYLE, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG,
+    IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+    MessageBoxW,
     PM_REMOVE, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNA, WM_CHAR,
     WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
@@ -78,6 +81,7 @@ struct Runtime {
     renderer: GlassRenderer,
     tray: Option<TrayIcon>,
     worker: SystemWorker,
+    updater: UpdateService,
     dpi_scale: f32,
     monitor_rect: RECT,
     presented_this_frame: bool,
@@ -260,6 +264,7 @@ unsafe extern "system" fn wnd_proc(
             };
             let tray = Some(TrayIcon::new(hwnd));
             let worker = SystemWorker::start(hwnd, init_weather, init_clip);
+            let updater = UpdateService::start(hwnd);
             let _ = AddClipboardFormatListener(hwnd);
 
             let shelf_dragging_out = Arc::new(AtomicBool::new(false));
@@ -289,6 +294,7 @@ unsafe extern "system" fn wnd_proc(
                     renderer,
                     tray,
                     worker,
+                    updater,
                     dpi_scale,
                     monitor_rect: mon,
                     presented_this_frame: false,
@@ -408,6 +414,55 @@ unsafe extern "system" fn wnd_proc(
                     ensure_anim_timer(rt);
                 }
             });
+            LRESULT(0)
+        }
+        WM_UPDATE_AVAILABLE => {
+            let candidate = RUNTIME.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|rt| rt.updater.take_candidate())
+            });
+            if let Some(candidate) = candidate {
+                let prompt = format!(
+                    "Kaze {} ({}) is available (installed version {}). Install it now? Kaze will close and restart.",
+                    candidate.version, candidate.tag, candidate.current_version
+                );
+                let prompt_wide: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+                let result = MessageBoxW(
+                    hwnd,
+                    windows::core::PCWSTR(prompt_wide.as_ptr()),
+                    w!("Kaze update available"),
+                    MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+                );
+                RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        if result != IDYES {
+                            rt.updater.clear_candidate();
+                        }
+                        rt.updater.respond(result == IDYES);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_FAILED => {
+            let error = RUNTIME.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|rt| rt.updater.take_error())
+            });
+            if let Some(error) = error {
+                let message = format!(
+                    "Kaze couldn't install the update. The current version is still running.\n\n{error}"
+                );
+                let message_wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+                let _ = MessageBoxW(
+                    hwnd,
+                    windows::core::PCWSTR(message_wide.as_ptr()),
+                    w!("Kaze update failed"),
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                );
+            }
             LRESULT(0)
         }
         WM_TIMER => {

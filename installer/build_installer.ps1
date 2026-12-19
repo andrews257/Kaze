@@ -1,12 +1,36 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+$manifest = Get-Content (Join-Path $root "Cargo.toml") -Raw
+$versionMatch = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $versionMatch.Success) {
+    throw "Could not read the package version from Cargo.toml."
+}
+$appVersion = $versionMatch.Groups[1].Value
+$tagsAtHead = @(git -C $root tag --points-at HEAD)
+$matchingTags = @($tagsAtHead | Where-Object { ($_ -replace '^v', '') -eq $appVersion })
+if ($matchingTags.Count -gt 1) {
+    throw "More than one Git tag matches Cargo.toml version '$appVersion'."
+}
+if ($matchingTags.Count -eq 1) {
+    $releaseTag = $matchingTags[0]
+} elseif ($tagsAtHead.Count -gt 0) {
+    throw "A Git tag on HEAD must match Cargo.toml version '$appVersion' (with an optional leading v)."
+} else {
+    $releaseTag = $appVersion
+}
+$tagVersion = $releaseTag -replace '^v', ''
+if ($tagVersion -ne $appVersion) {
+    throw "Git tag '$releaseTag' must match Cargo.toml version '$appVersion' (with an optional leading v)."
+}
 
 $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if (Test-Path $vcvars) {
-    cmd /c "`"$vcvars`" && cargo build --release"
+    cmd /c "`"$vcvars`" >nul && cargo build --release --locked"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
-    cargo build --release
+    cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -22,7 +46,7 @@ if (-not $iscc) {
     Write-Error "Inno Setup 6 (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup -e"
 }
 
-& $iscc (Join-Path $PSScriptRoot "kaze.iss")
+& $iscc "/DMyAppVersion=`"$appVersion`"" "/DMyAppTag=`"$releaseTag`"" (Join-Path $PSScriptRoot "kaze.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Get-ChildItem (Join-Path $root "dist") -Filter "Kaze-Setup-*.exe" | Select-Object Name, Length, FullName

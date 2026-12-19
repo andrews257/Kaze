@@ -450,6 +450,12 @@ pub(crate) enum HttpGetOutcome {
     TransientError,
 }
 
+pub(crate) enum HttpGetBytesOutcome {
+    Ok(Vec<u8>),
+    NotFound,
+    TransientError,
+}
+
 /// Fetches a UTF-8 response body exclusively over HTTPS (`https://`) using Windows WinINet.
 /// Any non-HTTPS URL is rejected before opening a network handle.
 pub(crate) fn https_get_string(url: &str) -> Option<String> {
@@ -462,26 +468,44 @@ pub(crate) fn https_get_string(url: &str) -> Option<String> {
 /// Fetches a UTF-8 response body over HTTPS while distinguishing 404/non-2xx misses from
 /// network/timeout/rate-limit (`429`/`5xx`) transient failures.
 pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
+    match https_get_bytes(url, None, 2 * 1024 * 1024, 8_000) {
+        HttpGetBytesOutcome::Ok(body) => match String::from_utf8(body) {
+            Ok(body) => HttpGetOutcome::Ok(body),
+            Err(_) => HttpGetOutcome::NotFound,
+        },
+        HttpGetBytesOutcome::NotFound => HttpGetOutcome::NotFound,
+        HttpGetBytesOutcome::TransientError => HttpGetOutcome::TransientError,
+    }
+}
+
+/// Fetches a bounded HTTPS response as bytes, optionally sending additional request headers.
+pub(crate) fn https_get_bytes(
+    url: &str,
+    headers: Option<&str>,
+    max_bytes: usize,
+    receive_timeout_ms: u32,
+) -> HttpGetBytesOutcome {
     if !url.starts_with("https://") {
-        return HttpGetOutcome::NotFound;
+        return HttpGetBytesOutcome::NotFound;
     }
     let wide_url: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let wide_headers = headers.map(|value| value.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
     unsafe {
         let Ok(hmod) = LoadLibraryW(w!("wininet.dll")) else {
-            return HttpGetOutcome::TransientError;
+            return HttpGetBytesOutcome::TransientError;
         };
         let res = (|| {
             let Some(p_open) = GetProcAddress(hmod, s!("InternetOpenW")) else {
-                return HttpGetOutcome::TransientError;
+                return HttpGetBytesOutcome::TransientError;
             };
             let Some(p_open_url) = GetProcAddress(hmod, s!("InternetOpenUrlW")) else {
-                return HttpGetOutcome::TransientError;
+                return HttpGetBytesOutcome::TransientError;
             };
             let Some(p_read) = GetProcAddress(hmod, s!("InternetReadFile")) else {
-                return HttpGetOutcome::TransientError;
+                return HttpGetBytesOutcome::TransientError;
             };
             let Some(p_close) = GetProcAddress(hmod, s!("InternetCloseHandle")) else {
-                return HttpGetOutcome::TransientError;
+                return HttpGetBytesOutcome::TransientError;
             };
             let internet_open: InternetOpenWFn = std::mem::transmute(p_open);
             let internet_open_url: InternetOpenUrlWFn = std::mem::transmute(p_open_url);
@@ -494,11 +518,10 @@ pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
 
             let h_net = internet_open(w!("Kaze/0.1 (Windows)"), 0, PCWSTR::null(), PCWSTR::null(), 0);
             if h_net.is_null() {
-                return HttpGetOutcome::TransientError;
+                return HttpGetBytesOutcome::TransientError;
             }
             if let Some(set_opt) = internet_set_option {
                 let connect_ms: u32 = 5000;
-                let recv_ms: u32 = 8000;
                 let _ = set_opt(
                     h_net,
                     INTERNET_OPTION_CONNECT_TIMEOUT,
@@ -508,16 +531,32 @@ pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
                 let _ = set_opt(
                     h_net,
                     INTERNET_OPTION_RECEIVE_TIMEOUT,
-                    (&recv_ms as *const u32).cast(),
+                    (&receive_timeout_ms as *const u32).cast(),
                     std::mem::size_of::<u32>() as u32,
                 );
             }
 
             let flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_CACHE_WRITE;
-            let h_url = internet_open_url(h_net, PCWSTR(wide_url.as_ptr()), PCWSTR::null(), 0, flags, 0);
+            let (header_ptr, header_len) = wide_headers.as_ref().map_or(
+                (PCWSTR::null(), 0),
+                |value| {
+                    (
+                        PCWSTR(value.as_ptr()),
+                        value.len().saturating_sub(1) as u32,
+                    )
+                },
+            );
+            let h_url = internet_open_url(
+                h_net,
+                PCWSTR(wide_url.as_ptr()),
+                header_ptr,
+                header_len,
+                flags,
+                0,
+            );
             if h_url.is_null() {
                 let _ = internet_close(h_net);
-                return HttpGetOutcome::TransientError;
+                return HttpGetBytesOutcome::TransientError;
             }
 
             if let Some(query_info) = http_query_info {
@@ -536,9 +575,9 @@ pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
                     let _ = internet_close(h_url);
                     let _ = internet_close(h_net);
                     return if status == 408 || status == 429 || status >= 500 {
-                        HttpGetOutcome::TransientError
+                        HttpGetBytesOutcome::TransientError
                     } else {
-                        HttpGetOutcome::NotFound
+                        HttpGetBytesOutcome::NotFound
                     };
                 }
             }
@@ -556,20 +595,19 @@ pub(crate) fn https_get_outcome(url: &str) -> HttpGetOutcome {
                 if read == 0 {
                     break;
                 }
-                out.extend_from_slice(&buf[..read as usize]);
-                if out.len() > 2 * 1024 * 1024 {
-                    break;
+                if out.len().saturating_add(read as usize) > max_bytes {
+                    let _ = internet_close(h_url);
+                    let _ = internet_close(h_net);
+                    return HttpGetBytesOutcome::TransientError;
                 }
+                out.extend_from_slice(&buf[..read as usize]);
             }
             let _ = internet_close(h_url);
             let _ = internet_close(h_net);
-            if !read_ok && out.is_empty() {
-                return HttpGetOutcome::TransientError;
+            if !read_ok {
+                return HttpGetBytesOutcome::TransientError;
             }
-            match String::from_utf8(out) {
-                Ok(s) => HttpGetOutcome::Ok(s),
-                Err(_) => HttpGetOutcome::NotFound,
-            }
+            HttpGetBytesOutcome::Ok(out)
         })();
         let _ = FreeLibrary(hmod);
         res
