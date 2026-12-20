@@ -24,25 +24,55 @@ pub fn draw_stats_tab(
     let gauge_h = 92.0;
     let gauge_w = (content.w - gap * 2.0) / 3.0;
 
-    let cpu_pct = state.live.stats.cpu_pct;
-    let cpu_sub = format!("{} logical cores", state.live.stats.logical_cores.max(1));
+    let cpu_pct = state.cpu_anim.clamp(0.0, 100.0);
+    let cores = state.live.stats.logical_cores.max(1);
+    let cpu_sub = if state.live.stats.cpu_name.is_empty() {
+        format!("{} logical cores", cores)
+    } else {
+        state.live.stats.cpu_name.clone()
+    };
+    let cpu_foot = match state.live.stats.cpu_temp_c {
+        Some(t) if state.live.stats.cpu_pct > 85.0 => format!("{:.0}°C · High load", t),
+        Some(t) => format!("{:.0}°C · {} threads", t, cores),
+        None if state.live.stats.cpu_pct > 85.0 => "High load".to_string(),
+        None => format!("{} threads", cores),
+    };
     draw_gauge_card(
         renderer,
         tokens,
         RectF::new(content.x, content.y, gauge_w, gauge_h),
         "CPU",
         &cpu_sub,
-        if cpu_pct > 85.0 { "High load" } else { "Processor" },
+        &cpu_foot,
         Some(cpu_pct),
     )?;
 
-    let (gpu_val, gpu_sub, gpu_foot) = match state.live.stats.gpu_pct {
-        Some(g) => (
-            Some(g),
-            if g > 80.0 { "Heavy 3D/Compute" } else { "Hardware engine" },
-            "Active",
-        ),
-        None => (None, "Unavailable", "No PDH data"),
+    let gpu_sub = if state.live.stats.gpu_name.is_empty() {
+        if state.live.stats.gpu_pct.is_some() {
+            "Hardware engine"
+        } else {
+            "Unavailable"
+        }
+    } else {
+        state.live.stats.gpu_name.as_str()
+    };
+    let (gpu_val, gpu_foot) = match state.live.stats.gpu_pct {
+        Some(g) => {
+            let foot = match state.live.stats.gpu_temp_c {
+                Some(t) if g > 80.0 => format!("{:.0}°C · Heavy load", t),
+                Some(t) => format!("{:.0}°C · Active", t),
+                None if g > 80.0 => "Heavy 3D/Compute".to_string(),
+                None => "Active".to_string(),
+            };
+            (Some(state.gpu_anim.clamp(0.0, 100.0)), foot)
+        }
+        None => {
+            let foot = match state.live.stats.gpu_temp_c {
+                Some(t) => format!("{:.0}°C · No PDH data", t),
+                None => "No PDH data".to_string(),
+            };
+            (None, foot)
+        }
     };
     draw_gauge_card(
         renderer,
@@ -50,11 +80,11 @@ pub fn draw_stats_tab(
         RectF::new(content.x + gauge_w + gap, content.y, gauge_w, gauge_h),
         "GPU",
         gpu_sub,
-        gpu_foot,
+        &gpu_foot,
         gpu_val,
     )?;
 
-    let ram_pct = state.live.stats.ram_pct;
+    let ram_pct = state.ram_anim.clamp(0.0, 100.0);
     let ram_sub = if state.live.stats.ram_total_gb > 0.1 {
         format!(
             "{:.1} / {:.0} GB",
@@ -278,7 +308,7 @@ fn draw_top_apps_card(
         tokens.card_rim_bottom,
     )?;
 
-    // Header + Sort Toggle [CPU | RAM]
+    // Header + Unified Stretchy Sort Toggle [CPU | RAM]
     renderer.draw_text(
         "Top Apps",
         &renderer.font_label,
@@ -287,26 +317,43 @@ fn draw_top_apps_card(
         TextAlign::LeftCenter,
     )?;
 
-    let ram_pill = RectF::new(card.x + card.w - 56.0, card.y + 8.0, 44.0, 22.0);
-    let cpu_pill = RectF::new(ram_pill.x - 48.0, card.y + 8.0, 44.0, 22.0);
+    let slot_w = 46.0;
+    let slot_h = 20.0;
+    let track = RectF::new(card.x + card.w - (slot_w * 2.0 + 6.0) - 10.0, card.y + 6.0, slot_w * 2.0 + 6.0, slot_h + 6.0);
+    renderer.draw_sunken_field(track, 9.0, tokens)?;
 
-    for (pill, sort, label) in [
-        (cpu_pill, StatsSort::Cpu, "CPU"),
-        (ram_pill, StatsSort::Ram, "RAM"),
-    ] {
+    let first_slot = RectF::new(track.x + 3.0, track.y + 3.0, slot_w, slot_h);
+    let ram_slot = first_slot.offset(slot_w, 0.0);
+    for (slot, sort) in [(first_slot, StatsSort::Cpu), (ram_slot, StatsSort::Ram)] {
         let action = HitAction::SetStatsSort(sort);
         let active = state.stats_sort == sort;
-        state.hit_regions.push(HitRegion { rect: pill, action });
-        renderer.draw_interactive_card(state, pill, 7.0, active, action, tokens)?;
+        state.hit_regions.push(HitRegion { rect: slot, action });
+        let hover = state.hover_t(action).max(state.press_t(action));
+        if !active && hover > 0.01 {
+            let mut fill = tokens.nav_pill_hover;
+            fill.a *= hover;
+            renderer.draw_rounded_card(slot, 7.0, fill, None)?;
+        }
+    }
+    let (ps, pe) = state.stats_sort_pill.span();
+    let ps = ps.clamp(0.0, 2.0);
+    let pe = pe.clamp(ps, 2.0);
+    let pill = RectF::new(
+        first_slot.x + slot_w * ps,
+        first_slot.y,
+        slot_w * (pe - ps).max(0.2),
+        slot_h,
+    );
+    renderer.draw_selection_pill(pill, tokens)?;
+
+    let center = state.stats_sort_pill.center_slot();
+    for (idx, (slot, label)) in [(first_slot, "CPU"), (ram_slot, "RAM")].into_iter().enumerate() {
+        let proximity = (1.0 - (center - idx as f32).abs()).clamp(0.0, 1.0);
         renderer.draw_text(
             label,
             &renderer.font_small,
-            pill,
-            if active {
-                tokens.accent
-            } else {
-                tokens.text_muted
-            },
+            slot,
+            lerp_color(tokens.text_muted, tokens.text_primary, proximity),
             TextAlign::Center,
         )?;
     }

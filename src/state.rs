@@ -553,6 +553,9 @@ pub struct AppState {
     pub volume_anim: f32,
     pub brightness_anim: f32,
     pub mic_volume_anim: f32,
+    pub cpu_anim: f32,
+    pub gpu_anim: f32,
+    pub ram_anim: f32,
     pub wp_carousel_rect: Option<RectF>,
 
     pub mouse_pos: Option<(f32, f32)>,
@@ -571,6 +574,7 @@ pub struct AppState {
 
     // Section 4: Stats sort mode
     pub stats_sort: StatsSort,
+    pub stats_sort_pill: StretchyPill,
 
     // Section 5: Clipboard state
     pub clip_filter: ClipboardFilter,
@@ -739,6 +743,9 @@ impl AppState {
             volume_anim: 0.5,
             brightness_anim: 0.5,
             mic_volume_anim: 0.8,
+            cpu_anim: 0.0,
+            gpu_anim: 0.0,
+            ram_anim: 0.0,
             wp_carousel_rect: None,
             mouse_pos: None,
             hover_action: None,
@@ -750,6 +757,7 @@ impl AppState {
             active_drag: None,
             pending_power: None,
             stats_sort: StatsSort::Ram,
+            stats_sort_pill: StretchyPill::new(1.0, 2.0),
             clip_filter: ClipboardFilter::All,
             clip_search: String::new(),
             clip_search_active: false,
@@ -1531,6 +1539,18 @@ impl AppState {
             && ((self.volume_anim - vol_target).abs() > 0.002
                 || (self.brightness_anim - bri_target).abs() > 0.002
                 || (self.mic_volume_anim - mic_target).abs() > 0.002);
+        let stats_visible =
+            self.expanded && !self.settings_open && self.active_tab == TabId::Stats;
+        let sort_target = if self.stats_sort == StatsSort::Cpu {
+            0.0
+        } else {
+            1.0
+        };
+        let stats_moving = stats_visible
+            && (self.stats_sort_pill.is_moving(sort_target, sort_target + 1.0, SETTINGS_SELECTION_EPSILON)
+                || (self.cpu_anim - self.live.stats.cpu_pct).abs() > 0.15
+                || (self.gpu_anim - self.live.stats.gpu_pct.unwrap_or(0.0)).abs() > 0.15
+                || (self.ram_anim - self.live.stats.ram_pct).abs() > 0.15);
 
         let target_acc = self.target_accent_rgb();
         let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
@@ -1565,6 +1585,7 @@ impl AppState {
             || toggle_moving
             || frost_moving
             || sliders_moving
+            || stats_moving
             || hover_moving
             || self.press_anim.is_some()
             || accent_moving
@@ -1785,6 +1806,35 @@ impl AppState {
                 *anim += diff * k_slider;
                 any_moved = true;
             }
+        }
+        let sort_target = if self.stats_sort == StatsSort::Cpu {
+            0.0
+        } else {
+            1.0
+        };
+        if self.expanded && !self.settings_open && self.active_tab == TabId::Stats {
+            any_moved |= self
+                .stats_sort_pill
+                .step(sort_target, sort_target + 1.0, dt, SETTINGS_SELECTION_EPSILON);
+            let k_gauge = 1.0 - (-8.0 * dt).exp();
+            for (anim, target) in [
+                (&mut self.cpu_anim, self.live.stats.cpu_pct.clamp(0.0, 100.0)),
+                (
+                    &mut self.gpu_anim,
+                    self.live.stats.gpu_pct.unwrap_or(0.0).clamp(0.0, 100.0),
+                ),
+                (&mut self.ram_anim, self.live.stats.ram_pct.clamp(0.0, 100.0)),
+            ] {
+                let diff = target - *anim;
+                if diff.abs() <= 0.15 {
+                    *anim = target;
+                } else {
+                    *anim += diff * k_gauge;
+                    any_moved = true;
+                }
+            }
+        } else {
+            self.stats_sort_pill.set(sort_target, sort_target + 1.0);
         }
 
         if !self.spring_tab.is_moving(1.0, 0.004) {

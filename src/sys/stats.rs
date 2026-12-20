@@ -5,7 +5,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, BOOL, FILETIME, HMODULE};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+    DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -18,13 +22,22 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     PROCESS_MEMORY_COUNTERS_EX2,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
     GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::core::{s, w, PCWSTR};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE,
+    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Wmi::{
+    IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+};
+use windows::core::{s, w, BSTR, PCWSTR};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatsSort {
@@ -76,6 +89,10 @@ pub struct SpeedTestState {
 pub struct StatsSnapshot {
     pub cpu_pct: f32,
     pub gpu_pct: Option<f32>,
+    pub cpu_temp_c: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    pub cpu_name: String,
+    pub gpu_name: String,
     pub ram_pct: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
@@ -84,11 +101,185 @@ pub struct StatsSnapshot {
     pub speed: SpeedTestState,
 }
 
+type NvmlInitFn = unsafe extern "system" fn() -> i32;
+type NvmlShutdownFn = unsafe extern "system" fn() -> i32;
+type NvmlDeviceByIndexFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
+type NvmlDeviceTempFn = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> i32;
+
+struct NvmlProbe {
+    module: HMODULE,
+    device: *mut c_void,
+    get_temp: NvmlDeviceTempFn,
+    shutdown: Option<NvmlShutdownFn>,
+}
+
+// SAFETY: Only accessed from the single StatsCollector on the worker thread.
+unsafe impl Send for NvmlProbe {}
+
+impl NvmlProbe {
+    fn try_load() -> Option<Self> {
+        unsafe {
+            let module = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let init = GetProcAddress(module, s!("nvmlInit_v2"))
+                .map(|p| std::mem::transmute::<_, NvmlInitFn>(p));
+            let by_idx = GetProcAddress(module, s!("nvmlDeviceGetHandleByIndex_v2"))
+                .map(|p| std::mem::transmute::<_, NvmlDeviceByIndexFn>(p));
+            let get_temp = GetProcAddress(module, s!("nvmlDeviceGetTemperature"))
+                .map(|p| std::mem::transmute::<_, NvmlDeviceTempFn>(p));
+            let shutdown = GetProcAddress(module, s!("nvmlShutdown"))
+                .map(|p| std::mem::transmute::<_, NvmlShutdownFn>(p));
+            let (Some(init), Some(by_idx), Some(get_temp)) = (init, by_idx, get_temp) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            if init() != 0 {
+                let _ = FreeLibrary(module);
+                return None;
+            }
+            let mut device: *mut c_void = std::ptr::null_mut();
+            if by_idx(0, &mut device) != 0 || device.is_null() {
+                if let Some(sd) = shutdown {
+                    let _ = sd();
+                }
+                let _ = FreeLibrary(module);
+                return None;
+            }
+            Some(Self {
+                module,
+                device,
+                get_temp,
+                shutdown,
+            })
+        }
+    }
+
+    fn read_temp_c(&self) -> Option<f32> {
+        let mut temp = 0u32;
+        let rc = unsafe { (self.get_temp)(self.device, 0, &mut temp) };
+        if rc == 0 && (5..=120).contains(&temp) {
+            Some(temp as f32)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for NvmlProbe {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(sd) = self.shutdown {
+                let _ = sd();
+            }
+            let _ = FreeLibrary(self.module);
+        }
+    }
+}
+
+struct AcpiTempProbe {
+    services: Option<IWbemServices>,
+    disabled: bool,
+}
+
+impl AcpiTempProbe {
+    const fn new() -> Self {
+        Self {
+            services: None,
+            disabled: false,
+        }
+    }
+
+    fn read_temp_c(&mut self) -> Option<f32> {
+        if self.disabled {
+            return None;
+        }
+        unsafe {
+            if self.services.is_none() {
+                let locator: IWbemLocator =
+                    match CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) {
+                        Ok(l) => l,
+                        Err(_) => {
+                            self.disabled = true;
+                            return None;
+                        }
+                    };
+                let ns = BSTR::from("ROOT\\WMI");
+                let svc = match locator.ConnectServer(
+                    &ns,
+                    &BSTR::new(),
+                    &BSTR::new(),
+                    &BSTR::new(),
+                    0,
+                    &BSTR::new(),
+                    None,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.disabled = true;
+                        return None;
+                    }
+                };
+                const RPC_C_AUTHN_WINNT: u32 = 10;
+                let _ = CoSetProxyBlanket(
+                    &svc,
+                    RPC_C_AUTHN_WINNT,
+                    0,
+                    PCWSTR::null(),
+                    RPC_C_AUTHN_LEVEL_CALL,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                    None,
+                    EOAC_NONE,
+                );
+                self.services = Some(svc);
+            }
+            let svc = self.services.as_ref()?;
+            let wql = BSTR::from("WQL");
+            let query = BSTR::from("SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
+            let Ok(enumerator) = svc.ExecQuery(
+                &wql,
+                &query,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            ) else {
+                self.disabled = true;
+                self.services = None;
+                return None;
+            };
+            let mut best: Option<f32> = None;
+            let mut objs = [None; 1];
+            let mut returned = 0u32;
+            while enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned).is_ok() && returned > 0 {
+                if let Some(obj) = objs[0].take() {
+                    let mut val = windows::core::VARIANT::default();
+                    if obj.Get(w!("CurrentTemperature"), 0, &mut val, None, None).is_ok() {
+                        if let Ok(raw) = u32::try_from(&val) {
+                            let c = (raw as f32 / 10.0) - 273.15;
+                            if (15.0..=115.0).contains(&c) {
+                                best = Some(best.map_or(c, |prev| prev.max(c)));
+                            }
+                        }
+                    }
+                }
+            }
+            if best.is_none() {
+                // Avoid repeated WMI calls when Windows restricts thermal zones or reports invalid values.
+                self.disabled = true;
+                self.services = None;
+            }
+            best
+        }
+    }
+}
+
 pub struct StatsCollector {
     prev_idle: u64,
     prev_kernel: u64,
     prev_user: u64,
     logical_cores: u32,
+    cpu_name: String,
+    gpu_name: String,
+    nvml: Option<NvmlProbe>,
+    nvml_tried: bool,
+    acpi_temp: AcpiTempProbe,
 
     pdh_query: isize,
     gpu_counter: isize,
@@ -132,6 +323,11 @@ impl StatsCollector {
             prev_kernel: kernel,
             prev_user: user,
             logical_cores,
+            cpu_name: read_cpu_name(),
+            gpu_name: read_active_gpu_name(),
+            nvml: None,
+            nvml_tried: false,
+            acpi_temp: AcpiTempProbe::new(),
             pdh_query,
             gpu_counter,
             prev_proc_times: HashMap::with_capacity(192),
@@ -147,6 +343,22 @@ impl StatsCollector {
         self.prev_user = user;
         self.prev_proc_times.clear();
         self.prev_proc_sample = Instant::now();
+        // Refresh the active display adapter so Eco/Standard/Ultimate GPU mode changes reflect immediately.
+        self.sync_active_gpu();
+    }
+
+    fn sync_active_gpu(&mut self) {
+        let active = read_active_gpu_name();
+        if active != self.gpu_name {
+            self.gpu_name = active;
+            // Drop NVML if the active GPU is no longer NVIDIA so we never wake a powered-off/sleeping dGPU.
+            let lower = self.gpu_name.to_ascii_lowercase();
+            let is_nvidia = lower.contains("nvidia") || lower.contains("rtx") || lower.contains("gtx");
+            if !is_nvidia {
+                self.nvml = None;
+                self.nvml_tried = false;
+            }
+        }
     }
 
     pub fn poll(&mut self, include_apps: bool, sort: StatsSort) -> StatsSnapshot {
@@ -168,6 +380,19 @@ impl StatsCollector {
 
         let (ram_pct, ram_used_gb, ram_total_gb) = read_memory_status();
         let gpu_pct = self.read_gpu_pct();
+        let gpu_lower = self.gpu_name.to_ascii_lowercase();
+        let is_nvidia_active = gpu_lower.contains("nvidia")
+            || gpu_lower.contains("rtx")
+            || gpu_lower.contains("gtx");
+        if is_nvidia_active && !self.nvml_tried {
+            self.nvml_tried = true;
+            self.nvml = NvmlProbe::try_load();
+        } else if !is_nvidia_active && self.nvml.is_some() {
+            self.nvml = None;
+            self.nvml_tried = false;
+        }
+        let gpu_temp_c = self.nvml.as_ref().and_then(|n| n.read_temp_c());
+        let cpu_temp_c = self.acpi_temp.read_temp_c();
 
         let top_apps = if include_apps {
             self.collect_top_apps(sort)
@@ -178,6 +403,10 @@ impl StatsCollector {
         StatsSnapshot {
             cpu_pct,
             gpu_pct,
+            cpu_temp_c,
+            gpu_temp_c,
+            cpu_name: self.cpu_name.clone(),
+            gpu_name: self.gpu_name.clone(),
             ram_pct,
             ram_used_gb,
             ram_total_gb,
@@ -413,6 +642,99 @@ impl Drop for StatsCollector {
                 let _ = PdhCloseQuery(self.pdh_query);
             }
         }
+    }
+}
+
+fn clean_hardware_name(raw: &str) -> String {
+    let mut s = raw
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("(r)", "")
+        .replace("(tm)", "");
+    if let Some(pos) = s.find(" @ ") {
+        s.truncate(pos);
+    }
+    let s = s
+        .replace(" CPU", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    s.trim().to_string()
+}
+
+fn read_cpu_name() -> String {
+    let mut buf = [0u16; 160];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+            w!("ProcessorNameString"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return String::new();
+    }
+    let len = (size as usize / 2).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]);
+    let trimmed = text.trim_end_matches('\0').trim();
+    clean_hardware_name(trimmed)
+}
+
+fn read_active_gpu_name() -> String {
+    let mut primary = String::new();
+    let mut fallback = String::new();
+    for idx in 0..16u32 {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() };
+        if !ok {
+            break;
+        }
+        let flags = dd.StateFlags;
+        if flags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0 {
+            continue;
+        }
+        if flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0 {
+            continue;
+        }
+        let raw_end = dd
+            .DeviceString
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dd.DeviceString.len());
+        let raw = String::from_utf16_lossy(&dd.DeviceString[..raw_end]);
+        let name = clean_hardware_name(raw.trim());
+        let lower = name.to_ascii_lowercase();
+        if name.is_empty()
+            || lower.contains("microsoft basic")
+            || lower.contains("virtual")
+            || lower.contains("parsec")
+            || lower.contains("indirect")
+            || lower.contains("mirror")
+            || lower.contains("citrix")
+        {
+            continue;
+        }
+        if flags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+            primary = name;
+            break;
+        }
+        if fallback.is_empty() {
+            fallback = name;
+        }
+    }
+    if !primary.is_empty() {
+        primary
+    } else {
+        fallback
     }
 }
 
