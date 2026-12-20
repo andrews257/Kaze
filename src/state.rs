@@ -514,7 +514,6 @@ pub struct AppState {
     pub lyric_scroll_pos: f32,
     pub lyric_display_width: f32,
     pub previous_lyric: Option<usize>,
-    pub shrink_after: Option<Instant>,
     pub lyric_offset_secs: f64,
     pub lyric_nudged_for_track: bool,
     pub lyric_offsets: LyricOffsetStore,
@@ -665,7 +664,6 @@ impl AppState {
             lyric_scroll_pos: -1.0,
             lyric_display_width: 168.0,
             previous_lyric: None,
-            shrink_after: None,
             lyric_offset_secs: 0.0,
             lyric_nudged_for_track: false,
             lyric_offsets: LyricOffsetStore::in_memory(),
@@ -1016,22 +1014,9 @@ impl AppState {
             .map_or(self.live.media.title.as_str(), |line| line.text.as_str())
     }
 
-    // Leave a small reserve when growing. Keep the transport still across
-    // short lines and while the pointer is over it.
-    pub fn fit_lyric_width(&mut self, measured: f32, now: Instant) {
-        let needed = measured.clamp(168.0, 448.0);
-        if needed > self.lyric_display_width {
-            self.lyric_display_width = (needed + 12.0).min(448.0);
-            self.shrink_after = None;
-        } else if self.lyric_display_width - needed < 44.0 || self.is_compact_hovered() {
-            self.shrink_after = None;
-        } else {
-            let until = self.shrink_after.get_or_insert(now + Duration::from_millis(1450));
-            if now >= *until {
-                self.lyric_display_width = (needed + 12.0).min(448.0);
-                self.shrink_after = None;
-            }
-        }
+    // Follow the current line immediately. The shell spring animates the resize.
+    pub fn fit_lyric_width(&mut self, measured: f32) {
+        self.lyric_display_width = measured.clamp(168.0, 448.0);
     }
 
     pub fn is_compact_hovered(&self) -> bool {
@@ -1480,7 +1465,6 @@ impl AppState {
                 self.active_lyric_idx = None;
             }
             self.previous_lyric = None;
-            self.shrink_after = None;
             self.lyric_scroll_pos = -1.0;
         }
         if self.tab_pill_init {
@@ -1767,25 +1751,15 @@ mod tests {
     }
 
     #[test]
-    fn compact_width_reserves_space_and_defers_shrinking_during_hover() {
+    fn compact_width_tracks_each_line_immediately_even_when_hovered() {
         let mut state = with_captions();
-        let now = Instant::now();
-        state.fit_lyric_width(500.0, now);
-        assert_eq!(state.compact_target_size().0, 640.0);
-        state.fit_lyric_width(412.0, now);
-        assert_eq!(state.shrink_after, None);
-        state.fit_lyric_width(180.0, now);
-        state.fit_lyric_width(180.0, now + Duration::from_secs(1));
-        assert_eq!(state.lyric_display_width, 448.0);
+        for (measured, width) in [(500.0, 640.0), (412.0, 604.0), (40.0, 360.0), (300.0, 492.0)] {
+            state.fit_lyric_width(measured);
+            assert_eq!(state.compact_target_size().0, width);
+        }
         state.hover_action = Some(super::HitAction::MediaNext);
-        state.fit_lyric_width(180.0, now + Duration::from_secs(2));
-        assert_eq!(state.shrink_after, None);
-        state.hover_action = None;
-        state.fit_lyric_width(180.0, now + Duration::from_secs(3));
-        state.fit_lyric_width(180.0, now + Duration::from_secs(5));
-        assert_eq!(state.lyric_display_width, 192.0);
-        state.fit_lyric_width(190.0, now + Duration::from_secs(6));
-        assert_eq!(state.lyric_display_width, 192.0);
+        state.fit_lyric_width(180.0);
+        assert_eq!(state.lyric_display_width, 180.0);
     }
 
     #[test]

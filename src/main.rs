@@ -372,7 +372,6 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.active_lyric_idx = None;
                     rt.state.lyric_scroll_pos = -1.0;
                     rt.state.previous_lyric = None;
-                    rt.state.shrink_after = None;
                     rt.state.spring_lyric.set(0.0);
                     if rt.state.lyrics_mode
                         && rt.state.live.media.active
@@ -1144,10 +1143,6 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         }
     }
     rt.prev_lbutton_down = lbutton_down;
-
-    if rt.state.shrink_after.is_some_and(|t| Instant::now() >= t) {
-        rt.state.dirty = true;
-    }
 
     if rt.state.focus_running && rt.state.step_focus_timer() {
         rt.state.dirty = true;

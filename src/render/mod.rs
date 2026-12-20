@@ -735,7 +735,7 @@ impl GlassRenderer {
                 self.last_measured_lyric_w = w;
                 w
             };
-            state.fit_lyric_width(measured, std::time::Instant::now());
+            state.fit_lyric_width(measured);
         }
 
         let (x, dst_y, width, height) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
