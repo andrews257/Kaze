@@ -49,29 +49,30 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongW, KillTimer, LoadCursorW, LoadImageW, PeekMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongW, ShowWindow, TranslateMessage,
-    GWL_EXSTYLE, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG,
-    PM_REMOVE, SPI_SETDESKWALLPAPER, SW_HIDE, SW_SHOWNA, WM_CHAR,
-    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowThreadProcessId, KillTimer,
+    LoadCursorW, LoadImageW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE, HICON, IDC_ARROW,
+    IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, PM_REMOVE, SPI_SETDESKWALLPAPER,
+    SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, PCWSTR};
 
 const TIMER_ANIM: usize = 1;
 const TIMER_MONITOR: usize = 2;
+const TIMER_CARET: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -153,6 +154,7 @@ struct Runtime {
     monitor_rect: RECT,
     anim_timer_active: bool,
     ambient_timer_active: bool,
+    caret_timer_active: bool,
     mouse_tracking: bool,
     prev_lbutton_down: bool,
     window_visible: bool,
@@ -361,6 +363,7 @@ unsafe extern "system" fn wnd_proc(
                     monitor_rect: mon,
                     anim_timer_active: false,
                     ambient_timer_active: false,
+                    caret_timer_active: false,
                     mouse_tracking: false,
                     prev_lbutton_down: false,
                     window_visible,
@@ -503,6 +506,8 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.dirty = true;
                 } else if id == TIMER_MONITOR {
                     tick_monitor(rt);
+                } else if id == TIMER_CARET && rt.state.has_text_focus() {
+                    rt.state.dirty = true;
                 }
             });
             LRESULT(0)
@@ -793,10 +798,42 @@ unsafe extern "system" fn wnd_proc(
                 let dip_y = y / rt.dpi_scale;
                 let _ = rt.state.update_hover(Some((dip_x, dip_y)));
                 if let Some(action) = rt.state.hover_action {
+                    if rt.state.weather_info_open && action != HitAction::ToggleWeatherInfo {
+                        rt.state.weather_info_open = false;
+                        rt.state.dirty = true;
+                    }
+                    let keeps_text_focus = matches!(
+                        action,
+                        HitAction::FocusTodoInput
+                            | HitAction::FocusClipSearch
+                            | HitAction::ClearClipSearch
+                            | HitAction::FocusAppsSearch
+                            | HitAction::ClearAppsSearch
+                            | HitAction::OpenCustomHexPrompt
+                            | HitAction::FocusCityInput
+                            | HitAction::FocusWifiPassword
+                            | HitAction::ToggleWifiPasswordVisibility
+                    );
+                    if !keeps_text_focus && rt.state.blur_text_inputs() {
+                        set_no_activate(rt.hwnd, true);
+                        sync_caret_timer(rt);
+                        rt.state.dirty = true;
+                    }
                     rt.state.trigger_press(action);
                     ensure_anim_timer(rt);
                     handle_hit_action(rt, action, dip_x, dip_y);
+                    sync_caret_timer(rt);
                     need_capture = rt.state.active_drag.is_some();
+                } else {
+                    if rt.state.weather_info_open {
+                        rt.state.weather_info_open = false;
+                        rt.state.dirty = true;
+                    }
+                    if rt.state.blur_text_inputs() {
+                        set_no_activate(rt.hwnd, true);
+                        sync_caret_timer(rt);
+                        rt.state.dirty = true;
+                    }
                 }
             });
             // Call SetCapture outside the RUNTIME borrow to avoid synchronous re-entry panics.
@@ -851,6 +888,9 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
+                if rt.state.has_text_focus() {
+                    rt.state.reset_caret_blink();
+                }
                 if rt.state.hex_input_active {
                     if let Some(c) = ch {
                         if c.is_ascii_hexdigit() && rt.state.hex_buffer.len() < 6 {
@@ -909,6 +949,9 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
+                if rt.state.has_text_focus() {
+                    rt.state.reset_caret_blink();
+                }
                 if rt.state.hex_input_active {
                     if vk == VK_BACK.0 {
                         rt.state.hex_buffer.pop();
@@ -1103,6 +1146,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             let _ = KillTimer(hwnd, TIMER_MONITOR);
+            let _ = KillTimer(hwnd, TIMER_CARET);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1121,7 +1165,31 @@ unsafe fn set_no_activate(hwnd: HWND, no_activate: bool) {
         SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
     }
     if !no_activate {
+        // Reliably acquire keyboard focus for a direct click inside a WS_EX_NOACTIVATE overlay.
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+unsafe fn sync_caret_timer(rt: &mut Runtime) {
+    let want = rt.window_visible && rt.state.has_text_focus();
+    if want && !rt.caret_timer_active {
+        let _ = SetTimer(rt.hwnd, TIMER_CARET, 530, None);
+        rt.caret_timer_active = true;
+    } else if !want && rt.caret_timer_active {
+        let _ = KillTimer(rt.hwnd, TIMER_CARET);
+        rt.caret_timer_active = false;
     }
 }
 
@@ -1159,10 +1227,13 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
         rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Apps,
         Ordering::Relaxed,
     );
-    rt.worker.wallpaper_active.store(
-        rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Wallpaper,
-        Ordering::Relaxed,
-    );
+    rt.worker
+        .wallpaper_active
+        .store(
+            rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Wallpaper,
+            Ordering::Relaxed,
+        );
+    sync_caret_timer(rt);
 }
 
 fn needs_ambient_playback_pacing(rt: &Runtime) -> bool {
@@ -2022,8 +2093,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::ToggleSpeedTest);
         }
         HitAction::FocusClipSearch => {
+            rt.state.blur_text_inputs();
             rt.state.clip_search_active = true;
+            rt.state.reset_caret_blink();
             set_no_activate(rt.hwnd, false);
+            sync_caret_timer(rt);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2070,6 +2144,10 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::RefreshWeather => {
             let _ = rt.worker.tx.send(SystemCommand::RefreshWeather);
         }
+        HitAction::ToggleWeatherInfo => {
+            rt.state.weather_info_open = !rt.state.weather_info_open;
+            rt.state.dirty = true;
+        }
         HitAction::SetFocusPreset(secs) => {
             rt.state.focus_running = false;
             rt.state.focus_duration_secs = secs;
@@ -2101,8 +2179,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::FocusTodoInput => {
+            rt.state.blur_text_inputs();
             rt.state.todo_input_active = true;
+            rt.state.reset_caret_blink();
             set_no_activate(rt.hwnd, false);
+            sync_caret_timer(rt);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2120,8 +2201,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::ClearDoneTodos);
         }
         HitAction::FocusAppsSearch => {
+            rt.state.blur_text_inputs();
             rt.state.apps_search_active = true;
+            rt.state.reset_caret_blink();
             set_no_activate(rt.hwnd, false);
+            sync_caret_timer(rt);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }

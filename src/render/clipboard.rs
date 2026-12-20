@@ -188,28 +188,18 @@ fn draw_search_box(
 
     let has_query = !state.clip_search.is_empty();
     let query_w = (rect.w - if has_query { 56.0 } else { 38.0 }).max(40.0);
-    let search_label = if state.clip_search_active {
-        if has_query {
-            format!("{}|", state.clip_search)
-        } else {
-            "Type to filter...".to_string()
-        }
-    } else if has_query {
-        state.clip_search.clone()
+    let placeholder = if state.clip_search_active {
+        "Type to filter..."
     } else {
-        "Search clipboard history...".to_string()
+        "Search clipboard history..."
     };
-
-    renderer.draw_text(
-        &search_label,
-        &renderer.font_small,
+    renderer.draw_text_input(
+        &state.clip_search,
+        placeholder,
+        state.clip_search_active,
+        state.caret_visible(),
         RectF::new(rect.x + 29.0, rect.y, query_w, rect.h),
-        if has_query {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::LeftCenter,
+        tokens,
     )?;
 
     if has_query {

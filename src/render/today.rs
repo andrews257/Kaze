@@ -243,13 +243,52 @@ pub fn draw_today_tab(
             TextAlign::LeftCenter,
         )?;
 
+        let info_rect = RectF::new(dw_card.x + dw_card.w - 26.0, dw_card.y + 72.0, 16.0, 16.0);
+        let info_hover = state.hover_t(HitAction::ToggleWeatherInfo);
+        let info_open = state.weather_info_open;
+        state.hit_regions.push(HitRegion {
+            rect: info_rect,
+            action: HitAction::ToggleWeatherInfo,
+        });
+        let badge_bg = if info_open {
+            tokens.accent_soft_top
+        } else {
+            lerp_color(tokens.surface_sunken, tokens.nav_pill_hover, info_hover)
+        };
+        let badge_rim = if info_open {
+            tokens.accent_stroke
+        } else {
+            lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, info_hover)
+        };
+        renderer.draw_rounded_card(info_rect, 8.0, badge_bg, Some(badge_rim))?;
         renderer.draw_text(
-            "Weather by Open-Meteo.com",
+            "i",
             &renderer.font_micro,
-            RectF::new(wx, dw_card.y + 75.0, ww, 14.0),
-            tokens.text_muted,
-            TextAlign::LeftCenter,
+            info_rect,
+            if info_open {
+                tokens.accent_text
+            } else {
+                lerp_color(tokens.text_muted, tokens.text_primary, info_hover)
+            },
+            TextAlign::Center,
         )?;
+        if info_open {
+            let pop_w = (info_rect.x - wx - 6.0).max(80.0);
+            let pop_rect = RectF::new(wx, dw_card.y + 71.0, pop_w, 18.0);
+            renderer.draw_rounded_card(
+                pop_rect,
+                6.0,
+                tokens.surface_sunken,
+                Some(tokens.surface_sunken_rim),
+            )?;
+            renderer.draw_text(
+                "Weather by Open-Meteo.com",
+                &renderer.font_micro,
+                RectF::new(pop_rect.x + 6.0, pop_rect.y, pop_rect.w - 12.0, pop_rect.h),
+                tokens.text_secondary,
+                TextAlign::LeftCenter,
+            )?;
+        }
     }
 
     // 2. Middle-Left: Weekly Calendar Card
@@ -579,25 +618,18 @@ pub fn draw_today_tab(
         renderer.draw_sunken_field(input_rect, 9.0, tokens)?;
     }
 
-    let input_label = if state.todo_input_active {
-        if state.todo_buffer.is_empty() {
-            "Type a task and press Enter...".to_string()
-        } else {
-            format!("{}|", state.todo_buffer)
-        }
+    let placeholder = if state.todo_input_active {
+        "Type a task and press Enter..."
     } else {
-        "+ Add a quick task...".to_string()
+        "+ Add a quick task..."
     };
-    renderer.draw_text(
-        &input_label,
-        &renderer.font_small,
+    renderer.draw_text_input(
+        &state.todo_buffer,
+        placeholder,
+        state.todo_input_active,
+        state.caret_visible(),
         RectF::new(input_rect.x + 12.0, input_rect.y, input_rect.w - 24.0, input_rect.h),
-        if state.todo_input_active && !state.todo_buffer.is_empty() {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::LeftCenter,
+        tokens,
     )?;
 
     // Scrollable To-Do List

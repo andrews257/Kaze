@@ -58,28 +58,18 @@ pub fn draw_apps_tab(
 
     let has_query = !state.apps_search.is_empty();
     let query_w = search_rect.w - if has_query { 54.0 } else { 36.0 };
-    let search_label = if state.apps_search_active {
-        if has_query {
-            format!("{}|", state.apps_search)
-        } else {
-            "Type app name (Enter to launch)...".to_string()
-        }
-    } else if has_query {
-        state.apps_search.clone()
+    let placeholder = if state.apps_search_active {
+        "Type app name (Enter to launch)..."
     } else {
-        "Search installed apps...".to_string()
+        "Search installed apps..."
     };
-
-    renderer.draw_text(
-        &search_label,
-        &renderer.font_small,
+    renderer.draw_text_input(
+        &state.apps_search,
+        placeholder,
+        state.apps_search_active,
+        state.caret_visible(),
         RectF::new(search_rect.x + 28.0, search_rect.y, query_w, bar_h),
-        if has_query {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::LeftCenter,
+        tokens,
     )?;
 
     if has_query {

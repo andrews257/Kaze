@@ -425,6 +425,7 @@ pub enum HitAction {
     // Section 6: Today
     ToggleTempUnit,
     RefreshWeather,
+    ToggleWeatherInfo,
     SetFocusPreset(u32),
     ToggleFocusTimer,
     ResetFocusTimer,
@@ -587,6 +588,8 @@ pub struct AppState {
     pub focus_last_tick: Instant,
     pub focus_finished_flash: Option<Instant>,
     pub todo_input_active: bool,
+    pub weather_info_open: bool,
+    pub caret_started: Instant,
     pub todo_buffer: String,
     pub todo_scroll_target: f32,
     pub todo_scroll_anim: f32,
@@ -760,6 +763,8 @@ impl AppState {
             focus_last_tick: Instant::now(),
             focus_finished_flash: None,
             todo_input_active: false,
+            weather_info_open: false,
+            caret_started: Instant::now(),
             todo_buffer: String::new(),
             todo_scroll_target: 0.0,
             todo_scroll_anim: 0.0,
@@ -1272,6 +1277,7 @@ impl AppState {
         self.picker_scroll_target = 0.0;
         self.picker_scroll_anim = 0.0;
         self.wp_carousel_rect = None;
+        self.weather_info_open = false;
     }
 
     pub fn panel_view(&self) -> PanelView {
@@ -1318,6 +1324,35 @@ impl AppState {
         self.toggle_targets.insert(key, active);
         let init = if active { 1.0 } else { 0.0 };
         *self.toggle_anim.entry(key).or_insert(init)
+    }
+
+    pub fn has_text_focus(&self) -> bool {
+        self.todo_input_active
+            || self.clip_search_active
+            || self.apps_search_active
+            || self.hex_input_active
+            || self.city_input_active
+            || self.wifi_password_active
+    }
+
+    pub fn reset_caret_blink(&mut self) {
+        self.caret_started = Instant::now();
+    }
+
+    pub fn caret_visible(&self) -> bool {
+        self.has_text_focus() && ((self.caret_started.elapsed().as_millis() / 530) % 2) == 0
+    }
+
+    pub fn blur_text_inputs(&mut self) -> bool {
+        let had = self.has_text_focus();
+        self.todo_input_active = false;
+        self.clip_search_active = false;
+        self.apps_search_active = false;
+        self.hex_input_active = false;
+        self.hex_error = false;
+        self.city_input_active = false;
+        self.wifi_password_active = false;
+        had
     }
 
     fn settings_choice_visible(&self, choice: SettingsChoice) -> bool {

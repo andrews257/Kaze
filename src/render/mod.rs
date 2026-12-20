@@ -2068,6 +2068,57 @@ impl GlassRenderer {
         Ok(())
     }
 
+    /// Draws single-line text input contents with a crisp blinking caret (including trailing spaces).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_input(
+        &self,
+        text: &str,
+        placeholder: &str,
+        focused: bool,
+        caret_visible: bool,
+        rect: RectF,
+        tokens: &ThemeTokens,
+    ) -> Result<()> {
+        let display = if !text.is_empty() {
+            text
+        } else {
+            placeholder
+        };
+        let color = if !text.is_empty() {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        };
+        self.draw_text(display, &self.font_small, rect, color, TextAlign::LeftCenter)?;
+        if focused && caret_visible {
+            let advance = if text.is_empty() {
+                0.0
+            } else {
+                let mut wide = self.utf16_scratch.borrow_mut();
+                wide.clear();
+                wide.extend(text.encode_utf16());
+                unsafe {
+                    self.dwrite_factory
+                        .CreateTextLayout(&wide, &self.font_small, 1200.0, 40.0)
+                        .ok()
+                        .and_then(|layout| {
+                            let mut metrics = DWRITE_TEXT_METRICS::default();
+                            layout
+                                .GetMetrics(&mut metrics)
+                                .ok()
+                                .map(|_| metrics.widthIncludingTrailingWhitespace)
+                        })
+                        .unwrap_or(0.0)
+                }
+            };
+            let cx = (rect.x + advance + 1.0).min(rect.x + rect.w - 2.0);
+            let ch = (rect.h * 0.50).clamp(12.0, 16.0);
+            let cy = rect.y + (rect.h - ch) * 0.5;
+            self.draw_rounded_card(RectF::new(cx, cy, 1.5, ch), 0.75, tokens.text_primary, None)?;
+        }
+        Ok(())
+    }
+
     /// Draws wrapped multi-line text inside `rect` with clean character-level ellipsis trimming.
     pub fn draw_text_wrapped(
         &self,
