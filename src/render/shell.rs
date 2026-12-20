@@ -808,7 +808,9 @@ fn draw_view(
     moving_cover: Option<RectF>,
 ) -> Result<()> {
     let tab = match view {
-        PanelView::Settings => return settings::draw_settings_view(renderer, state, tokens, content),
+        PanelView::Settings(section) => {
+            return settings::draw_settings_view(renderer, state, tokens, content, section);
+        }
         PanelView::Lyrics(layout) => return lyrics::draw_lyrics_tab(renderer, state, tokens, content, layout, moving_cover),
         PanelView::Tab(tab) => tab,
     };
@@ -993,22 +995,7 @@ fn draw_navigation(
             state.tab_pill_w.value.max(30.0),
             nav_h,
         );
-        renderer.draw_glass_card(
-            pill_rect,
-            8.0,
-            pt.nav_pill_active_top,
-            pt.nav_pill_active_bottom,
-            pt.card_rim_top,
-            pt.card_rim_bottom,
-        )?;
-        let ind_w = (pill_rect.w * 0.38).clamp(12.0, 22.0);
-        let ind_rect = RectF::new(
-            pill_rect.x + (pill_rect.w - ind_w) * 0.5,
-            pill_rect.y + pill_rect.h - 2.2,
-            ind_w,
-            1.8,
-        );
-        renderer.draw_rounded_card(ind_rect, 0.9, pt.accent, None)?;
+        renderer.draw_selection_pill(pill_rect, &pt)?;
     }
 
     // Tab labels

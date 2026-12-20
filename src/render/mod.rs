@@ -1288,6 +1288,25 @@ impl GlassRenderer {
         self.draw_glass_card(r, (radius - inset * 0.5).max(2.0), ft, fb, rt, rb)
     }
 
+    fn draw_selection_pill(&self, rect: RectF, tokens: &ThemeTokens) -> Result<()> {
+        self.draw_glass_card(
+            rect,
+            8.0,
+            tokens.nav_pill_active_top,
+            tokens.nav_pill_active_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+        let underline_width = (rect.w * 0.38).clamp(12.0, 22.0);
+        let underline = RectF::new(
+            rect.x + (rect.w - underline_width) * 0.5,
+            rect.y + rect.h - 2.2,
+            underline_width,
+            1.8,
+        );
+        self.draw_rounded_card(underline, 0.9, tokens.accent, None)
+    }
+
     /// Draws a glassmorphism card/button with a vertical translucent fill, top-lit rim, and subtle top catchlight.
     pub fn draw_glass_card(
         &self,

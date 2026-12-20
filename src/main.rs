@@ -11,7 +11,7 @@ mod motion_preview;
 
 use crate::config::{AppConfig, LyricsLayout, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
-use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, TabId};
+use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId};
 use crate::sys::fullscreen::{
     is_cursor_in_top_trigger, is_fullscreen_app_active, primary_monitor_rect,
 };
@@ -1256,15 +1256,21 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.tab_dir = if rt.state.settings_open { 1.0 } else { -1.0 };
             if !rt.state.settings_open {
                 rt.state.hex_input_active = false;
+                rt.state.hex_error = false;
                 rt.state.city_input_active = false;
-                set_no_activate(rt.hwnd, true);
             } else {
+                rt.state.select_settings_section(SettingsSection::Appearance);
                 rt.state.clip_search_active = false;
                 rt.state.todo_input_active = false;
                 rt.state.apps_search_active = false;
-                set_no_activate(rt.hwnd, true);
             }
+            set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::SelectSettingsSection(section) => {
+            rt.state.select_settings_section(section);
+            set_no_activate(rt.hwnd, true);
             ensure_anim_timer(rt);
         }
         HitAction::CheckForUpdates => {
@@ -1337,6 +1343,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.accent_from_wallpaper = false;
             rt.state.config.save();
             rt.state.hex_input_active = false;
+            rt.state.hex_error = false;
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
@@ -1345,6 +1352,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.accent_from_wallpaper = true;
             rt.state.config.save();
             rt.state.hex_input_active = false;
+            rt.state.hex_error = false;
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
@@ -1401,6 +1409,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::OpenWeatherSettings => {
             rt.state.begin_view_change();
             rt.state.settings_open = true;
+            rt.state.select_settings_section(SettingsSection::Privacy);
             rt.state.tab_dir = 1.0;
             rt.state.clip_search_active = false;
             rt.state.todo_input_active = false;

@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **Status: early release (v0.1.0).** Kaze is new and rough around the edges. Bug reports and feedback are very welcome.
+> **v0.1.1 is in development.** Bug reports and feedback are very welcome.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -225,14 +225,10 @@ Kaze never auto-hides while expanded, while a battery banner is showing, or whil
 
 Open Settings from the gear icon or the tray menu.
 
-- **Updates:** check manually, install or postpone.
-- **Visibility and fullscreen behavior:** Smart, Always visible or Auto-hide.
-- **Launch on Windows startup:** on by default.
-- **Clipboard history:** on/off toggle and **Clear History**.
-- **Posture:** *Top Notch* (flush with the top edge) or *Floating Pill* (a small gap below the edge).
-- **Appearance:** *Liquid Glass* or *OLED Black*.
-- **Glass Frost:** 0 to 100% slider (Liquid Glass only).
-- **Accent color:** seven presets, a custom `#RRGGBB` value, or automatic color from your wallpaper.
+- **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
+- **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, and the Windows startup toggle.
+- **Privacy** contains the weather master toggle, IP-based location (off by default), manual city, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
+- **Updates** shows the installed version and lets you check for updates, install a release, or postpone it.
 
 | Preset | Color |
 |---|---|
@@ -245,8 +241,6 @@ Open Settings from the gear icon or the tray menu.
 | Silver | `#D8DEE9` |
 
 While media is playing, the accent follows the album art.
-
-- **Weather and location:** master toggle, optional IP-based location (off by default), or a manual city.
 
 **Advanced:** the width of the auto-hide trigger zone (`hover_trigger_width`, default 340) can only be changed by editing `config.json`.
 

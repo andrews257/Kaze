@@ -18,7 +18,7 @@ if ($matchingTags.Count -eq 1) {
 } elseif ($tagsAtHead.Count -gt 0) {
     throw "A Git tag on HEAD must match Cargo.toml version '$appVersion' (with an optional leading v)."
 } else {
-    $releaseTag = $appVersion
+    $releaseTag = "v$appVersion"
 }
 $tagVersion = $releaseTag -replace '^v', ''
 if ($tagVersion -ne $appVersion) {
@@ -46,7 +46,9 @@ if (-not $iscc) {
     Write-Error "Inno Setup 6 (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup -e"
 }
 
-& $iscc "/DMyAppVersion=`"$appVersion`"" "/DMyAppTag=`"$releaseTag`"" (Join-Path $PSScriptRoot "kaze.iss")
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$appExe = (Resolve-Path -LiteralPath (Join-Path $targetDir "release\kaze.exe")).Path
+& $iscc "/DMyAppVersion=$appVersion" "/DMyAppTag=$releaseTag" "/DMyAppExePath=$appExe" (Join-Path $PSScriptRoot "kaze.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Get-ChildItem (Join-Path $root "dist") -Filter "Kaze-Setup-*.exe" | Select-Object Name, Length, FullName
+Get-Item -LiteralPath (Join-Path $root "dist\Kaze-Setup-$releaseTag.exe") | Select-Object Name, Length, FullName

@@ -1,944 +1,937 @@
-use crate::config::{ACCENT_PRESETS, AppearanceMode, Posture, VisibilityMode};
-use crate::render::{lerp_color, GlassRenderer, TextAlign};
-use crate::state::{ActiveDrag, AppState, HitAction, HitRegion, RectF};
+use crate::config::{AppearanceMode, Posture, VisibilityMode, ACCENT_PRESETS};
+use crate::render::{draw_gear_icon, icons, lerp_color, GlassRenderer, TextAlign};
+use crate::state::{
+    ActiveDrag, AppState, HitAction, HitRegion, RectF, SettingsChoice, SettingsSection,
+};
 use crate::sys::updater::UpdateStatus;
-use crate::theme::{rgb_with_alpha, ThemeTokens};
-use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
-use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
+use crate::theme::{rgb_with_alpha, rgba, ThemeTokens};
 use windows::core::Result;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
+use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 
-/// Clean glassmorphism Settings view for app preferences, updates, clipboard, and weather privacy.
+const RAIL_WIDTH: f32 = 136.0;
+const GAP: f32 = 14.0;
+const INSET: f32 = 14.0;
+const RADIUS: f32 = 12.0;
+
 pub fn draw_settings_view(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     content: RectF,
+    section: SettingsSection,
 ) -> Result<()> {
-    let col_gap = 14.0;
-    let left_w = (content.w - col_gap) * 0.50;
-    let right_w = content.w - col_gap - left_w;
+    let view = SettingsView { renderer, tokens };
+    let rail = RectF::new(content.x, content.y, RAIL_WIDTH, content.h);
+    view.navigation(state, rail, section)?;
 
-    let left_x = content.x;
-    let right_x = content.x + left_w + col_gap;
-
-    // --- Left Column: Visibility, Startup & Clipboard History ---
-    let update_action = match &state.update_status {
-        UpdateStatus::Available(candidate) => {
-            renderer.draw_text(
-                &format!("v{} found - install?", candidate.version),
-                &renderer.font_micro,
-                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
-                tokens.accent,
-                TextAlign::LeftCenter,
-            )?;
-            let install = RectF::new(left_x + left_w - 110.0, content.y, 56.0, 20.0);
-            let later = RectF::new(left_x + left_w - 50.0, content.y, 50.0, 20.0);
-            for (rect, action, label) in [
-                (install, HitAction::InstallUpdate, "Install"),
-                (later, HitAction::DismissUpdate, "Later"),
-            ] {
-                state.hit_regions.push(HitRegion { rect, action });
-                renderer.draw_interactive_card(state, rect, 7.0, false, action, tokens)?;
-                renderer.draw_text(
-                    label,
-                    &renderer.font_micro,
-                    rect,
-                    tokens.text_primary,
-                    TextAlign::Center,
-                )?;
-            }
-            None
-        }
-        UpdateStatus::Checking => {
-            renderer.draw_text(
-                "Visibility & Fullscreen Behavior",
-                &renderer.font_label,
-                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
-                tokens.text_primary,
-                TextAlign::LeftCenter,
-            )?;
-            draw_update_status_button(
-                renderer,
-                state,
-                RectF::new(left_x + left_w - 112.0, content.y, 112.0, 20.0),
-                "Checking...",
-                tokens,
-            )?;
-            None
-        }
-        UpdateStatus::Installing => {
-            renderer.draw_text(
-                "Installing update...",
-                &renderer.font_micro,
-                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
-                tokens.accent,
-                TextAlign::LeftCenter,
-            )?;
-            draw_update_status_button(
-                renderer,
-                state,
-                RectF::new(left_x + left_w - 112.0, content.y, 112.0, 20.0),
-                "Please wait",
-                tokens,
-            )?;
-            None
-        }
-        UpdateStatus::UpToDate => {
-            renderer.draw_text(
-                "Visibility & Fullscreen Behavior",
-                &renderer.font_label,
-                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
-                tokens.text_primary,
-                TextAlign::LeftCenter,
-            )?;
-            Some("Up to date")
-        }
-        UpdateStatus::Failed(error) => {
-            renderer.draw_text(
-                error,
-                &renderer.font_micro,
-                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
-                tokens.danger,
-                TextAlign::LeftCenter,
-            )?;
-            Some("Try again")
-        }
-        UpdateStatus::Idle => {
-            renderer.draw_text(
-                "Visibility & Fullscreen Behavior",
-                &renderer.font_label,
-                RectF::new(left_x, content.y, left_w - 118.0, 20.0),
-                tokens.text_primary,
-                TextAlign::LeftCenter,
-            )?;
-            Some("Check for updates")
-        }
+    let x = rail.x + rail.w + GAP;
+    let w = content.w - rail.w - GAP;
+    let title = match section {
+        SettingsSection::Appearance => "Appearance",
+        SettingsSection::Behavior => "Behavior",
+        SettingsSection::Privacy => "Privacy",
+        SettingsSection::Updates => "Updates",
     };
-    if let Some(label) = update_action {
-        let rect = RectF::new(left_x + left_w - 112.0, content.y, 112.0, 20.0);
-        state.hit_regions.push(HitRegion {
-            rect,
-            action: HitAction::CheckForUpdates,
-        });
-        renderer.draw_interactive_card(
-            state,
-            rect,
-            7.0,
-            false,
-            HitAction::CheckForUpdates,
-            tokens,
-        )?;
-        renderer.draw_text(
-            label,
-            &renderer.font_micro,
-            rect,
-            tokens.text_primary,
-            TextAlign::Center,
-        )?;
-    }
-
-    let modes = [
-        VisibilityMode::SmartFullscreenHide,
-        VisibilityMode::AlwaysVisible,
-        VisibilityMode::AutoHideTopHover,
-    ];
-    let mut y = content.y + 24.0;
-    for mode in modes {
-        let card = RectF::new(left_x, y, left_w, 56.0);
-        let active = state.config.visibility_mode == mode;
-        let action = HitAction::SetVisibility(mode);
-
-        state.hit_regions.push(HitRegion { rect: card, action });
-        renderer.draw_interactive_card(state, card, 12.0, active, action, tokens)?;
-
-        renderer.draw_text(
-            mode.label(),
-            &renderer.font_label,
-            RectF::new(card.x + 12.0, card.y + 6.0, card.w - 24.0, 17.0),
-            if active {
-                tokens.accent
-            } else {
-                tokens.text_primary
-            },
-            TextAlign::LeftCenter,
-        )?;
-
-        renderer.draw_text(
-            mode.description(),
-            &renderer.font_micro,
-            RectF::new(card.x + 12.0, card.y + 24.0, card.w - 24.0, 28.0),
-            tokens.text_secondary,
-            TextAlign::LeftTop,
-        )?;
-
-        y += 62.0;
-    }
-
-    // Live fullscreen detector indicator
-    let fs_pill = RectF::new(left_x, y, left_w, 28.0);
-    renderer.draw_glass_card(
-        fs_pill,
-        9.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
     renderer.draw_text(
-        if state.fullscreen_active {
-            "Detector: Fullscreen / maximized active"
-        } else {
-            "Detector: Desktop / windowed"
-        },
-        &renderer.font_small,
-        RectF::new(fs_pill.x + 12.0, fs_pill.y, fs_pill.w - 24.0, fs_pill.h),
-        if state.fullscreen_active {
-            tokens.accent
-        } else {
-            tokens.text_secondary
-        },
-        TextAlign::LeftCenter,
-    )?;
-
-    // Launch on Windows startup toggle
-    let startup_card = RectF::new(left_x, fs_pill.y + 34.0, left_w, 34.0);
-    let startup_on = state.config.launch_on_startup;
-    state.hit_regions.push(HitRegion {
-        rect: startup_card,
-        action: HitAction::ToggleLaunchOnStartup,
-    });
-    renderer.draw_interactive_card(
-        state,
-        startup_card,
-        10.0,
-        startup_on,
-        HitAction::ToggleLaunchOnStartup,
-        tokens,
-    )?;
-    renderer.draw_text(
-        "Launch on Windows startup",
-        &renderer.font_small,
-        RectF::new(
-            startup_card.x + 12.0,
-            startup_card.y,
-            startup_card.w - 64.0,
-            startup_card.h,
-        ),
+        title,
+        &renderer.font_big,
+        RectF::new(x, content.y, w, 29.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
-    renderer.draw_text(
-        if startup_on { "On" } else { "Off" },
-        &renderer.font_label,
-        RectF::new(
-            startup_card.x + startup_card.w - 54.0,
-            startup_card.y,
-            42.0,
-            startup_card.h,
-        ),
-        if startup_on {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::RightCenter,
-    )?;
-
-    // Clipboard History card (opt-in local storage control)
-    let clip_y = startup_card.y + 42.0;
-    let clip_h = (content.y + content.h - clip_y).max(96.0);
-    let clip_card = RectF::new(left_x, clip_y, left_w, clip_h);
-    renderer.draw_glass_card(
-        clip_card,
-        12.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
-    let clip_on = state.config.clipboard_enabled;
-    renderer.draw_text(
-        "Clipboard History",
-        &renderer.font_label,
-        RectF::new(clip_card.x + 12.0, clip_card.y + 8.0, clip_card.w - 88.0, 22.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-    let clip_tog = RectF::new(clip_card.x + clip_card.w - 64.0, clip_card.y + 8.0, 52.0, 22.0);
-    state.hit_regions.push(HitRegion {
-        rect: clip_tog,
-        action: HitAction::ToggleClipboardEnabled,
-    });
-    renderer.draw_interactive_card(
-        state,
-        clip_tog,
-        7.0,
-        clip_on,
-        HitAction::ToggleClipboardEnabled,
-        tokens,
-    )?;
-    renderer.draw_text(
-        if clip_on { "On" } else { "Off" },
-        &renderer.font_small,
-        clip_tog,
-        if clip_on {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::Center,
-    )?;
-
-    renderer.draw_text(
-        "Saves copied text & images locally on this PC",
-        &renderer.font_micro,
-        RectF::new(clip_card.x + 12.0, clip_card.y + 33.0, clip_card.w - 24.0, 15.0),
-        tokens.text_secondary,
-        TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text(
-        "in %APPDATA%\\Kaze\\clipboard. Off by default.",
-        &renderer.font_micro,
-        RectF::new(clip_card.x + 12.0, clip_card.y + 47.0, clip_card.w - 24.0, 15.0),
-        tokens.text_secondary,
-        TextAlign::LeftCenter,
-    )?;
-
-    let clr_clip = RectF::new(clip_card.x + 12.0, clip_card.y + clip_card.h - 32.0, 108.0, 24.0);
-    let clr_hover = state.hover_t(HitAction::ClearUnpinnedClips);
-    state.hit_regions.push(HitRegion {
-        rect: clr_clip,
-        action: HitAction::ClearUnpinnedClips,
-    });
-    renderer.draw_interactive_card(
-        state,
-        clr_clip,
-        7.0,
-        false,
-        HitAction::ClearUnpinnedClips,
-        tokens,
-    )?;
-    renderer.draw_text(
-        "Clear History",
-        &renderer.font_micro,
-        clr_clip,
-        lerp_color(tokens.text_secondary, tokens.danger, clr_hover),
-        TextAlign::Center,
-    )?;
-
-    renderer.draw_text(
-        &format!("{} saved", state.live.clipboard.len()),
-        &renderer.font_micro,
-        RectF::new(
-            clr_clip.x + clr_clip.w + 8.0,
-            clr_clip.y,
-            clip_card.x + clip_card.w - (clr_clip.x + clr_clip.w + 20.0),
-            24.0,
-        ),
-        tokens.text_muted,
-        TextAlign::RightCenter,
-    )?;
-
-    // --- Right Column: Posture, Appearance, Glass Frost, Accent, and Weather & Location Privacy ---
-    renderer.draw_text(
-        "Posture & Appearance",
-        &renderer.font_label,
-        RectF::new(right_x, content.y, right_w - 108.0, 20.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text(
-        &format!("Version {}", env!("CARGO_PKG_VERSION")),
-        &renderer.font_micro,
-        RectF::new(right_x + right_w - 100.0, content.y, 100.0, 20.0),
-        tokens.text_muted,
-        TextAlign::RightCenter,
-    )?;
-
-    let half_w = (right_w - 8.0) * 0.5;
-    for (idx, posture) in [Posture::Notch, Posture::FloatingPill].iter().enumerate() {
-        let btn = RectF::new(
-            right_x + idx as f32 * (half_w + 8.0),
-            content.y + 24.0,
-            half_w,
-            30.0,
-        );
-        let active = state.config.posture == *posture;
-        let action = HitAction::SetPosture(*posture);
-        state.hit_regions.push(HitRegion { rect: btn, action });
-        renderer.draw_interactive_card(state, btn, 10.0, active, action, tokens)?;
-        renderer.draw_text(
-            posture.label(),
-            &renderer.font_small,
-            btn,
-            if active {
-                tokens.accent
-            } else {
-                tokens.text_primary
-            },
-            TextAlign::Center,
-        )?;
+    let page = RectF::new(x, content.y + 48.0, w, content.h - 48.0);
+    match section {
+        SettingsSection::Appearance => view.appearance(state, page),
+        SettingsSection::Behavior => view.behavior(state, page),
+        SettingsSection::Privacy => view.privacy(state, page),
+        SettingsSection::Updates => view.updates(state, page),
     }
-
-    for (idx, mode) in [AppearanceMode::LiquidGlass, AppearanceMode::OledBlack]
-        .iter()
-        .enumerate()
-    {
-        let btn = RectF::new(
-            right_x + idx as f32 * (half_w + 8.0),
-            content.y + 60.0,
-            half_w,
-            30.0,
-        );
-        let active = state.config.appearance_mode == *mode;
-        let action = HitAction::SetAppearanceMode(*mode);
-        state.hit_regions.push(HitRegion { rect: btn, action });
-        renderer.draw_interactive_card(state, btn, 10.0, active, action, tokens)?;
-        renderer.draw_text(
-            mode.label(),
-            &renderer.font_small,
-            btn,
-            if active {
-                tokens.accent
-            } else {
-                tokens.text_primary
-            },
-            TextAlign::Center,
-        )?;
-    }
-
-    // Glass Frost slider (in Liquid Glass) or OLED Black summary (in OLED Black)
-    let slider_card = RectF::new(right_x, content.y + 96.0, right_w, 56.0);
-    renderer.draw_glass_card(
-        slider_card,
-        12.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
-    let oled_alpha = tokens.oled_t.clamp(0.0, 1.0);
-    let glass_alpha = (1.0 - oled_alpha).clamp(0.0, 1.0);
-
-    if oled_alpha > 0.01 {
-        let ot = tokens.with_alpha(oled_alpha);
-        renderer.draw_text(
-            "OLED Black Mode",
-            &renderer.font_small,
-            RectF::new(slider_card.x + 12.0, slider_card.y + 9.0, 160.0, 17.0),
-            ot.text_primary,
-            TextAlign::LeftCenter,
-        )?;
-        renderer.draw_text(
-            "#000000",
-            &renderer.font_mono,
-            RectF::new(
-                slider_card.x + slider_card.w - 76.0,
-                slider_card.y + 9.0,
-                64.0,
-                17.0,
-            ),
-            ot.accent,
-            TextAlign::RightCenter,
-        )?;
-        renderer.draw_text(
-            "Pure black backdrop · borderless floating text",
-            &renderer.font_micro,
-            RectF::new(
-                slider_card.x + 12.0,
-                slider_card.y + 30.0,
-                slider_card.w - 24.0,
-                16.0,
-            ),
-            ot.text_secondary,
-            TextAlign::LeftCenter,
-        )?;
-    }
-
-    if glass_alpha > 0.01 {
-        let gt = tokens.with_alpha(glass_alpha);
-        let frost_pct = (state.config.glass_frost * 100.0).round() as i32;
-        renderer.draw_text(
-            "Glass Frost",
-            &renderer.font_small,
-            RectF::new(slider_card.x + 12.0, slider_card.y + 7.0, 120.0, 17.0),
-            gt.text_primary,
-            TextAlign::LeftCenter,
-        )?;
-        renderer.draw_text(
-            &format!("{}%", frost_pct),
-            &renderer.font_mono,
-            RectF::new(
-                slider_card.x + slider_card.w - 64.0,
-                slider_card.y + 7.0,
-                52.0,
-                17.0,
-            ),
-            gt.accent,
-            TextAlign::RightCenter,
-        )?;
-
-        let track = RectF::new(
-            slider_card.x + 14.0,
-            slider_card.y + 33.0,
-            slider_card.w - 28.0,
-            10.0,
-        );
-        if state.config.appearance_mode == AppearanceMode::LiquidGlass {
-            let track_hit = RectF::new(track.x - 4.0, track.y - 8.0, track.w + 8.0, 26.0);
-            state.frost_slider_rect = Some(track);
-            state.hit_regions.push(HitRegion {
-                rect: track_hit,
-                action: HitAction::FrostSlider,
-            });
-        }
-
-        renderer.draw_sunken_field(track, 5.0, &gt)?;
-        let fill_w = (track.w * state.config.glass_frost).max(10.0);
-        renderer.draw_rounded_card(
-            RectF::new(track.x, track.y, fill_w, track.h),
-            5.0,
-            gt.accent,
-            None,
-        )?;
-
-        let thumb_x = (track.x + track.w * state.config.glass_frost)
-            .clamp(track.x + 5.0, track.x + track.w - 5.0);
-        let thumb_y = track.y + track.h * 0.5;
-        let frost_boost = if state.active_drag == Some(ActiveDrag::Frost) {
-            1.0
-        } else {
-            state.hover_t(HitAction::FrostSlider)
-        };
-        let fr = 7.0 + frost_boost * 2.0;
-        unsafe {
-            let thumb_brush = renderer.solid_brush(gt.text_primary)?;
-            renderer.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: thumb_x,
-                        y: thumb_y,
-                    },
-                    radiusX: fr,
-                    radiusY: fr,
-                },
-                &thumb_brush,
-            );
-        }
-    }
-
-    // Accent color picker
-    renderer.draw_text(
-        "Accent Personality",
-        &renderer.font_label,
-        RectF::new(right_x, content.y + 160.0, right_w, 18.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-
-    let swatch_card = RectF::new(right_x, content.y + 182.0, right_w, 84.0);
-    renderer.draw_glass_card(
-        swatch_card,
-        12.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
-    let swatch_r = 10.5;
-    let gap = 8.0;
-    let start_x = swatch_card.x + 14.0;
-    let row_y = swatch_card.y + 22.0;
-
-    for (i, (_name, color)) in ACCENT_PRESETS.iter().enumerate() {
-        let cx = start_x + swatch_r + i as f32 * (swatch_r * 2.0 + gap);
-        let hit = RectF::new(cx - 13.0, row_y - 13.0, 26.0, 26.0);
-        state.hit_regions.push(HitRegion {
-            rect: hit,
-            action: HitAction::SelectAccent(*color),
-        });
-
-        let selected = !state.config.accent_from_wallpaper && state.config.accent == *color;
-        let hovered = state.hover_action == Some(HitAction::SelectAccent(*color));
-        unsafe {
-            let fill = renderer.solid_brush(rgb_with_alpha(*color, 1.0))?;
-            renderer.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: row_y },
-                    radiusX: swatch_r,
-                    radiusY: swatch_r,
-                },
-                &fill,
-            );
-            if selected || hovered {
-                let ring = renderer.solid_brush(if selected {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                })?;
-                renderer.rt.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx, y: row_y },
-                        radiusX: swatch_r + 3.0,
-                        radiusY: swatch_r + 3.0,
-                    },
-                    &ring,
-                    1.5,
-                    None,
-                );
-            }
-        }
-    }
-
-    // "Wallpaper" auto-accent toggle pill on the right of the swatch row
-    let wp_btn = RectF::new(
-        swatch_card.x + swatch_card.w - 108.0,
-        row_y - 12.0,
-        96.0,
-        24.0,
-    );
-    let wp_active = state.config.accent_from_wallpaper;
-    state.hit_regions.push(HitRegion {
-        rect: wp_btn,
-        action: HitAction::UseWallpaperAccent,
-    });
-    renderer.draw_interactive_card(
-        state,
-        wp_btn,
-        8.0,
-        wp_active,
-        HitAction::UseWallpaperAccent,
-        tokens,
-    )?;
-    let wp_dot_color = state
-        .live
-        .active_wallpaper_accent
-        .unwrap_or(state.config.accent);
-    unsafe {
-        let dot_brush = renderer.solid_brush(rgb_with_alpha(wp_dot_color, 1.0))?;
-        renderer.rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: wp_btn.x + 12.0,
-                    y: row_y,
-                },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            &dot_brush,
-        );
-    }
-    renderer.draw_text(
-        "Wallpaper",
-        &renderer.font_micro,
-        RectF::new(wp_btn.x + 21.0, wp_btn.y, wp_btn.w - 26.0, wp_btn.h),
-        if wp_active {
-            tokens.accent
-        } else {
-            tokens.text_secondary
-        },
-        TextAlign::LeftCenter,
-    )?;
-
-    // Custom hex input glass button
-    let hex_btn = RectF::new(
-        swatch_card.x + 12.0,
-        swatch_card.y + 46.0,
-        swatch_card.w - 24.0,
-        28.0,
-    );
-    state.hit_regions.push(HitRegion {
-        rect: hex_btn,
-        action: HitAction::OpenCustomHexPrompt,
-    });
-    let hex_hover = state.hover_t(HitAction::OpenCustomHexPrompt);
-    if state.hex_error || state.hex_input_active {
-        renderer.draw_glass_card(
-            hex_btn,
-            9.0,
-            tokens.nav_pill_active_top,
-            tokens.nav_pill_active_bottom,
-            if state.hex_error {
-                tokens.danger
-            } else {
-                tokens.accent_stroke
-            },
-            tokens.card_rim_bottom,
-        )?;
-    } else if hex_hover > 0.01 {
-        renderer.draw_rounded_card(
-            hex_btn,
-            9.0,
-            lerp_color(tokens.surface_sunken, tokens.card_hover_top, hex_hover * 0.5),
-            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, hex_hover)),
-        )?;
-    } else {
-        renderer.draw_sunken_field(hex_btn, 9.0, tokens)?;
-    }
-
-    let hex_label = if state.hex_input_active {
-        format!("Type hex: #{} (Enter to apply)", state.hex_buffer)
-    } else if state.config.accent_from_wallpaper {
-        if let Some(wp_c) = state.live.active_wallpaper_accent {
-            format!("Wallpaper: {} (click for custom hex)", wp_c.to_hex())
-        } else {
-            "Wallpaper Auto (click for custom hex)".to_string()
-        }
-    } else {
-        format!("Custom Hex: {} (click to edit)", state.config.accent.to_hex())
-    };
-    renderer.draw_text(
-        &hex_label,
-        &renderer.font_mono,
-        hex_btn,
-        if state.hex_error {
-            tokens.danger
-        } else {
-            tokens.text_primary
-        },
-        TextAlign::Center,
-    )?;
-
-    // Weather & Location Privacy card
-    let w_y = swatch_card.y + swatch_card.h + 8.0;
-    let w_h = (content.y + content.h - w_y).max(120.0);
-    let w_card = RectF::new(right_x, w_y, right_w, w_h);
-    renderer.draw_glass_card(
-        w_card,
-        12.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
-    let w_on = state.config.weather_enabled;
-    renderer.draw_text(
-        "Weather & Location",
-        &renderer.font_label,
-        RectF::new(w_card.x + 12.0, w_card.y + 8.0, w_card.w - 84.0, 22.0),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )?;
-    let w_tog = RectF::new(w_card.x + w_card.w - 64.0, w_card.y + 8.0, 52.0, 22.0);
-    state.hit_regions.push(HitRegion {
-        rect: w_tog,
-        action: HitAction::ToggleWeatherEnabled,
-    });
-    renderer.draw_interactive_card(
-        state,
-        w_tog,
-        7.0,
-        w_on,
-        HitAction::ToggleWeatherEnabled,
-        tokens,
-    )?;
-    renderer.draw_text(
-        if w_on { "On" } else { "Off" },
-        &renderer.font_small,
-        w_tog,
-        if w_on {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::Center,
-    )?;
-
-    let auto_on = state.config.weather_auto_location;
-    renderer.draw_text(
-        "Auto IP Location",
-        &renderer.font_small,
-        RectF::new(w_card.x + 12.0, w_card.y + 34.0, w_card.w - 84.0, 22.0),
-        if w_on {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::LeftCenter,
-    )?;
-    let auto_tog = RectF::new(w_card.x + w_card.w - 64.0, w_card.y + 34.0, 52.0, 22.0);
-    state.hit_regions.push(HitRegion {
-        rect: auto_tog,
-        action: HitAction::ToggleWeatherAutoLocation,
-    });
-    renderer.draw_interactive_card(
-        state,
-        auto_tog,
-        7.0,
-        w_on && auto_on,
-        HitAction::ToggleWeatherAutoLocation,
-        tokens,
-    )?;
-    renderer.draw_text(
-        if auto_on { "On" } else { "Off" },
-        &renderer.font_small,
-        auto_tog,
-        if w_on && auto_on {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::Center,
-    )?;
-
-    let (privacy_l1, privacy_l2) = if !w_on {
-        (
-            "Weather is off. No location or weather",
-            "requests are sent over the network.",
-        )
-    } else if auto_on {
-        (
-            "Sends your IP to ipwho.is (HTTPS) and",
-            "approximate coords to Open-Meteo (HTTPS).",
-        )
-    } else {
-        (
-            "Auto IP is off. Sends only your manual city",
-            "name to Open-Meteo Geocoding (HTTPS).",
-        )
-    };
-    renderer.draw_text(
-        privacy_l1,
-        &renderer.font_micro,
-        RectF::new(w_card.x + 12.0, w_card.y + 59.0, w_card.w - 24.0, 14.0),
-        tokens.text_secondary,
-        TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text(
-        privacy_l2,
-        &renderer.font_micro,
-        RectF::new(w_card.x + 12.0, w_card.y + 72.0, w_card.w - 24.0, 14.0),
-        tokens.text_secondary,
-        TextAlign::LeftCenter,
-    )?;
-
-    // Manual City input box (+ inline Clear button if a city is saved)
-    let has_city = !state.config.weather_city.trim().is_empty();
-    let clr_w = if has_city { 48.0 } else { 0.0 };
-    let city_box = RectF::new(
-        w_card.x + 12.0,
-        w_card.y + 90.0,
-        w_card.w - 24.0 - if has_city { clr_w + 6.0 } else { 0.0 },
-        28.0,
-    );
-    let city_hover = state.hover_t(HitAction::FocusCityInput);
-    state.hit_regions.push(HitRegion {
-        rect: city_box,
-        action: HitAction::FocusCityInput,
-    });
-    if state.city_input_active {
-        renderer.draw_glass_card(
-            city_box,
-            8.0,
-            tokens.nav_pill_active_top,
-            tokens.nav_pill_active_bottom,
-            tokens.accent_stroke,
-            tokens.card_rim_bottom,
-        )?;
-    } else if city_hover > 0.01 {
-        renderer.draw_rounded_card(
-            city_box,
-            8.0,
-            lerp_color(tokens.surface_sunken, tokens.card_hover_top, city_hover * 0.45),
-            Some(lerp_color(tokens.surface_sunken_rim, tokens.card_rim_top, city_hover)),
-        )?;
-    } else {
-        renderer.draw_sunken_field(city_box, 8.0, tokens)?;
-    }
-
-    let city_label = if state.city_input_active {
-        if state.city_buffer.is_empty() {
-            "Type city & press Enter...".to_string()
-        } else {
-            format!("{}|", state.city_buffer)
-        }
-    } else if has_city {
-        format!("City: {} (click to edit)", state.config.weather_city)
-    } else {
-        "Manual city (click to set)...".to_string()
-    };
-    renderer.draw_text(
-        &city_label,
-        &renderer.font_small,
-        RectF::new(city_box.x + 10.0, city_box.y, city_box.w - 20.0, city_box.h),
-        if state.city_input_active || has_city {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::LeftCenter,
-    )?;
-
-    if has_city {
-        let clr_btn = RectF::new(city_box.x + city_box.w + 6.0, city_box.y, clr_w, 28.0);
-        let clr_h = state.hover_t(HitAction::ClearManualCity);
-        state.hit_regions.push(HitRegion {
-            rect: clr_btn,
-            action: HitAction::ClearManualCity,
-        });
-        renderer.draw_interactive_card(
-            state,
-            clr_btn,
-            8.0,
-            false,
-            HitAction::ClearManualCity,
-            tokens,
-        )?;
-        renderer.draw_text(
-            "Clear",
-            &renderer.font_micro,
-            clr_btn,
-            lerp_color(tokens.text_secondary, tokens.danger, clr_h),
-            TextAlign::Center,
-        )?;
-    }
-
-    let w_status = if !w_on {
-        "Weather by Open-Meteo.com".to_string()
-    } else if let Some(ref err) = state.live.today.weather.error {
-        format!("{} · Open-Meteo.com", err)
-    } else {
-        "Weather data by Open-Meteo.com".to_string()
-    };
-    renderer.draw_text(
-        &w_status,
-        &renderer.font_micro,
-        RectF::new(w_card.x + 12.0, w_card.y + w_card.h - 22.0, w_card.w - 24.0, 16.0),
-        if w_on && state.live.today.weather.error.is_some() {
-            tokens.danger
-        } else {
-            tokens.text_muted
-        },
-        TextAlign::LeftCenter,
-    )?;
-
-    Ok(())
 }
 
-fn draw_update_status_button(
-    renderer: &GlassRenderer,
-    state: &AppState,
-    rect: RectF,
-    label: &str,
-    tokens: &ThemeTokens,
-) -> Result<()> {
-    renderer.draw_interactive_card(
-        state,
-        rect,
-        7.0,
-        false,
-        HitAction::CheckForUpdates,
-        tokens,
-    )?;
-    renderer.draw_text(
-        label,
-        &renderer.font_micro,
-        rect,
-        tokens.text_muted,
-        TextAlign::Center,
-    )
+struct SettingsView<'a> {
+    renderer: &'a GlassRenderer,
+    tokens: &'a ThemeTokens,
+}
+
+impl SettingsView<'_> {
+    fn navigation(
+        &self,
+        state: &mut AppState,
+        rail: RectF,
+        selected: SettingsSection,
+    ) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        r.draw_sunken_field(rail, RADIUS, t)?;
+        self.label(
+            "Settings",
+            RectF::new(rail.x + INSET, rail.y + 9.0, rail.w - 2.0 * INSET, 28.0),
+        )?;
+        for (index, (section, label)) in [
+            (SettingsSection::Appearance, "Appearance"),
+            (SettingsSection::Behavior, "Behavior"),
+            (SettingsSection::Privacy, "Privacy"),
+            (SettingsSection::Updates, "Updates"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = RectF::new(
+                rail.x + 6.0,
+                rail.y + 44.0 + index as f32 * 40.0,
+                rail.w - 12.0,
+                36.0,
+            );
+            let action = HitAction::SelectSettingsSection(section);
+            let active = section == selected;
+            state.hit_regions.push(HitRegion { rect: row, action });
+            if active || state.hover_t(action) > 0.01 || state.press_t(action) > 0.01 {
+                r.draw_interactive_card(state, row, 8.0, active, action, t)?;
+            }
+            let color = if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            };
+            let cx = row.x + 17.0;
+            let cy = row.y + row.h * 0.5;
+            match section {
+                SettingsSection::Appearance => draw_gear_icon(r, cx, cy, 6.0, color)?,
+                SettingsSection::Behavior => icons::draw_eye(r, cx, cy, color, false)?,
+                SettingsSection::Privacy => icons::draw_lock(r, cx, cy, color)?,
+                SettingsSection::Updates => icons::draw_restart(r, cx, cy, color)?,
+            }
+            r.draw_text(
+                label,
+                &r.font_label,
+                RectF::new(row.x + 32.0, row.y, row.w - 49.0, row.h),
+                color,
+                TextAlign::LeftCenter,
+            )?;
+            if section == SettingsSection::Updates
+                && matches!(state.update_status, UpdateStatus::Available(_))
+            {
+                self.disc(row.x + row.w - 11.0, cy, 3.5, t.text_primary, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn appearance(&self, state: &mut AppState, page: RectF) -> Result<()> {
+        let group_w = (page.w - GAP) * 0.5;
+        let theme_x = page.x + group_w + GAP;
+        self.label("Posture", RectF::new(page.x, page.y, group_w, 20.0))?;
+        self.label("Theme", RectF::new(theme_x, page.y, group_w, 20.0))?;
+
+        let choice_w = (group_w - 10.0) * 0.5;
+        let y = page.y + 25.0;
+        let first = RectF::new(page.x + 3.0, y + 3.0, choice_w, 83.0);
+        let stride = (choice_w + 4.0, 0.0);
+        let postures = [Posture::Notch, Posture::FloatingPill];
+        let slots = self.selection_group(
+            state,
+            SettingsChoice::Posture,
+            first,
+            stride,
+            postures.map(HitAction::SetPosture),
+        )?;
+        for (index, (posture, slot)) in postures.into_iter().zip(slots).enumerate() {
+            let color = self.selection_text(state, SettingsChoice::Posture, index);
+            self.appearance_label(slot, posture.label(), color)?;
+            let screen = RectF::new(slot.x + (slot.w - 62.0) * 0.5, slot.y + 11.0, 62.0, 42.0);
+            let r = self.renderer;
+            let t = self.tokens;
+            r.draw_sunken_field(screen, 6.0, t)?;
+            let top = screen.y + if posture == Posture::Notch { 0.0 } else { 6.0 };
+            let radius = if posture == Posture::Notch { 2.5 } else { 5.0 };
+            let body = RectF::new(screen.x + 12.0, top, 38.0, 10.0);
+            r.draw_rounded_card(body, radius, t.text_secondary, None)?;
+            r.draw_rounded_card(
+                RectF::new(body.x + 14.0, body.y + 4.0, 10.0, 2.0),
+                1.0,
+                t.surface_sunken,
+                None,
+            )?;
+        }
+
+        let modes = [AppearanceMode::LiquidGlass, AppearanceMode::OledBlack];
+        let slots = self.selection_group(
+            state,
+            SettingsChoice::Theme,
+            first.offset(theme_x - page.x, 0.0),
+            stride,
+            modes.map(HitAction::SetAppearanceMode),
+        )?;
+        for (index, (mode, slot)) in modes.into_iter().zip(slots).enumerate() {
+            let color = self.selection_text(state, SettingsChoice::Theme, index);
+            self.appearance_label(slot, mode.label(), color)?;
+            let sample = RectF::new(slot.x + (slot.w - 62.0) * 0.5, slot.y + 11.0, 62.0, 42.0);
+            self.theme_preview(sample, mode, state.config.glass_frost)?;
+        }
+
+        let mut next_y = y + 89.0 + GAP;
+        if state.config.appearance_mode == AppearanceMode::LiquidGlass {
+            self.frost(state, RectF::new(page.x, next_y, page.w, 60.0))?;
+            next_y += 60.0 + GAP;
+        }
+        self.accent(state, RectF::new(page.x, next_y, page.w, 154.0))
+    }
+
+    fn appearance_label(&self, slot: RectF, label: &str, color: D2D1_COLOR_F) -> Result<()> {
+        self.renderer.draw_text(
+            label,
+            &self.renderer.font_label,
+            RectF::new(slot.x + 4.0, slot.y + 55.0, slot.w - 8.0, 23.0),
+            color,
+            TextAlign::Center,
+        )
+    }
+
+    fn theme_preview(&self, rect: RectF, mode: AppearanceMode, frost: f32) -> Result<()> {
+        let r = self.renderer;
+        let border = rgba(168, 181, 201, 0.55);
+        if mode == AppearanceMode::LiquidGlass {
+            r.draw_glass_card(
+                rect,
+                6.0,
+                rgba(81, 107, 126, 1.0),
+                rgba(30, 37, 54, 1.0),
+                border,
+                rgba(141, 168, 190, 0.42),
+            )?;
+            let inset = RectF::new(rect.x + 9.0, rect.y + 8.0, rect.w - 18.0, rect.h - 16.0);
+            r.draw_glass_card(
+                inset,
+                4.0,
+                rgba(31, 44, 57, 0.35 + frost * 0.55),
+                rgba(12, 18, 30, 0.62 + frost * 0.35),
+                border,
+                rgba(82, 104, 130, 0.55),
+            )?;
+        } else {
+            r.draw_rounded_card(
+                rect,
+                6.0,
+                rgba(0, 0, 0, 1.0),
+                Some(rgba(138, 147, 164, 0.38)),
+            )?;
+        }
+        r.draw_rounded_card(
+            RectF::new(rect.x + 20.0, rect.y + 15.0, 22.0, 2.0),
+            1.0,
+            rgba(242, 244, 250, 0.85),
+            None,
+        )?;
+        r.draw_rounded_card(
+            RectF::new(rect.x + 20.0, rect.y + 22.0, 15.0, 2.0),
+            1.0,
+            rgba(186, 199, 221, 0.64),
+            None,
+        )
+    }
+
+    fn frost(&self, state: &mut AppState, panel: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        self.panel(panel)?;
+        self.label(
+            "Glass Frost",
+            RectF::new(panel.x + INSET, panel.y + 9.0, 152.0, 20.0),
+        )?;
+        self.detail(
+            "Backdrop opacity",
+            RectF::new(panel.x + INSET, panel.y + 30.0, 152.0, 19.0),
+        )?;
+
+        let frost = state.config.glass_frost.clamp(0.0, 1.0);
+        let value = format!("{:.0}%", frost * 100.0);
+        let end = panel.x + panel.w - INSET;
+        r.draw_text(
+            &value,
+            &r.font_mono,
+            RectF::new(end - 44.0, panel.y, 44.0, panel.h),
+            t.text_primary,
+            TextAlign::RightCenter,
+        )?;
+        let track_x = panel.x + 164.0;
+        let track = RectF::new(track_x, panel.y + 27.0, end - 60.0 - track_x, 6.0);
+        let action = HitAction::FrostSlider;
+        state.frost_slider_rect = Some(track);
+        state.hit_regions.push(HitRegion {
+            rect: RectF::new(track.x - 8.0, track.y - 12.0, track.w + 16.0, 30.0),
+            action,
+        });
+        r.draw_sunken_field(track, 3.0, t)?;
+        let fill = track.w * frost;
+        if fill > 0.0 {
+            r.draw_rounded_card(
+                RectF::new(track.x, track.y, fill, track.h),
+                3.0,
+                t.accent,
+                None,
+            )?;
+        }
+        let emphasis = if state.active_drag == Some(ActiveDrag::Frost) {
+            1.0
+        } else {
+            state.hover_t(action)
+        };
+        self.disc(
+            track.x + fill,
+            track.y + 3.0,
+            6.0 + emphasis * 1.5,
+            t.text_primary,
+            None,
+        )
+    }
+
+    fn accent(&self, state: &mut AppState, panel: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        self.panel(panel)?;
+        let x = panel.x + INSET;
+        let w = panel.w - 2.0 * INSET;
+        self.label("Accent color", RectF::new(x, panel.y + 8.0, 112.0, 23.0))?;
+        let (mut source, mut color) = if state.config.accent_from_wallpaper {
+            let label = if state.live.active_wallpaper_accent.is_some() {
+                "Wallpaper"
+            } else {
+                "Wallpaper unavailable"
+            };
+            (label, state.default_accent_rgb())
+        } else {
+            let name = ACCENT_PRESETS
+                .iter()
+                .find(|(_, color)| *color == state.config.accent)
+                .map_or("Custom", |(name, _)| *name);
+            (name, state.config.accent)
+        };
+        for (index, &(name, preset)) in ACCENT_PRESETS.iter().enumerate() {
+            let hit = RectF::new(x + index as f32 * 35.0, panel.y + 34.0, 32.0, 34.0);
+            let action = HitAction::SelectAccent(preset);
+            let selected = !state.config.accent_from_wallpaper && state.config.accent == preset;
+            let hovered = state.hover_action == Some(action);
+            state.hit_regions.push(HitRegion { rect: hit, action });
+            if hovered {
+                (source, color) = (name, preset);
+            }
+            let ring = if selected || hovered {
+                Some(t.text_primary)
+            } else {
+                None
+            };
+            self.disc(
+                hit.x + 16.0,
+                hit.y + 17.0,
+                10.0,
+                rgb_with_alpha(preset, 1.0),
+                ring,
+            )?;
+        }
+        r.draw_text(
+            &format!("{}  ·  {}", source, color.to_hex()),
+            &r.font_small,
+            RectF::new(x + 115.0, panel.y + 8.0, w - 115.0, 23.0),
+            t.text_secondary,
+            TextAlign::RightCenter,
+        )?;
+
+        let wallpaper = RectF::new(x + w - 128.0, panel.y + 34.0, 128.0, 34.0);
+        let wallpaper_on = state.config.accent_from_wallpaper;
+        self.control(
+            state,
+            wallpaper,
+            HitAction::UseWallpaperAccent,
+            wallpaper_on,
+        )?;
+        let dot = state
+            .live
+            .active_wallpaper_accent
+            .unwrap_or(state.config.accent);
+        self.disc(
+            wallpaper.x + 16.0,
+            wallpaper.y + 17.0,
+            4.5,
+            rgb_with_alpha(dot, 1.0),
+            Some(t.card_rim_top),
+        )?;
+        self.label(
+            "Wallpaper",
+            RectF::new(wallpaper.x + 29.0, wallpaper.y, 75.0, wallpaper.h),
+        )?;
+        if wallpaper_on {
+            icons::draw_check(
+                r,
+                wallpaper.x + wallpaper.w - 13.0,
+                wallpaper.y + 17.0,
+                0.85,
+                t.text_primary,
+            )?;
+        }
+
+        let editing = state.hex_input_active;
+        let hex = if editing {
+            format!("#{}|", state.hex_buffer)
+        } else {
+            state.default_accent_rgb().to_hex()
+        };
+        let field = RectF::new(x + w - 138.0, panel.y + 77.0, 138.0, 32.0);
+        self.field(
+            state,
+            field,
+            HitAction::OpenCustomHexPrompt,
+            editing,
+            editing && state.hex_error,
+        )?;
+        r.draw_text(&hex, &r.font_mono, field, t.text_primary, TextAlign::Center)?;
+        self.label("Custom hex", RectF::new(x, field.y, 114.0, field.h))?;
+        if editing {
+            let (hint, color) = if state.hex_error {
+                ("Enter six hexadecimal digits.", t.danger)
+            } else {
+                ("Enter to apply  ·  Esc to cancel", t.text_secondary)
+            };
+            r.draw_text(
+                hint,
+                &r.font_small,
+                RectF::new(x, panel.y + 118.0, w, 20.0),
+                color,
+                TextAlign::LeftCenter,
+            )
+        } else {
+            let hint = if state.live.media.active && state.media_avg_accent.is_some() {
+                "Album art is supplying the current accent. This choice applies when media closes."
+            } else {
+                "Album art takes priority while a media session is active."
+            };
+            self.detail(hint, RectF::new(x, panel.y + 118.0, w, 20.0))
+        }
+    }
+
+    fn behavior(&self, state: &mut AppState, page: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        let visibility = RectF::new(page.x, page.y, page.w, 238.0);
+        self.panel(visibility)?;
+        let x = page.x + INSET;
+        let w = page.w - 2.0 * INSET;
+        self.label("Visibility", RectF::new(x, page.y + 8.0, w, 23.0))?;
+        let options = [
+            (
+                VisibilityMode::SmartFullscreenHide,
+                "Smart hide",
+                "Hides over fullscreen or maximized apps. Move to the top edge to peek.",
+            ),
+            (
+                VisibilityMode::AlwaysVisible,
+                "Always visible",
+                "Keeps Kaze visible, even over fullscreen apps.",
+            ),
+            (
+                VisibilityMode::AutoHideTopHover,
+                "Auto-hide",
+                "Shows Kaze when you move your cursor to the top edge.",
+            ),
+        ];
+        let slots = self.selection_group(
+            state,
+            SettingsChoice::Visibility,
+            RectF::new(x + 3.0, page.y + 38.0, w - 6.0, 46.0),
+            (0.0, 52.0),
+            options.map(|(mode, _, _)| HitAction::SetVisibility(mode)),
+        )?;
+        for (index, ((_, label, detail), row)) in options.into_iter().zip(slots).enumerate() {
+            r.draw_text(
+                label,
+                &r.font_label,
+                RectF::new(row.x + 12.0, row.y + 3.0, row.w - 24.0, 20.0),
+                self.selection_text(state, SettingsChoice::Visibility, index),
+                TextAlign::LeftCenter,
+            )?;
+            self.detail(
+                detail,
+                RectF::new(row.x + 12.0, row.y + 22.0, row.w - 24.0, 19.0),
+            )?;
+        }
+        self.label(
+            "Fullscreen detector",
+            RectF::new(x, page.y + 198.0, 150.0, 26.0),
+        )?;
+        let detection = if state.fullscreen_active {
+            "Fullscreen or maximized app"
+        } else {
+            "Desktop or windowed app"
+        };
+        r.draw_text(
+            detection,
+            &r.font_small,
+            RectF::new(x + 155.0, page.y + 198.0, w - 155.0, 26.0),
+            t.text_secondary,
+            TextAlign::RightCenter,
+        )?;
+
+        let startup = RectF::new(page.x, page.y + visibility.h + GAP, page.w, 80.0);
+        self.panel(startup)?;
+        let row = RectF::new(x, startup.y + 10.0, w, 58.0);
+        let enabled = state.config.launch_on_startup;
+        self.toggle(
+            state,
+            row,
+            HitAction::ToggleLaunchOnStartup,
+            "Launch on Windows startup",
+            Some("Opens Kaze when you sign in."),
+            enabled,
+        )
+    }
+
+    fn privacy(&self, state: &mut AppState, page: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        let x = page.x + INSET;
+        let w = page.w - 2.0 * INSET;
+        let weather = RectF::new(page.x, page.y, page.w, 216.0);
+        self.panel(weather)?;
+        let weather_on = state.config.weather_enabled;
+        let auto_on = state.config.weather_auto_location;
+        self.toggle(
+            state,
+            RectF::new(x, page.y + 6.0, w, 35.0),
+            HitAction::ToggleWeatherEnabled,
+            "Weather and location",
+            None,
+            weather_on,
+        )?;
+        self.toggle(
+            state,
+            RectF::new(x, page.y + 44.0, w, 35.0),
+            HitAction::ToggleWeatherAutoLocation,
+            "Automatic location by IP",
+            None,
+            auto_on,
+        )?;
+
+        self.label("Manual city", RectF::new(x, page.y + 88.0, 105.0, 34.0))?;
+        let editing = state.city_input_active;
+        let has_city = !state.config.weather_city.trim().is_empty();
+        let clear_space = if has_city { 66.0 } else { 0.0 };
+        let field = RectF::new(x + 108.0, page.y + 88.0, w - 108.0 - clear_space, 34.0);
+        self.field(state, field, HitAction::FocusCityInput, editing, false)?;
+        let city = if editing {
+            format!("{}|", state.city_buffer)
+        } else if has_city {
+            state.config.weather_city.clone()
+        } else {
+            "Set city".into()
+        };
+        let text_rect = RectF::new(field.x + 10.0, field.y, field.w - 20.0, field.h);
+        let align = if editing && r.measure_text_width(&city, &r.font_label) > text_rect.w {
+            TextAlign::RightCenter
+        } else {
+            TextAlign::LeftCenter
+        };
+        r.draw_text(
+            &city,
+            &r.font_label,
+            text_rect,
+            if editing || has_city {
+                t.text_primary
+            } else {
+                t.text_secondary
+            },
+            align,
+        )?;
+        if has_city {
+            let clear = RectF::new(x + w - 58.0, field.y, 58.0, field.h);
+            self.button(state, clear, HitAction::ClearManualCity, "Clear", false)?;
+        }
+
+        let sharing = if editing {
+            "Enter to save and use the city  ·  Esc to cancel"
+        } else if !weather_on {
+            "Weather is off. Kaze sends no weather or location requests."
+        } else if auto_on {
+            "ipwho.is receives your IP address. Open-Meteo receives your approximate coordinates."
+        } else if has_city {
+            "Open-Meteo receives the city name you enter and its coordinates for your forecast."
+        } else {
+            "Set a city to share its name with Open-Meteo for your forecast."
+        };
+        r.draw_text_wrapped(
+            sharing,
+            &r.font_body,
+            RectF::new(x, page.y + 134.0, w, 37.0),
+            t.text_secondary,
+        )?;
+        r.draw_text(
+            "Weather data by Open-Meteo.com",
+            &r.font_small,
+            RectF::new(x, page.y + 190.0, 185.0, 20.0),
+            t.text_secondary,
+            TextAlign::LeftTop,
+        )?;
+        if weather_on {
+            if let Some(error) = &state.live.today.weather.error {
+                r.draw_text_wrapped(
+                    error,
+                    &r.font_small,
+                    RectF::new(x + 188.0, page.y + 173.0, w - 188.0, 34.0),
+                    t.danger,
+                )?;
+            }
+        }
+
+        let clipboard = RectF::new(page.x, page.y + weather.h + GAP, page.w, 125.0);
+        self.panel(clipboard)?;
+        let clipboard_on = state.config.clipboard_enabled;
+        self.toggle(
+            state,
+            RectF::new(x, clipboard.y + 6.0, w, 35.0),
+            HitAction::ToggleClipboardEnabled,
+            "Clipboard history",
+            None,
+            clipboard_on,
+        )?;
+        self.detail(
+            "Copied text and images are stored locally in %APPDATA%\\Kaze\\clipboard.",
+            RectF::new(x, clipboard.y + 43.0, w, 21.0),
+        )?;
+        let count = state.live.clipboard.len();
+        let saved = if count == 1 {
+            "1 item saved".into()
+        } else {
+            format!("{count} items saved")
+        };
+        self.detail(&saved, RectF::new(x, clipboard.y + 78.0, w - 150.0, 34.0))?;
+        let clear = RectF::new(x + w - 146.0, clipboard.y + 78.0, 146.0, 34.0);
+        self.button(
+            state,
+            clear,
+            HitAction::ClearUnpinnedClips,
+            "Clear unpinned history",
+            false,
+        )
+    }
+
+    fn updates(&self, state: &mut AppState, page: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        let x = page.x + INSET;
+        let w = page.w - 2.0 * INSET;
+        self.panel(RectF::new(page.x, page.y, page.w, 56.0))?;
+        self.label("Installed version", RectF::new(x, page.y, 160.0, 56.0))?;
+        r.draw_text(
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            &r.font_mono,
+            RectF::new(x + w - 104.0, page.y, 104.0, 56.0),
+            t.text_primary,
+            TextAlign::RightCenter,
+        )?;
+
+        let y = page.y + 56.0 + GAP;
+        self.panel(RectF::new(page.x, y, page.w, 173.0))?;
+        let (title, message, color) = match &state.update_status {
+            UpdateStatus::Idle => (
+                "Software updates".into(),
+                "Kaze also checks for updates automatically.".into(),
+                t.text_secondary,
+            ),
+            UpdateStatus::Checking => (
+                "Checking for updates…".into(),
+                "Looking for the latest release.".into(),
+                t.text_secondary,
+            ),
+            UpdateStatus::UpToDate => {
+                ("Kaze is up to date".into(), String::new(), t.text_secondary)
+            }
+            UpdateStatus::Available(candidate) => (
+                format!("v{} is available", candidate.version),
+                "Install the update now or come back to it later.".into(),
+                t.text_secondary,
+            ),
+            UpdateStatus::Installing => (
+                "Installing update…".into(),
+                "Kaze will close when the installer starts.".into(),
+                t.text_secondary,
+            ),
+            UpdateStatus::Failed(error) => ("Update failed".into(), error.clone(), t.danger),
+        };
+        r.draw_text(
+            &title,
+            &r.font_title,
+            RectF::new(x, y + 11.0, w, 25.0),
+            t.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        r.draw_text_wrapped(
+            &message,
+            &r.font_body,
+            RectF::new(x, y + 42.0, w, 69.0),
+            color,
+        )?;
+        match state.update_status {
+            UpdateStatus::Available(_) => {
+                let install = RectF::new(x, y + 123.0, 100.0, 35.0);
+                let later = RectF::new(x + 110.0, install.y, 78.0, install.h);
+                self.button(state, install, HitAction::InstallUpdate, "Install", true)?;
+                self.button(state, later, HitAction::DismissUpdate, "Later", false)?;
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Failed(_) => {
+                let label = if matches!(state.update_status, UpdateStatus::Failed(_)) {
+                    "Try again"
+                } else {
+                    "Check for updates"
+                };
+                self.button(
+                    state,
+                    RectF::new(x, y + 123.0, 146.0, 35.0),
+                    HitAction::CheckForUpdates,
+                    label,
+                    true,
+                )?;
+            }
+            UpdateStatus::Checking | UpdateStatus::Installing => {}
+        }
+        Ok(())
+    }
+
+    fn label(&self, text: &str, rect: RectF) -> Result<()> {
+        self.renderer.draw_text(
+            text,
+            &self.renderer.font_label,
+            rect,
+            self.tokens.text_primary,
+            TextAlign::LeftCenter,
+        )
+    }
+
+    fn detail(&self, text: &str, rect: RectF) -> Result<()> {
+        self.renderer.draw_text(
+            text,
+            &self.renderer.font_body,
+            rect,
+            self.tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )
+    }
+
+    fn panel(&self, rect: RectF) -> Result<()> {
+        let t = self.tokens;
+        self.renderer.draw_glass_card(
+            rect,
+            RADIUS,
+            t.card_top,
+            t.card_bottom,
+            t.card_rim_top,
+            t.card_rim_bottom,
+        )
+    }
+
+    fn selection_group<const N: usize>(
+        &self,
+        state: &mut AppState,
+        choice: SettingsChoice,
+        first: RectF,
+        stride: (f32, f32),
+        actions: [HitAction; N],
+    ) -> Result<[RectF; N]> {
+        let r = self.renderer;
+        let t = self.tokens;
+        let (dx, dy) = stride;
+        let last = (N - 1) as f32;
+        let track = RectF::new(
+            first.x - 3.0,
+            first.y - 3.0,
+            first.w + dx * last + 6.0,
+            first.h + dy * last + 6.0,
+        );
+        r.draw_sunken_field(track, RADIUS, t)?;
+
+        let slots = std::array::from_fn(|index| first.offset(dx * index as f32, dy * index as f32));
+        let selected = choice.target(&state.config) as usize;
+        for (index, (slot, action)) in slots.into_iter().zip(actions).enumerate() {
+            state.hit_regions.push(HitRegion { rect: slot, action });
+            let hover = state.hover_t(action).max(state.press_t(action));
+            if index != selected && hover > 0.01 {
+                let mut fill = t.nav_pill_hover;
+                fill.a *= hover;
+                r.draw_rounded_card(slot, 8.0, fill, None)?;
+            }
+        }
+        let position = state.settings_choice_position(choice).clamp(0.0, last);
+        r.draw_selection_pill(first.offset(dx * position, dy * position), t)?;
+        Ok(slots)
+    }
+
+    fn selection_text(
+        &self,
+        state: &AppState,
+        choice: SettingsChoice,
+        index: usize,
+    ) -> D2D1_COLOR_F {
+        let proximity = 1.0 - (state.settings_choice_position(choice) - index as f32).abs();
+        lerp_color(
+            self.tokens.text_secondary,
+            self.tokens.text_primary,
+            proximity.clamp(0.0, 1.0),
+        )
+    }
+
+    fn control(
+        &self,
+        state: &mut AppState,
+        rect: RectF,
+        action: HitAction,
+        selected: bool,
+    ) -> Result<()> {
+        state.hit_regions.push(HitRegion { rect, action });
+        self.renderer
+            .draw_interactive_card(state, rect, 8.0, selected, action, self.tokens)
+    }
+
+    fn button(
+        &self,
+        state: &mut AppState,
+        rect: RectF,
+        action: HitAction,
+        label: &str,
+        primary: bool,
+    ) -> Result<()> {
+        self.control(state, rect, action, primary)?;
+        let mut color = self.tokens.text_primary;
+        if action == HitAction::ClearUnpinnedClips {
+            color = lerp_color(color, self.tokens.danger, state.hover_t(action));
+        }
+        self.renderer.draw_text(
+            label,
+            &self.renderer.font_label,
+            rect,
+            color,
+            TextAlign::Center,
+        )
+    }
+
+    fn field(
+        &self,
+        state: &mut AppState,
+        rect: RectF,
+        action: HitAction,
+        focused: bool,
+        invalid: bool,
+    ) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        state.hit_regions.push(HitRegion { rect, action });
+        let hover = state.hover_t(action);
+        if focused || hover > 0.01 {
+            let rim = if invalid {
+                t.danger
+            } else if focused {
+                t.text_secondary
+            } else {
+                t.card_rim_top
+            };
+            r.draw_rounded_card(
+                rect,
+                8.0,
+                lerp_color(t.surface_sunken, t.card_hover_top, hover * 0.4),
+                Some(rim),
+            )
+        } else {
+            r.draw_sunken_field(rect, 8.0, t)
+        }
+    }
+
+    fn toggle(
+        &self,
+        state: &mut AppState,
+        row: RectF,
+        action: HitAction,
+        label: &str,
+        detail: Option<&str>,
+        enabled: bool,
+    ) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        state.hit_regions.push(HitRegion { rect: row, action });
+        let hover = state.hover_t(action);
+        let press = state.press_t(action);
+        if hover > 0.01 || press > 0.01 {
+            let mut fill = t.card_hover_top;
+            fill.a *= hover.max(press) * 0.65;
+            r.draw_rounded_card(
+                RectF::new(row.x - 5.0, row.y, row.w + 5.0, row.h),
+                8.0,
+                fill,
+                None,
+            )?;
+        }
+        let label_rect = RectF::new(row.x, row.y, row.w - 94.0, row.h);
+        if let Some(detail) = detail {
+            self.label(
+                label,
+                RectF::new(label_rect.x, row.y + 6.0, label_rect.w, 22.0),
+            )?;
+            self.detail(
+                detail,
+                RectF::new(label_rect.x, row.y + 30.0, label_rect.w, 20.0),
+            )?;
+        } else {
+            self.label(label, label_rect)?;
+        }
+        let track = RectF::new(
+            row.x + row.w - 38.0,
+            row.y + (row.h - 20.0) * 0.5,
+            38.0,
+            20.0,
+        );
+        let fill = if enabled {
+            t.accent_soft_top
+        } else {
+            t.surface_sunken
+        };
+        let rim = if enabled {
+            t.text_secondary
+        } else {
+            t.surface_sunken_rim
+        };
+        r.draw_rounded_card(track, 10.0, fill, Some(rim))?;
+        let thumb = if enabled { 28.0 } else { 10.0 };
+        self.disc(track.x + thumb, track.y + 10.0, 6.0, t.text_primary, None)?;
+        r.draw_text(
+            if enabled { "On" } else { "Off" },
+            &r.font_small,
+            RectF::new(track.x - 46.0, row.y, 37.0, row.h),
+            t.text_secondary,
+            TextAlign::RightCenter,
+        )
+    }
+
+    fn disc(
+        &self,
+        x: f32,
+        y: f32,
+        radius: f32,
+        fill: D2D1_COLOR_F,
+        outline: Option<D2D1_COLOR_F>,
+    ) -> Result<()> {
+        let r = self.renderer;
+        let ellipse = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x, y },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            r.rt.FillEllipse(&ellipse, &r.solid_brush(fill)?);
+            if let Some(color) = outline {
+                let ring = D2D1_ELLIPSE {
+                    radiusX: radius + 2.0,
+                    radiusY: radius + 2.0,
+                    ..ellipse
+                };
+                r.rt.DrawEllipse(&ring, &r.solid_brush(color)?, 1.4, None);
+            }
+        }
+        Ok(())
+    }
 }

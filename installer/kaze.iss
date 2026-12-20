@@ -1,12 +1,15 @@
 #define MyAppName "Kaze"
 #ifndef MyAppVersion
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #endif
 #ifndef MyAppTag
-#define MyAppTag MyAppVersion
+#define MyAppTag "v" + MyAppVersion
 #endif
 #define MyAppPublisher "Kaze"
 #define MyAppExeName "kaze.exe"
+#ifndef MyAppExePath
+#define MyAppExePath "..\target\release\kaze.exe"
+#endif
 
 [Setup]
 AppId={{8D4F6A2E-5C31-4B89-9E71-2A7E1C4B9F03}
@@ -41,7 +44,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startup"; Description: "Launch Kaze automatically when Windows starts"; GroupDescription: "Startup:"; Flags: checkedonce
 
 [Files]
-Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyAppExePath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{app}\athena.exe"

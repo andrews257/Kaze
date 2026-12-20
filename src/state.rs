@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LYRICS_HOLD_DURATION: Duration = Duration::from_secs(12);
+const SELECTION_STIFFNESS: f32 = 480.0;
+const SELECTION_DAMPING: f32 = 40.0;
+const SETTINGS_SELECTION_EPSILON: f32 = 0.0015;
 
 /// Damped harmonic spring for natural, smooth UI motion across any refresh rate.
 #[derive(Debug, Clone, Copy)]
@@ -234,11 +237,57 @@ impl RectF {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Behavior,
+    Privacy,
+    Updates,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SettingsChoice {
+    Posture,
+    Theme,
+    Visibility,
+}
+
+impl SettingsChoice {
+    const ALL: [Self; 3] = [Self::Posture, Self::Theme, Self::Visibility];
+
+    fn section(self) -> SettingsSection {
+        match self {
+            Self::Posture | Self::Theme => SettingsSection::Appearance,
+            Self::Visibility => SettingsSection::Behavior,
+        }
+    }
+
+    pub fn target(self, config: &AppConfig) -> f32 {
+        match self {
+            Self::Posture => match config.posture {
+                Posture::Notch => 0.0,
+                Posture::FloatingPill => 1.0,
+            },
+            Self::Theme => match config.appearance_mode {
+                AppearanceMode::LiquidGlass => 0.0,
+                AppearanceMode::OledBlack => 1.0,
+            },
+            Self::Visibility => match config.visibility_mode {
+                VisibilityMode::SmartFullscreenHide => 0.0,
+                VisibilityMode::AlwaysVisible => 1.0,
+                VisibilityMode::AutoHideTopHover => 2.0,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitAction {
     ExpandPill,
     SelectTab(TabId),
     ToggleSettings,
+    SelectSettingsSection(SettingsSection),
     CheckForUpdates,
     InstallUpdate,
     DismissUpdate,
@@ -373,6 +422,8 @@ pub struct AppState {
     pub expanded: bool,
     pub active_tab: TabId,
     pub settings_open: bool,
+    pub settings_section: SettingsSection,
+    settings_choice_springs: [Spring; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
 
     // Live hardware/media state synced from background SystemWorker
@@ -534,7 +585,7 @@ pub struct AppState {
 
 #[derive(Clone, Copy, Debug)]
 pub enum PanelView {
-    Settings,
+    Settings(SettingsSection),
     Lyrics(LyricsLayout),
     Tab(TabId),
 }
@@ -551,11 +602,15 @@ impl AppState {
         } else {
             0.0
         };
+        let settings_choice_springs =
+            SettingsChoice::ALL.map(|choice| Spring::new(choice.target(&config)));
         Self {
             config,
             expanded: false,
             active_tab: TabId::Controls,
             settings_open: false,
+            settings_section: SettingsSection::Appearance,
+            settings_choice_springs,
             update_status: UpdateStatus::Idle,
             live: LiveSnapshot::default(),
             controls_view: ControlsSubView::Main,
@@ -1088,8 +1143,11 @@ impl AppState {
         let auto_lyrics = !settings
             && !self.shelf_drag_hover
             && self.is_lyrics_sticky();
-        if settings && self.expanded && !self.settings_open {
-            self.begin_view_change();
+        if settings && !self.settings_open {
+            if self.expanded {
+                self.begin_view_change();
+            }
+            self.select_settings_section(SettingsSection::Appearance);
         }
         self.expanded = true;
         self.settings_open = settings;
@@ -1143,12 +1201,41 @@ impl AppState {
 
     pub fn panel_view(&self) -> PanelView {
         if self.settings_open {
-            PanelView::Settings
+            PanelView::Settings(self.settings_section)
         } else if self.active_tab == TabId::Lyrics {
             PanelView::Lyrics(self.config.lyrics_layout)
         } else {
             PanelView::Tab(self.active_tab)
         }
+    }
+
+    pub fn select_settings_section(&mut self, section: SettingsSection) {
+        if self.settings_section != section {
+            for choice in SettingsChoice::ALL
+                .into_iter()
+                .filter(|choice| choice.section() == section)
+            {
+                self.settings_choice_springs[choice as usize].set(choice.target(&self.config));
+            }
+            self.hit_regions.clear();
+            self.frost_slider_rect = None;
+            self.update_hover(None);
+        }
+        self.settings_section = section;
+        self.hex_input_active = false;
+        self.hex_error = false;
+        self.city_input_active = false;
+        self.dirty = true;
+    }
+
+    pub fn settings_choice_position(&self, choice: SettingsChoice) -> f32 {
+        self.settings_choice_springs[choice as usize].value
+    }
+
+    fn settings_choice_visible(&self, choice: SettingsChoice) -> bool {
+        let section = choice.section();
+        (self.settings_open && self.settings_section == section)
+            || matches!(self.previous_view, Some(PanelView::Settings(previous)) if previous == section)
     }
 
     pub fn begin_view_change(&mut self) {
@@ -1284,6 +1371,11 @@ impl AppState {
             && self.tab_pill_target.map_or(false, |(tx, tw)| {
                 self.tab_pill_x.is_moving(tx, 0.25) || self.tab_pill_w.is_moving(tw, 0.25)
             });
+        let settings_choice_moving = SettingsChoice::ALL.into_iter().any(|choice| {
+            self.settings_choice_visible(choice)
+                && self.settings_choice_springs[choice as usize]
+                    .is_moving(choice.target(&self.config), SETTINGS_SELECTION_EPSILON)
+        });
 
         let target_acc = self.target_accent_rgb();
         let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
@@ -1314,6 +1406,7 @@ impl AppState {
             || lyric_scrolling
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
+            || settings_choice_moving
             || hover_moving
             || self.press_anim.is_some()
             || accent_moving
@@ -1469,8 +1562,29 @@ impl AppState {
         }
         if self.tab_pill_init {
             if let Some((px, pw)) = self.tab_pill_target {
-                any_moved |= self.tab_pill_x.step(px, dt, 480.0, 40.0, 0.25);
-                any_moved |= self.tab_pill_w.step(pw, dt, 480.0, 40.0, 0.25);
+                any_moved |= self
+                    .tab_pill_x
+                    .step(px, dt, SELECTION_STIFFNESS, SELECTION_DAMPING, 0.25);
+                any_moved |= self
+                    .tab_pill_w
+                    .step(pw, dt, SELECTION_STIFFNESS, SELECTION_DAMPING, 0.25);
+            }
+        }
+        for choice in SettingsChoice::ALL {
+            let target = choice.target(&self.config);
+            let visible = self.settings_choice_visible(choice);
+            let spring = &mut self.settings_choice_springs[choice as usize];
+            if visible && spring.is_moving(target, SETTINGS_SELECTION_EPSILON) {
+                spring.step(
+                    target,
+                    dt,
+                    SELECTION_STIFFNESS,
+                    SELECTION_DAMPING,
+                    SETTINGS_SELECTION_EPSILON,
+                );
+                any_moved = true;
+            } else {
+                spring.set(target);
             }
         }
 
@@ -1784,18 +1898,107 @@ mod tests {
 
     #[test]
     fn settings_remain_visible_until_collapse_finishes() {
+        use super::{PanelView, SettingsSection};
+
         let mut state = with_captions();
         state.begin_expansion(false);
-        for _ in 0..60 { advance(&mut state, 60); }
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
         state.begin_expansion(true);
         assert_eq!(state.previous_size, (840.0, 496.0));
-        for _ in 0..60 { advance(&mut state, 60); }
+        state.select_settings_section(SettingsSection::Privacy);
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
         state.begin_collapse();
         advance(&mut state, 60);
-        assert!(state.settings_open);
-        for _ in 0..60 { advance(&mut state, 60); }
+        assert!(matches!(
+            state.panel_view(),
+            PanelView::Settings(SettingsSection::Privacy)
+        ));
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
         assert!(!state.settings_open);
         assert!(state.previous_view.is_none());
+        state.begin_expansion(true);
+        assert!(matches!(
+            state.panel_view(),
+            PanelView::Settings(SettingsSection::Appearance)
+        ));
+    }
+
+    #[test]
+    fn switching_settings_sections_clears_old_hit_targets_and_text_focus() {
+        use super::{HitAction, HitRegion, RectF, SettingsSection};
+
+        let mut state = AppState::new(AppConfig::default());
+        state.begin_expansion(true);
+        state.hex_input_active = true;
+        state.hex_error = true;
+        let track = RectF::new(50.0, 20.0, 200.0, 6.0);
+        state.frost_slider_rect = Some(track);
+        state.hit_regions.push(HitRegion {
+            rect: track,
+            action: HitAction::FrostSlider,
+        });
+        state.update_hover(Some((60.0, 23.0)));
+
+        state.select_settings_section(SettingsSection::Privacy);
+        assert!(!state.hex_input_active && !state.hex_error);
+        assert!(state.frost_slider_rect.is_none());
+        assert!(state.hit_regions.is_empty());
+        assert!(state.hover_action.is_none());
+
+        state.city_input_active = true;
+        state.select_settings_section(SettingsSection::Updates);
+        assert!(!state.city_input_active);
+    }
+
+    #[test]
+    fn settings_highlights_glide_and_follow_the_latest_selection() {
+        use super::{AppearanceMode, Posture, SettingsChoice, SettingsSection, VisibilityMode};
+
+        let mut state = AppState::new(AppConfig {
+            posture: Posture::FloatingPill,
+            appearance_mode: AppearanceMode::OledBlack,
+            visibility_mode: VisibilityMode::AlwaysVisible,
+            ..AppConfig::default()
+        });
+        state.begin_expansion(true);
+        assert_eq!(state.settings_choice_position(SettingsChoice::Posture), 1.0);
+        assert_eq!(state.settings_choice_position(SettingsChoice::Theme), 1.0);
+        assert_eq!(state.settings_choice_position(SettingsChoice::Visibility), 1.0);
+
+        state.config.posture = Posture::Notch;
+        state.config.appearance_mode = AppearanceMode::LiquidGlass;
+        state.config.visibility_mode = VisibilityMode::SmartFullscreenHide;
+        advance(&mut state, 60);
+        let posture = state.settings_choice_position(SettingsChoice::Posture);
+        let theme = state.settings_choice_position(SettingsChoice::Theme);
+        assert!(posture > 0.0 && posture < 1.0);
+        assert!(theme > 0.0 && theme < 1.0);
+        assert_eq!(state.settings_choice_position(SettingsChoice::Visibility), 0.0);
+        state.config.posture = Posture::FloatingPill;
+        assert_eq!(state.settings_choice_position(SettingsChoice::Posture), posture);
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
+        assert_eq!(state.settings_choice_position(SettingsChoice::Posture), 1.0);
+        assert_eq!(state.settings_choice_position(SettingsChoice::Theme), 0.0);
+
+        state.select_settings_section(SettingsSection::Behavior);
+        state.config.visibility_mode = VisibilityMode::AutoHideTopHover;
+        assert!(state.is_animating());
+        advance(&mut state, 60);
+        let visibility = state.settings_choice_position(SettingsChoice::Visibility);
+        assert!(visibility > 0.0 && visibility < 2.0);
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
+        assert_eq!(state.settings_choice_position(SettingsChoice::Visibility), 2.0);
+        assert!(!state.is_animating());
     }
 
     #[test]
