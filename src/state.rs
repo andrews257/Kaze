@@ -212,6 +212,15 @@ impl RectF {
         }
     }
 
+    pub fn interpolate(self, end: Self, t: f32) -> Self {
+        Self::new(
+            self.x + (end.x - self.x) * t,
+            self.y + (end.y - self.y) * t,
+            self.w + (end.w - self.w) * t,
+            self.h + (end.h - self.h) * t,
+        )
+    }
+
     pub fn intersect(self, other: Self) -> Option<Self> {
         let left = self.x.max(other.x);
         let top = self.y.max(other.y);
@@ -403,7 +412,10 @@ pub struct AppState {
     pub spring_power_confirm: Spring,
 
     // Sliding tab pill & tab-switch transition state
-    pub prev_tab: Option<TabId>,
+    pub previous_view: Option<PanelView>,
+    pub previous_size: (f32, f32),
+    pub compact_origin: (f32, f32),
+    pub artwork_mix: f32,
     pub tab_dir: f32,
     pub tab_pill_target: Option<(f32, f32)>,
     pub tab_pill_x: Spring,
@@ -501,6 +513,8 @@ pub struct AppState {
     pub spring_lyric: Spring,
     pub lyric_scroll_pos: f32,
     pub lyric_display_width: f32,
+    pub previous_lyric: Option<usize>,
+    pub shrink_after: Option<Instant>,
     pub lyric_offset_secs: f64,
     pub lyric_nudged_for_track: bool,
     pub lyric_offsets: LyricOffsetStore,
@@ -517,6 +531,13 @@ pub struct AppState {
     pub battery_anim_phase: f32,
     prev_power_sample: Option<(bool, bool, u8)>,
     last_low_warn_threshold: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PanelView {
+    Settings,
+    Lyrics(LyricsLayout),
+    Tab(TabId),
 }
 
 impl AppState {
@@ -567,7 +588,10 @@ impl AppState {
             spring_media: Spring::new(0.0),
             spring_tab: Spring::new(1.0),
             spring_power_confirm: Spring::new(0.0),
-            prev_tab: None,
+            previous_view: None,
+            previous_size: (0.0, 0.0),
+            compact_origin: (metrics::COMPACT_WIDTH, metrics::COMPACT_HEIGHT),
+            artwork_mix: 1.0,
             tab_dir: 1.0,
             tab_pill_target: None,
             tab_pill_x: Spring::new(0.0),
@@ -639,7 +663,9 @@ impl AppState {
             active_lyric_idx: None,
             spring_lyric: Spring::new(1.0),
             lyric_scroll_pos: -1.0,
-            lyric_display_width: 160.0,
+            lyric_display_width: 168.0,
+            previous_lyric: None,
+            shrink_after: None,
             lyric_offset_secs: 0.0,
             lyric_nudged_for_track: false,
             lyric_offsets: LyricOffsetStore::in_memory(),
@@ -836,6 +862,11 @@ impl AppState {
         }
     }
 
+    fn lyric_target(&self) -> f32 {
+        self.active_lyric_idx.filter(|&i| i < self.live.lyrics.lines.len())
+            .map_or(-1.0, |i| i as f32)
+    }
+
     pub fn current_playback_pos(&self) -> f64 {
         self.current_playback_pos_at(Instant::now())
     }
@@ -972,17 +1003,34 @@ impl AppState {
             + self.app_default_lyric_offset()
             + self.lyric_offset_secs;
         let lines = &self.live.lyrics.lines;
-        let mut found = None;
-        for (i, line) in lines.iter().enumerate() {
-            if line.time_secs <= pos {
-                found = Some(i);
-            } else {
-                break;
-            }
-        }
-        match found {
+        let index = lines.partition_point(|line| line.time_secs <= pos);
+        match index.checked_sub(1) {
             Some(idx) => (Some(idx), lines[idx].text.as_str()),
             None => (Some(usize::MAX), self.live.media.title.as_str()),
+        }
+    }
+
+    pub fn displayed_lyric(&self) -> &str {
+        self.active_lyric_idx
+            .and_then(|idx| self.live.lyrics.lines.get(idx))
+            .map_or(self.live.media.title.as_str(), |line| line.text.as_str())
+    }
+
+    // Leave a small reserve when growing. Keep the transport still across
+    // short lines and while the pointer is over it.
+    pub fn fit_lyric_width(&mut self, measured: f32, now: Instant) {
+        let needed = measured.clamp(168.0, 448.0);
+        if needed > self.lyric_display_width {
+            self.lyric_display_width = (needed + 12.0).min(448.0);
+            self.shrink_after = None;
+        } else if self.lyric_display_width - needed < 44.0 || self.is_compact_hovered() {
+            self.shrink_after = None;
+        } else {
+            let until = self.shrink_after.get_or_insert(now + Duration::from_millis(1450));
+            if now >= *until {
+                self.lyric_display_width = (needed + 12.0).min(448.0);
+                self.shrink_after = None;
+            }
         }
     }
 
@@ -1045,8 +1093,91 @@ impl AppState {
     pub fn target_size(&self) -> (f32, f32) {
         if !self.expanded {
             self.compact_target_size()
-        } else if self.settings_open {
-            (720.0, 504.0)
+        } else {
+            self.panel_size()
+        }
+    }
+
+    pub fn begin_expansion(&mut self, settings: bool) {
+        self.reset_anim_clock();
+        let auto_lyrics = !settings
+            && !self.shelf_drag_hover
+            && self.is_lyrics_sticky();
+        if settings && self.expanded && !self.settings_open {
+            self.begin_view_change();
+        }
+        self.expanded = true;
+        self.settings_open = settings;
+        if auto_lyrics {
+            self.active_tab = TabId::Lyrics;
+            self.previous_view = None;
+            self.spring_tab.set(1.0);
+            self.tab_pill_init = false;
+            if self.expand_progress == 0.0 {
+                self.lyric_scroll_pos = self.active_lyric_target_pos();
+            }
+        } else if self.active_tab == TabId::Lyrics && !self.is_lyrics_sticky() {
+            self.active_tab = TabId::Controls;
+            self.previous_view = None;
+            self.spring_tab.set(1.0);
+            self.tab_pill_init = false;
+        }
+        self.peeking = false;
+        self.battery_banner = None;
+        self.battery_banner_started = None;
+        self.battery_banner_until = None;
+        self.dirty = true;
+    }
+
+    pub fn begin_collapse(&mut self) {
+        self.reset_anim_clock();
+        self.expanded = false;
+        self.dirty = true;
+        if self.expand_progress == 0.0 {
+            self.finish_collapse();
+        }
+    }
+
+    // Keep the closing scene intact until its last visible frame.
+    fn finish_collapse(&mut self) {
+        self.previous_view = None;
+        self.spring_tab.set(1.0);
+        if self.active_tab == TabId::Lyrics && !self.is_lyrics_sticky() {
+            self.active_tab = TabId::Controls;
+            self.previous_view = None;
+            self.tab_pill_init = false;
+        }
+        self.settings_open = false;
+        self.controls_view = ControlsSubView::Main;
+        self.subview_anim = 0.0;
+        self.subview_target = 0.0;
+        self.spring_subview.set(0.0);
+        self.picker_scroll_target = 0.0;
+        self.picker_scroll_anim = 0.0;
+    }
+
+    pub fn panel_view(&self) -> PanelView {
+        if self.settings_open {
+            PanelView::Settings
+        } else if self.active_tab == TabId::Lyrics {
+            PanelView::Lyrics(self.config.lyrics_layout)
+        } else {
+            PanelView::Tab(self.active_tab)
+        }
+    }
+
+    pub fn begin_view_change(&mut self) {
+        if self.expanded {
+            self.reset_anim_clock();
+            self.previous_size = self.panel_size();
+            self.previous_view = Some(self.panel_view());
+            self.spring_tab.set(0.0);
+        }
+    }
+
+    pub fn panel_size(&self) -> (f32, f32) {
+        if self.settings_open {
+            metrics::SETTINGS_SIZE
         } else if self.active_tab == TabId::Controls {
             match self.controls_view {
                 ControlsSubView::Main => TabId::Controls.expanded_size(),
@@ -1056,7 +1187,7 @@ impl AppState {
         } else if self.active_tab == TabId::Lyrics {
             match self.config.lyrics_layout {
                 LyricsLayout::Stacked => TabId::Lyrics.expanded_size(),
-                LyricsLayout::Split => (840.0, 496.0),
+                LyricsLayout::Split => metrics::SPLIT_SIZE,
             }
         } else {
             self.active_tab.expanded_size()
@@ -1081,9 +1212,8 @@ impl AppState {
             } else {
                 -1.0
             };
-            self.prev_tab = Some(self.active_tab);
+            self.begin_view_change();
             self.active_tab = tab;
-            self.spring_tab.set(0.0);
         }
         self.settings_open = false;
         self.controls_view = ControlsSubView::Main;
@@ -1181,13 +1311,13 @@ impl AppState {
         };
         let oled_moving = (self.appearance_oled_anim - target_oled).abs() > 0.001;
 
-        let lyric_scrolling = self.lyrics_tab_visible()
-            && (self.lyric_scroll_pos - self.active_lyric_target_pos()).abs() > 0.004;
+        let lyric_scrolling = self.lyrics_mode && self.has_synced_lyrics()
+            && (self.lyric_scroll_pos - self.lyric_target()).abs() > 0.004;
 
         self.spring_w.is_moving(tw, 0.35)
             || self.spring_h.is_moving(th, 0.35)
             || self.spring_hide.is_moving(target_hide, 0.004)
-            || self.spring_expand.is_moving(target_exp, 0.004)
+            || self.spring_expand.is_moving(target_exp, 0.0005)
             || self.spring_subview.is_moving(self.subview_target, 0.004)
             || self.spring_settings.is_moving(target_settings, 0.004)
             || self.spring_media.is_moving(target_media, 0.004)
@@ -1195,6 +1325,7 @@ impl AppState {
             || self.spring_lyric.is_moving(1.0, 0.004)
             || self.spring_picker_detail.is_moving(1.0, 0.004)
             || self.media_clock_slew.abs() > 0.004
+            || self.artwork_mix < 1.0
             || lyric_scrolling
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
@@ -1281,10 +1412,20 @@ impl AppState {
         }
 
         // Snappy organic spring physics for shell geometry & transitions
-        any_moved |= self.spring_w.step(tw, dt, 380.0, 34.0, 0.35);
-        any_moved |= self.spring_h.step(th, dt, 380.0, 34.0, 0.35);
+        if self.expanded && self.expand_progress == 0.0 {
+            self.compact_origin = (self.anim_w, self.anim_h);
+        } else if !self.expanded && self.expand_progress >= 0.999 {
+            self.compact_origin = (tw, th);
+        }
+        let (k, damping) = if self.expanded { (320.0, 32.0) } else { (420.0, 37.0) };
+        any_moved |= self.spring_w.step(tw, dt, k, damping, 0.35);
+        any_moved |= self.spring_h.step(th, dt, k, damping, 0.35);
+        if self.artwork_mix < 1.0 {
+            self.artwork_mix = (self.artwork_mix + dt / 0.28).min(1.0);
+            any_moved = true;
+        }
         any_moved |= self.spring_hide.step(target_hide, dt, 320.0, 34.0, 0.004);
-        any_moved |= self.spring_expand.step(target_exp, dt, 360.0, 38.0, 0.004);
+        any_moved |= self.spring_expand.step(target_exp, dt, k, damping, 0.0005);
         any_moved |= self
             .spring_subview
             .step(self.subview_target, dt, 380.0, 38.0, 0.004);
@@ -1315,14 +1456,15 @@ impl AppState {
         if self.lyrics_mode && self.has_synced_lyrics() {
             let (next_idx, _) = self.active_lyric_text();
             if next_idx != self.active_lyric_idx {
+                self.previous_lyric = self.active_lyric_idx;
                 self.active_lyric_idx = next_idx;
                 self.spring_lyric.set(0.0);
                 any_moved = true;
             }
-            let target_scroll = self.active_lyric_target_pos();
+            let target_scroll = self.lyric_target();
             let diff = target_scroll - self.lyric_scroll_pos;
             if diff.abs() > 4.5 {
-                self.lyric_scroll_pos = target_scroll - diff.signum() * 2.5;
+                self.lyric_scroll_pos = target_scroll;
             }
             let k_lyr = 1.0 - (-10.5 * dt).exp();
             let next_scroll =
@@ -1337,6 +1479,8 @@ impl AppState {
             if self.active_lyric_idx.is_some() {
                 self.active_lyric_idx = None;
             }
+            self.previous_lyric = None;
+            self.shrink_after = None;
             self.lyric_scroll_pos = -1.0;
         }
         if self.tab_pill_init {
@@ -1347,13 +1491,17 @@ impl AppState {
         }
 
         if !self.spring_tab.is_moving(1.0, 0.004) {
-            self.prev_tab = None;
+            self.previous_view = None;
         }
 
         self.anim_w = self.spring_w.value.max(24.0);
         self.anim_h = self.spring_h.value.max(8.0);
         self.hide_progress = self.spring_hide.value.clamp(0.0, 1.0);
+        let was_open = self.expand_progress > 0.0;
         self.expand_progress = self.spring_expand.value.clamp(0.0, 1.0);
+        if was_open && !self.expanded && self.expand_progress == 0.0 {
+            self.finish_collapse();
+        }
         self.subview_anim = self.spring_subview.value.clamp(0.0, 1.0);
 
         // Smooth momentum scrolling
@@ -1428,8 +1576,10 @@ impl AppState {
 
         let _ = self.step_focus_timer();
 
-        // Beat-synced 5-band equalizer from WASAPI loopback + fallback + ambient pulse
-        if self.live.media.playing {
+        // Match the views that consume the spectrum, including a closing pill.
+        let media_visible = self.expand_progress < 1.0
+            || (!self.settings_open && matches!(self.active_tab, TabId::Controls | TabId::Lyrics));
+        if self.live.media.playing && media_visible {
             self.wave_phase = (self.wave_phase + dt * 5.6) % std::f32::consts::TAU;
             self.liquid_phase = (self.liquid_phase + dt * 0.45) % std::f32::consts::TAU;
             let spec = self.spectrum.snapshot();
@@ -1563,6 +1713,116 @@ mod tests {
     use crate::sys::lyrics::{LyricLine, TrackLyrics};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    fn with_captions() -> AppState {
+        let mut state = AppState::new(AppConfig {
+            lyrics_layout: crate::config::LyricsLayout::Split,
+            ..Default::default()
+        });
+        state.live.media.active = true;
+        state.live.media.art_key = "preview".into();
+        state.live.lyrics.track_key = state.live.media.art_key.clone();
+        state.live.lyrics.lines = Arc::new((0..16).map(|i| LyricLine {
+            time_secs: i as f64,
+            text: format!("Caption {i}"),
+        }).collect());
+        state.lyrics_mode = true;
+        let (w, h) = state.compact_target_size();
+        state.spring_w.set(w);
+        state.spring_h.set(h);
+        state.anim_w = w;
+        state.anim_h = h;
+        state
+    }
+
+    fn advance(state: &mut AppState, hz: u32) {
+        state.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / hz as f32);
+        state.step_animations();
+    }
+
+    #[test]
+    fn split_open_and_reversal_share_shell_progress() {
+        for hz in [60, 120, 144] {
+            let mut state = with_captions();
+            let (w, h) = state.compact_target_size();
+            state.begin_expansion(false);
+            assert_eq!(state.active_tab, TabId::Lyrics);
+            for _ in 0..hz / 10 {
+                advance(&mut state, hz);
+                let t = state.expand_progress;
+                assert!(t > 0.0 && t < 1.0);
+                assert!((state.anim_w - (w + (840.0 - w) * t)).abs() < 0.5);
+                assert!((state.anim_h - (h + (496.0 - h) * t)).abs() < 0.5);
+            }
+            let midway = state.expand_progress;
+            state.begin_collapse();
+            assert_eq!(state.expand_progress, midway);
+            for _ in 0..hz / 12 { advance(&mut state, hz); }
+            assert!(state.expand_progress > 0.0 && state.expand_progress < midway);
+            state.begin_expansion(false);
+            for _ in 0..hz { advance(&mut state, hz); }
+            assert_eq!(state.expand_progress, 1.0);
+            assert_eq!((state.anim_w, state.anim_h), (840.0, 496.0));
+        }
+    }
+
+    #[test]
+    fn compact_width_reserves_space_and_defers_shrinking_during_hover() {
+        let mut state = with_captions();
+        let now = Instant::now();
+        state.fit_lyric_width(500.0, now);
+        assert_eq!(state.compact_target_size().0, 640.0);
+        state.fit_lyric_width(412.0, now);
+        assert_eq!(state.shrink_after, None);
+        state.fit_lyric_width(180.0, now);
+        state.fit_lyric_width(180.0, now + Duration::from_secs(1));
+        assert_eq!(state.lyric_display_width, 448.0);
+        state.hover_action = Some(super::HitAction::MediaNext);
+        state.fit_lyric_width(180.0, now + Duration::from_secs(2));
+        assert_eq!(state.shrink_after, None);
+        state.hover_action = None;
+        state.fit_lyric_width(180.0, now + Duration::from_secs(3));
+        state.fit_lyric_width(180.0, now + Duration::from_secs(5));
+        assert_eq!(state.lyric_display_width, 192.0);
+        state.fit_lyric_width(190.0, now + Duration::from_secs(6));
+        assert_eq!(state.lyric_display_width, 192.0);
+    }
+
+    #[test]
+    fn line_changes_preserve_outgoing_text_and_seeks_skip_distant_lines() {
+        let mut state = with_captions();
+        state.media_pos_anchor = 2.2;
+        advance(&mut state, 60);
+        state.lyric_scroll_pos = 2.0;
+        state.media_pos_anchor = 3.2;
+        advance(&mut state, 60);
+        assert_eq!(state.previous_lyric, Some(2));
+        assert_eq!(state.displayed_lyric(), "Caption 3");
+        assert!(state.lyric_scroll_pos > 2.0 && state.lyric_scroll_pos < 3.0);
+        state.media_pos_anchor = 13.2;
+        advance(&mut state, 60);
+        assert_eq!(state.lyric_scroll_pos, 13.0);
+        state.live.media.art_key = "other".into();
+        advance(&mut state, 60);
+        assert_eq!(state.previous_lyric, None);
+        assert_eq!(state.lyric_scroll_pos, -1.0);
+    }
+
+    #[test]
+    fn settings_remain_visible_until_collapse_finishes() {
+        let mut state = with_captions();
+        state.begin_expansion(false);
+        for _ in 0..60 { advance(&mut state, 60); }
+        state.begin_expansion(true);
+        assert_eq!(state.previous_size, (840.0, 496.0));
+        for _ in 0..60 { advance(&mut state, 60); }
+        state.begin_collapse();
+        advance(&mut state, 60);
+        assert!(state.settings_open);
+        for _ in 0..60 { advance(&mut state, 60); }
+        assert!(!state.settings_open);
+        assert!(state.previous_view.is_none());
+    }
 
     #[test]
     fn resolves_per_app_lyric_defaults() {

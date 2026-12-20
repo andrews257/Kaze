@@ -6,6 +6,9 @@ mod state;
 mod sys;
 mod theme;
 
+#[cfg(any(test, feature = "motion-preview"))]
+mod motion_preview;
+
 use crate::config::{AppConfig, LyricsLayout, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
 use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, TabId};
@@ -82,7 +85,6 @@ struct Runtime {
     updater: UpdateService,
     dpi_scale: f32,
     monitor_rect: RECT,
-    presented_this_frame: bool,
     anim_timer_active: bool,
     ambient_timer_active: bool,
     mouse_tracking: bool,
@@ -100,6 +102,11 @@ thread_local! {
 }
 
 fn main() {
+    #[cfg(feature = "motion-preview")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--motion-preview") {
+        motion_preview::run();
+        return;
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -169,21 +176,17 @@ fn main() {
 
         let mut msg = MSG::default();
         loop {
-            let (should_drive, want_ambient) = RUNTIME.with(|cell| {
-                cell.borrow().as_ref().map_or((false, false), |rt| {
-                    let drive = rt.window_visible && (rt.state.is_animating() || rt.state.dirty);
-                    let ambient = !drive && needs_ambient_playback_pacing(rt);
-                    (drive, ambient)
+            let should_drive = RUNTIME.with(|cell| {
+                cell.borrow_mut().as_mut().is_some_and(|rt| {
+                    let moving = rt.window_visible && rt.state.is_animating();
+                    let drive = moving || (rt.window_visible && rt.state.dirty);
+                    let ambient = !moving && needs_ambient_playback_pacing(rt);
+                    set_ambient_timer(rt, ambient);
+                    drive
                 })
             });
 
             if should_drive {
-                RUNTIME.with(|cell| {
-                    if let Some(rt) = cell.borrow_mut().as_mut() {
-                        rt.presented_this_frame = false;
-                        set_ambient_timer(rt, false);
-                    }
-                });
                 let mut quit = false;
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -205,11 +208,6 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(8));
                 }
             } else {
-                RUNTIME.with(|cell| {
-                    if let Some(rt) = cell.borrow_mut().as_mut() {
-                        set_ambient_timer(rt, want_ambient);
-                    }
-                });
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }
@@ -252,10 +250,7 @@ unsafe extern "system" fn wnd_proc(
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let dpi_scale = dpi / 96.0;
 
-            let (cw, ch) = GlassRenderer::canvas_size_dips(&state);
-            let init_w = (cw * dpi_scale).ceil() as u32;
-            let init_h = (ch * dpi_scale).ceil() as u32;
-
+            let (init_w, init_h) = GlassRenderer::surface_size(dpi_scale);
             let Ok(mut renderer) = GlassRenderer::new(hwnd, init_w, init_h) else {
                 PostQuitMessage(1);
                 return LRESULT(-1);
@@ -295,7 +290,6 @@ unsafe extern "system" fn wnd_proc(
                     updater,
                     dpi_scale,
                     monitor_rect: mon,
-                    presented_this_frame: false,
                     anim_timer_active: false,
                     ambient_timer_active: false,
                     mouse_tracking: false,
@@ -318,7 +312,7 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     if rt.window_visible && !rt.anim_timer_active {
-                        present_now(rt);
+                        rt.state.dirty = true;
                     }
                 }
             });
@@ -377,7 +371,8 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.live.media.art_key != prev_art_key {
                     rt.state.active_lyric_idx = None;
                     rt.state.lyric_scroll_pos = -1.0;
-                    rt.state.lyric_display_width = 160.0;
+                    rt.state.previous_lyric = None;
+                    rt.state.shrink_after = None;
                     rt.state.spring_lyric.set(0.0);
                     if rt.state.lyrics_mode
                         && rt.state.live.media.active
@@ -423,7 +418,6 @@ unsafe extern "system" fn wnd_proc(
                         .status()
                         .unwrap_or_else(UpdateStatus::Failed);
                     rt.state.dirty = true;
-                    present_now(rt);
                 }
             });
             LRESULT(0)
@@ -435,8 +429,8 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                if id == TIMER_ANIM {
-                    tick_animation(rt);
+                if id == TIMER_ANIM && rt.ambient_timer_active {
+                    rt.state.dirty = true;
                 } else if id == TIMER_MONITOR {
                     tick_monitor(rt);
                 }
@@ -464,7 +458,7 @@ unsafe extern "system" fn wnd_proc(
                         rt.mouse_tracking = true;
                     }
                 }
-                let dip_x = x / rt.dpi_scale;
+                let dip_x = rt.renderer.content_x(x);
                 let dip_y = y / rt.dpi_scale;
 
                 if let Some((_, (sx, sy))) = rt.shelf_drag_pending {
@@ -650,7 +644,7 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                let dip_x = x / rt.dpi_scale;
+                let dip_x = rt.renderer.content_x(x);
                 let dip_y = y / rt.dpi_scale;
                 let _ = rt.state.update_hover(Some((dip_x, dip_y)));
                 if let Some(action) = rt.state.hover_action {
@@ -691,7 +685,6 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     rt.state.dirty = true;
-                    present_now(rt);
                 }
             });
             LRESULT(0)
@@ -709,7 +702,6 @@ unsafe extern "system" fn wnd_proc(
                             rt.state.hex_buffer.push(c.to_ascii_uppercase());
                             rt.state.hex_error = false;
                             rt.state.dirty = true;
-                            present_now(rt);
                         }
                     }
                 } else if rt.state.wifi_password_active {
@@ -717,7 +709,6 @@ unsafe extern "system" fn wnd_proc(
                         if !c.is_control() && rt.state.wifi_password.chars().count() < 64 {
                             rt.state.wifi_password.push(c);
                             rt.state.dirty = true;
-                            present_now(rt);
                         }
                     }
                 } else if rt.state.city_input_active {
@@ -725,7 +716,6 @@ unsafe extern "system" fn wnd_proc(
                         if !c.is_control() && rt.state.city_buffer.chars().count() < 64 {
                             rt.state.city_buffer.push(c);
                             rt.state.dirty = true;
-                            present_now(rt);
                         }
                     }
                 } else if rt.state.clip_search_active {
@@ -735,7 +725,6 @@ unsafe extern "system" fn wnd_proc(
                             rt.state.clip_scroll_target = 0.0;
                             rt.state.clip_scroll_anim = 0.0;
                             rt.state.dirty = true;
-                            present_now(rt);
                         }
                     }
                 } else if rt.state.todo_input_active {
@@ -743,7 +732,6 @@ unsafe extern "system" fn wnd_proc(
                         if !c.is_control() && rt.state.todo_buffer.chars().count() < 96 {
                             rt.state.todo_buffer.push(c);
                             rt.state.dirty = true;
-                            present_now(rt);
                         }
                     }
                 } else if rt.state.apps_search_active {
@@ -753,7 +741,6 @@ unsafe extern "system" fn wnd_proc(
                             rt.state.apps_scroll_target = 0.0;
                             rt.state.apps_scroll_anim = 0.0;
                             rt.state.dirty = true;
-                            present_now(rt);
                         }
                     }
                 }
@@ -772,7 +759,6 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.hex_buffer.pop();
                         rt.state.hex_error = false;
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_RETURN.0 {
                         if let Some(color) = RgbColor::from_hex(&rt.state.hex_buffer) {
                             rt.state.config.accent = color;
@@ -785,19 +771,16 @@ unsafe extern "system" fn wnd_proc(
                             rt.state.hex_error = true;
                         }
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.hex_input_active = false;
                         rt.state.hex_error = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
-                        present_now(rt);
                     }
                 } else if rt.state.wifi_password_active {
                     if vk == VK_BACK.0 {
                         rt.state.wifi_password.pop();
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_RETURN.0 {
                         rt.state.wifi_password_active = false;
                         set_no_activate(rt.hwnd, true);
@@ -808,13 +791,11 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.wifi_password_visible = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
-                        present_now(rt);
                     }
                 } else if rt.state.city_input_active {
                     if vk == VK_BACK.0 {
                         rt.state.city_buffer.pop();
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_RETURN.0 {
                         let city = rt.state.city_buffer.trim().to_string();
                         rt.state.config.weather_city = city;
@@ -827,12 +808,10 @@ unsafe extern "system" fn wnd_proc(
                         let src = WeatherSource::from_config(&rt.state.config);
                         let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.city_input_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
-                        present_now(rt);
                     }
                 } else if rt.state.clip_search_active {
                     if vk == VK_BACK.0 {
@@ -840,18 +819,15 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.clip_scroll_target = 0.0;
                         rt.state.clip_scroll_anim = 0.0;
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
                         rt.state.clip_search_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
-                        present_now(rt);
                     }
                 } else if rt.state.todo_input_active {
                     if vk == VK_BACK.0 {
                         rt.state.todo_buffer.pop();
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_RETURN.0 {
                         let text = std::mem::take(&mut rt.state.todo_buffer);
                         if !text.trim().is_empty() {
@@ -860,12 +836,10 @@ unsafe extern "system" fn wnd_proc(
                             let _ = rt.worker.tx.send(SystemCommand::AddTodo(text));
                         }
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.todo_input_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
-                        present_now(rt);
                     }
                 } else if rt.state.apps_search_active {
                     if vk == VK_BACK.0 {
@@ -873,7 +847,6 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.apps_scroll_target = 0.0;
                         rt.state.apps_scroll_anim = 0.0;
                         rt.state.dirty = true;
-                        present_now(rt);
                     } else if vk == VK_RETURN.0 {
                         let q = rt.state.apps_search.trim().to_ascii_lowercase();
                         let top_id = rt
@@ -891,12 +864,10 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.apps_search_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
-                        present_now(rt);
                     }
                 } else if vk == VK_ESCAPE.0 && rt.state.pending_power.is_some() {
                     rt.state.pending_power = None;
                     rt.state.dirty = true;
-                    present_now(rt);
                 } else if vk == VK_ESCAPE.0 && rt.state.expanded {
                     collapse_panel(rt);
                 }
@@ -954,9 +925,6 @@ unsafe extern "system" fn wnd_proc(
                     rt.dpi_scale = dpi / 96.0;
                     rt.monitor_rect = primary_monitor_rect();
                     rt.state.dirty = true;
-                    if rt.window_visible {
-                        present_now(rt);
-                    }
                 }
             });
             LRESULT(0)
@@ -1008,6 +976,7 @@ unsafe fn ensure_visible(rt: &mut Runtime) {
 unsafe fn sync_window_visibility(rt: &mut Runtime) {
     if rt.state.should_hide() && rt.state.hide_progress >= 0.99 {
         if rt.window_visible {
+            rt.renderer.hide_backdrop();
             let _ = ShowWindow(rt.hwnd, SW_HIDE);
             rt.window_visible = false;
         }
@@ -1070,26 +1039,15 @@ unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
     }
 }
 
-unsafe fn present_now(rt: &mut Runtime) {
-    sync_window_visibility(rt);
-    if !rt.window_visible {
-        return;
-    }
-    rt.presented_this_frame = true;
-    let _ = rt
-        .renderer
-        .render_and_present(rt.hwnd, &mut rt.state, rt.monitor_rect, rt.dpi_scale);
-}
-
+// Coalesce input, worker and timer updates. Only the display loop presents,
+// after draining queued messages, so a burst cannot advance motion twice.
 unsafe fn tick_animation(rt: &mut Runtime) {
-    let stepped = rt.state.step_animations();
-    let want_present = stepped
-        || (!rt.presented_this_frame
-            && (rt.state.dirty || (rt.window_visible && rt.state.live.media.playing)));
-    if want_present {
-        present_now(rt);
-    } else {
-        sync_window_visibility(rt);
+    rt.state.step_animations();
+    sync_window_visibility(rt);
+    if rt.window_visible {
+        let _ = rt.renderer.render_and_present(
+            rt.hwnd, &mut rt.state, rt.monitor_rect, rt.dpi_scale,
+        );
     }
     stop_anim_timer_if_idle(rt);
 }
@@ -1119,9 +1077,6 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     sync_live_power(rt);
     if rt.state.refresh_idle_clock() && !rt.state.expanded && !rt.state.live.media.active {
         rt.state.dirty = true;
-        if rt.window_visible && !rt.anim_timer_active {
-            present_now(rt);
-        }
     }
 
     // 2. Top-edge hover peek logic when hidden
@@ -1190,12 +1145,12 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     }
     rt.prev_lbutton_down = lbutton_down;
 
-    if rt.state.focus_running && rt.state.step_focus_timer() {
+    if rt.state.shrink_after.is_some_and(|t| Instant::now() >= t) {
         rt.state.dirty = true;
     }
 
-    if rt.state.dirty && !rt.anim_timer_active {
-        present_now(rt);
+    if rt.state.focus_running && rt.state.step_focus_timer() {
+        rt.state.dirty = true;
     }
 }
 
@@ -1213,28 +1168,7 @@ unsafe fn sync_live_power(rt: &mut Runtime) {
 }
 
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
-    let auto_lyrics = !settings
-        && !rt.state.shelf_drag_hover
-        && rt.state.is_lyrics_sticky();
-    rt.state.expanded = true;
-    rt.state.settings_open = settings;
-    if auto_lyrics {
-        rt.state.active_tab = TabId::Lyrics;
-        rt.state.prev_tab = None;
-        rt.state.spring_tab.set(1.0);
-        rt.state.tab_pill_init = false;
-        rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
-    } else if rt.state.active_tab == TabId::Lyrics && !rt.state.is_lyrics_sticky() {
-        rt.state.active_tab = TabId::Controls;
-        rt.state.prev_tab = None;
-        rt.state.spring_tab.set(1.0);
-        rt.state.tab_pill_init = false;
-    }
-    rt.state.peeking = false;
-    rt.state.battery_banner = None;
-    rt.state.battery_banner_started = None;
-    rt.state.battery_banner_until = None;
-    rt.state.dirty = true;
+    rt.state.begin_expansion(settings);
     ensure_visible(rt);
     sync_window_visibility(rt);
     let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
@@ -1242,19 +1176,7 @@ unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
 }
 
 unsafe fn collapse_panel(rt: &mut Runtime) {
-    rt.state.expanded = false;
-    if rt.state.active_tab == TabId::Lyrics && !rt.state.is_lyrics_sticky() {
-        rt.state.active_tab = TabId::Controls;
-        rt.state.prev_tab = None;
-        rt.state.tab_pill_init = false;
-    }
-    rt.state.settings_open = false;
-    rt.state.controls_view = ControlsSubView::Main;
-    rt.state.subview_anim = 0.0;
-    rt.state.subview_target = 0.0;
-    rt.state.spring_subview.set(0.0);
-    rt.state.picker_scroll_target = 0.0;
-    rt.state.picker_scroll_anim = 0.0;
+    rt.state.begin_collapse();
     rt.state.hex_input_active = false;
     rt.state.clip_search_active = false;
     rt.state.todo_input_active = false;
@@ -1280,7 +1202,6 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
                 if (t - rt.state.config.glass_frost).abs() > 0.002 {
                     rt.state.config.glass_frost = t;
                     rt.state.dirty = true;
-                    present_now(rt);
                 }
             }
         }
@@ -1293,7 +1214,7 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
                     rt.last_volume_sent = t;
                     let _ = rt.worker.tx.send(SystemCommand::SetVolume(t));
                 }
-                present_now(rt);
+                rt.state.dirty = true;
             }
         }
         ActiveDrag::MicVolume => {
@@ -1305,7 +1226,7 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
                     rt.last_mic_volume_sent = t;
                     let _ = rt.worker.tx.send(SystemCommand::SetMicVolume(t));
                 }
-                present_now(rt);
+                rt.state.dirty = true;
             }
         }
         ActiveDrag::Brightness => {
@@ -1317,7 +1238,7 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
                     rt.last_brightness_sent = Some(pct);
                     let _ = rt.worker.tx.send(SystemCommand::SetBrightness(pct));
                 }
-                present_now(rt);
+                rt.state.dirty = true;
             }
         }
     }
@@ -1335,8 +1256,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::ToggleSettings => {
+            rt.state.begin_view_change();
             rt.state.settings_open = !rt.state.settings_open;
-            rt.state.spring_tab.set(0.0);
             rt.state.tab_dir = if rt.state.settings_open { 1.0 } else { -1.0 };
             if !rt.state.settings_open {
                 rt.state.hex_input_active = false;
@@ -1358,7 +1279,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 .status()
                 .unwrap_or_else(UpdateStatus::Failed);
             rt.state.dirty = true;
-            present_now(rt);
         }
         HitAction::InstallUpdate => {
             rt.updater.install_from_settings();
@@ -1367,7 +1287,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 .status()
                 .unwrap_or_else(UpdateStatus::Failed);
             rt.state.dirty = true;
-            present_now(rt);
         }
         HitAction::DismissUpdate => {
             rt.updater.dismiss_update();
@@ -1376,14 +1295,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 .status()
                 .unwrap_or_else(UpdateStatus::Failed);
             rt.state.dirty = true;
-            present_now(rt);
         }
         HitAction::SetVisibility(mode) => {
             rt.state.config.visibility_mode = mode;
             rt.state.config.save();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::SetPosture(posture) => {
             rt.state.config.posture = posture;
@@ -1396,7 +1313,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.save();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ToggleLaunchOnStartup => {
             toggle_launch_on_startup(rt);
@@ -1459,7 +1375,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ToggleWeatherAutoLocation => {
             rt.state.config.weather_auto_location = !rt.state.config.weather_auto_location;
@@ -1468,7 +1383,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::FocusCityInput => {
             rt.state.hex_input_active = false;
@@ -1488,11 +1402,10 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::OpenWeatherSettings => {
+            rt.state.begin_view_change();
             rt.state.settings_open = true;
-            rt.state.spring_tab.set(0.0);
             rt.state.tab_dir = 1.0;
             rt.state.clip_search_active = false;
             rt.state.todo_input_active = false;
@@ -1509,7 +1422,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(next));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::EnableClipboardFromPrompt => {
             rt.state.config.clipboard_enabled = true;
@@ -1518,7 +1430,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(true));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::DismissClipboardPrompt => {
             rt.state.config.clipboard_enabled = false;
@@ -1527,7 +1438,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(false));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ToggleWifi => {
             let _ = rt.worker.tx.send(SystemCommand::ToggleWifi);
@@ -1551,7 +1461,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             set_no_activate(rt.hwnd, true);
             let _ = rt.worker.tx.send(SystemCommand::ScanWifi(true));
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::OpenBluetoothPicker => {
             rt.state.controls_view = ControlsSubView::BluetoothPicker;
@@ -1565,7 +1474,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::ScanBluetooth(false));
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::OpenAudioPicker => {
             rt.state.controls_view = ControlsSubView::AudioPicker;
@@ -1577,7 +1485,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::RefreshAudioDevices);
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::CloseControlsSubView => {
             rt.state.controls_view = ControlsSubView::Main;
@@ -1589,25 +1496,24 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::RefreshWifi => {
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::ScanWifi(true));
-            present_now(rt);
+            rt.state.dirty = true;
         }
         HitAction::RefreshBluetooth => {
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::ScanBluetooth(true));
-            present_now(rt);
+            rt.state.dirty = true;
         }
         HitAction::RefreshAudioDevices => {
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::RefreshAudioDevices);
-            present_now(rt);
+            rt.state.dirty = true;
         }
         HitAction::OpenSoundSettings => {
             let _ = rt.worker.tx.send(SystemCommand::OpenSoundSettings);
@@ -1630,7 +1536,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 }
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
-                present_now(rt);
             }
         }
         HitAction::SelectBluetoothIdx(idx) => {
@@ -1647,7 +1552,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 }
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
-                present_now(rt);
             }
         }
         HitAction::FocusWifiPassword => {
@@ -1655,7 +1559,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ToggleWifiPasswordVisibility => {
             rt.state.wifi_password_visible = !rt.state.wifi_password_visible;
@@ -1663,7 +1566,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             set_no_activate(rt.hwnd, false);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ConnectSelectedWifi => {
             let Some(ssid) = rt.state.selected_wifi_ssid.clone() else {
@@ -1730,7 +1632,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::ActOnSelectedBluetooth => {
             let Some(address) = rt.state.selected_bluetooth_address else {
@@ -1779,7 +1680,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::OpenWifiSettings => {
             let _ = rt.worker.tx.send(SystemCommand::OpenWifiSettings);
@@ -1855,6 +1755,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::ToggleLyricsLayout => {
+            rt.state.begin_view_change();
+            rt.state.tab_dir = if rt.state.config.lyrics_layout == LyricsLayout::Stacked { 1.0 } else { -1.0 };
             rt.state.config.lyrics_layout = match rt.state.config.lyrics_layout {
                 LyricsLayout::Stacked => LyricsLayout::Split,
                 LyricsLayout::Split => LyricsLayout::Stacked,
@@ -1862,7 +1764,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.save();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::NudgeLyrics(dir) => {
             rt.state.nudge_lyric_offset(dir);
@@ -1896,7 +1797,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::SetStatsSort(sort));
             let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
-            present_now(rt);
+            rt.state.dirty = true;
         }
         HitAction::ToggleSpeedTest => {
             let _ = rt.worker.tx.send(SystemCommand::ToggleSpeedTest);
@@ -1937,7 +1838,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::CopyClip(id));
             ensure_anim_timer(rt);
-            present_now(rt);
         }
         HitAction::TogglePinClip(id) => {
             let _ = rt.worker.tx.send(SystemCommand::TogglePinClip(id));
@@ -2026,7 +1926,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             } else {
                 rt.state.wp_selected_id = Some(id);
                 rt.state.dirty = true;
-                present_now(rt);
             }
         }
         HitAction::ApplyWallpaper => {
@@ -2050,7 +1949,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                     .clamp(0.0, rt.state.wp_max_scroll);
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
-                present_now(rt);
             }
         }
         HitAction::ShelfItemDrag(id) => {
@@ -2094,7 +1992,6 @@ unsafe fn toggle_launch_on_startup(rt: &mut Runtime) {
     }
     rt.state.dirty = true;
     ensure_anim_timer(rt);
-    present_now(rt);
 }
 
 unsafe fn handle_tray_command(cmd: u32) {
@@ -2117,7 +2014,6 @@ unsafe fn handle_tray_command(cmd: u32) {
                 rt.state.config.save();
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
-                present_now(rt);
             }
             CMD_VIS_ALWAYS => {
                 rt.state.config.visibility_mode = VisibilityMode::AlwaysVisible;
@@ -2125,14 +2021,12 @@ unsafe fn handle_tray_command(cmd: u32) {
                 rt.state.dirty = true;
                 ensure_visible(rt);
                 ensure_anim_timer(rt);
-                present_now(rt);
             }
             CMD_VIS_AUTOHIDE => {
                 rt.state.config.visibility_mode = VisibilityMode::AutoHideTopHover;
                 rt.state.config.save();
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
-                present_now(rt);
             }
             CMD_TOGGLE_STARTUP => {
                 toggle_launch_on_startup(rt);

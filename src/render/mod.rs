@@ -12,19 +12,19 @@ pub mod today;
 pub mod wallpaper;
 
 use crate::config::{AppearanceMode, Posture, RgbColor};
-use crate::state::{AppState, HitAction, RectF, TabId};
+use crate::state::{AppState, HitAction, PanelView, RectF};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use windows::Win32::Foundation::{BOOL, HWND, RECT};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_LAYER_PARAMETERS, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1HwndRenderTarget,
     ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RoundedRectangleGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -62,7 +62,9 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, RegisterClassExW, ShowWindow, SW_HIDE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WM_NCHITTEST, HTTRANSPARENT,
 };
 use windows::core::{s, w, Result};
 
@@ -88,6 +90,74 @@ const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
+// Acrylic is composed across the entire HWND, even outside a SetWindowRgn
+// clip. Give only the blur a shell-sized window behind the fixed D2D surface.
+struct GlassBackdrop {
+    hwnd: HWND,
+    bounds: Option<(i32, i32, i32, i32)>,
+}
+
+unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
+impl GlassBackdrop {
+    fn new() -> Result<Self> {
+        unsafe {
+            let class = w!("KazeGlassBackdrop");
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let _ = RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                hInstance: instance,
+                lpfnWndProc: Some(backdrop_proc),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                class, None, WS_POPUP, 0, 0, 1, 1, None, None, instance, None,
+            )?;
+            Ok(Self { hwnd, bounds: None })
+        }
+    }
+
+    fn sync(&mut self, foreground: HWND, bounds: (i32, i32, i32, i32)) -> Result<()> {
+        if self.bounds != Some(bounds) {
+            let (x, y, width, height) = bounds;
+            unsafe {
+                SetWindowPos(self.hwnd, foreground, x, y, width, height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS)?;
+            }
+            self.bounds = Some(bounds);
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        if self.bounds.take().is_some() {
+            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+        }
+    }
+}
+
+impl Drop for GlassBackdrop {
+    fn drop(&mut self) {
+        unsafe { let _ = DestroyWindow(self.hwnd); }
+    }
+}
+
+struct LyricLayout {
+    text: String,
+    format: IDWriteTextFormat,
+    width: f32,
+    height: f32,
+    layout: IDWriteTextLayout,
+    spans: Vec<(u32, u32)>,
+}
+
 /// Hardware-accelerated Direct2D + DirectWrite renderer layered over always-on DWM Acrylic blur.
 pub struct GlassRenderer {
     #[allow(dead_code)]
@@ -105,24 +175,29 @@ pub struct GlassRenderer {
     pub font_micro: IDWriteTextFormat,
     pub font_mono: IDWriteTextFormat,
 
+    backdrop: GlassBackdrop,
     set_wca: Option<SetWindowCompositionAttributeFn>,
     cached_solid: ID2D1SolidColorBrush,
     love_rose_brush: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
     noise_brush: Option<ID2D1BitmapBrush>,
     last_composition_policy: (u32, u32),
-    last_rgn_state: Option<(AppearanceMode, i32, i32, i32)>,
+    last_rgn_state: Option<(i32, i32, i32, i32)>,
+    content_left_px: f32,
     last_bounds: (i32, i32, i32, i32),
     last_px_size: (u32, u32),
     last_dpi_scale: f32,
     topmost_applied: bool,
 
+    previous_art: Option<(ID2D1Bitmap, ID2D1BitmapBrush)>,
+    art_opacity: f32,
     cached_art_key: String,
     cached_art_rev: u64,
     cached_art_bmp: Option<ID2D1Bitmap>,
     cached_art_brush: Option<ID2D1BitmapBrush>,
     pub cached_art_glow: Option<D2D1_COLOR_F>,
     pub cached_art_palette: Option<ArtLiquidPalette>,
+    previous_palette: Option<ArtLiquidPalette>,
     cached_art_avg: Option<RgbColor>,
     cached_clip_bmps: RefCell<HashMap<u64, (ID2D1Bitmap, ID2D1BitmapBrush)>>,
     cached_lin2_brushes: RefCell<HashMap<[u32; 8], ID2D1LinearGradientBrush>>,
@@ -130,9 +205,15 @@ pub struct GlassRenderer {
     cached_multi_lin3_brushes: RefCell<HashMap<[u32; 15], ID2D1LinearGradientBrush>>,
     cached_rad2_brushes: RefCell<HashMap<[u32; 8], ID2D1RadialGradientBrush>>,
     cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
+    lyric_layouts: RefCell<std::collections::VecDeque<LyricLayout>>,
     last_measured_lyric: String,
     last_measured_lyric_w: f32,
     utf16_scratch: RefCell<Vec<u16>>,
+}
+
+pub(super) fn smooth(start: f32, end: f32, value: f32) -> f32 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 impl GlassRenderer {
@@ -347,7 +428,18 @@ impl GlassRenderer {
                 true,
             )?;
 
-            // Extend frame into full client area and let DWM round corners cleanly.
+            let backdrop = GlassBackdrop::new()?;
+            // The foreground must be transparent with no rectangular DWM shadow.
+            let corner = DWMWCP_DONOTROUND.0;
+            let _ = DwmSetWindowAttribute(
+                hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&corner as *const i32).cast(), 4,
+            );
+            let margins = MARGINS {
+                cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let hwnd = backdrop.hwnd;
+            // Native DWM corners belong to the visible backdrop only.
             let margins = MARGINS {
                 cxLeftWidth: -1,
                 cxRightWidth: -1,
@@ -403,6 +495,7 @@ impl GlassRenderer {
                 font_small,
                 font_micro,
                 font_mono,
+                backdrop,
                 set_wca,
                 cached_solid,
                 love_rose_brush,
@@ -410,16 +503,20 @@ impl GlassRenderer {
                 noise_brush,
                 last_composition_policy: (u32::MAX, 0),
                 last_rgn_state: None,
+                content_left_px: 0.0,
                 last_bounds: (0, 0, 0, 0),
                 last_px_size: (initial_w.max(4), initial_h.max(4)),
                 last_dpi_scale: 1.0,
                 topmost_applied: false,
+                previous_art: None,
+                art_opacity: 1.0,
                 cached_art_key: String::new(),
                 cached_art_rev: 0,
                 cached_art_bmp: None,
                 cached_art_brush: None,
                 cached_art_glow: None,
                 cached_art_palette: None,
+                previous_palette: None,
                 cached_art_avg: None,
                 cached_clip_bmps: RefCell::new(HashMap::new()),
                 cached_lin2_brushes: RefCell::new(HashMap::with_capacity(64)),
@@ -427,6 +524,7 @@ impl GlassRenderer {
                 cached_multi_lin3_brushes: RefCell::new(HashMap::with_capacity(16)),
                 cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
                 cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
+                lyric_layouts: RefCell::default(),
                 last_measured_lyric: String::new(),
                 last_measured_lyric_w: 136.0,
                 utf16_scratch: RefCell::new(Vec::with_capacity(128)),
@@ -434,14 +532,17 @@ impl GlassRenderer {
         }
     }
 
-    /// Applies always-on Windows Acrylic blur and native DWM shadow/rounding in Liquid Glass mode,
-    /// or disables DWM backdrop composition & drop shadow in OLED Black mode for pure #000000 blending.
-    pub fn sync_frosted_glass(
-        &mut self,
-        hwnd: HWND,
-        glass_frost: f32,
-        appearance_mode: AppearanceMode,
-    ) {
+    #[cfg(any(test, feature = "motion-preview"))]
+    pub fn backdrop_window(&self) -> HWND {
+        self.backdrop.hwnd
+    }
+
+    pub fn hide_backdrop(&mut self) {
+        self.backdrop.hide();
+    }
+
+    fn sync_frosted_glass(&mut self, glass_frost: f32, appearance_mode: AppearanceMode) {
+        let hwnd = self.backdrop.hwnd;
         let (accent_state, gradient_color) = match appearance_mode {
             AppearanceMode::OledBlack => (ACCENT_DISABLED, 0),
             AppearanceMode::LiquidGlass => {
@@ -520,38 +621,40 @@ impl GlassRenderer {
         self.last_composition_policy = next_policy;
     }
 
-    fn sync_window_region(
-        &mut self,
-        hwnd: HWND,
-        appearance_mode: AppearanceMode,
-        px_w: i32,
-        px_h: i32,
-        dpi_scale: f32,
-    ) {
-        unsafe {
-            match appearance_mode {
-                AppearanceMode::OledBlack => {
-                    let diam = (16.0 * dpi_scale).round().max(4.0) as i32;
-                    let target = (AppearanceMode::OledBlack, px_w, px_h, diam);
-                    if self.last_rgn_state != Some(target) {
-                        let rgn = CreateRoundRectRgn(0, 0, px_w + 1, px_h + 1, diam, diam);
-                        if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, false) == 0 {
-                            let _ = DeleteObject(HGDIOBJ(rgn.0));
-                        }
-                        self.last_rgn_state = Some(target);
-                    }
-                }
-                AppearanceMode::LiquidGlass => {
-                    if self.last_rgn_state.map(|s| s.0) == Some(AppearanceMode::OledBlack) {
-                        let _ = SetWindowRgn(hwnd, None, false);
-                        self.last_rgn_state = Some((AppearanceMode::LiquidGlass, 0, 0, 0));
-                    }
-                }
-            }
-        }
+    // Keep the HWND and its backing store stationary throughout the animation.
+    // Allow four DIPs for spring overshoot and use an even width for centering.
+    pub fn surface_size(scale: f32) -> (u32, u32) {
+        let w = ((metrics::SPLIT_SIZE.0 + 4.0) * scale).ceil() as u32;
+        let h = ((metrics::SETTINGS_SIZE.1 + metrics::NOTCH_TOP_BLEED + 4.0) * scale).ceil();
+        ((w + 1) & !1, h as u32)
     }
 
-    /// Logical DIP dimensions of the HWND client canvas.
+    pub fn content_x(&self, client_x: f32) -> f32 {
+        (client_x - self.content_left_px) / self.last_dpi_scale
+    }
+
+    // The region clips both acrylic and input. Windows owns the HRGN on success.
+    fn sync_window_region(&mut self, hwnd: HWND, rect: (i32, i32, i32, i32)) -> Result<()> {
+        if self.last_rgn_state == Some(rect) {
+            return Ok(());
+        }
+        let (left, right, height, diameter) = rect;
+        unsafe {
+            let region = CreateRoundRectRgn(left, 0, right + 1, height + 1, diameter, diameter);
+            if region.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            if SetWindowRgn(hwnd, region, false) == 0 {
+                let error = windows::core::Error::from_win32();
+                let _ = DeleteObject(HGDIOBJ(region.0));
+                return Err(error);
+            }
+        }
+        self.last_rgn_state = Some(rect);
+        Ok(())
+    }
+
+    /// Visible shell size, including the portion above the monitor.
     pub fn canvas_size_dips(state: &AppState) -> (f32, f32) {
         let top_bleed = match state.config.posture {
             Posture::Notch => metrics::NOTCH_TOP_BLEED,
@@ -560,14 +663,14 @@ impl GlassRenderer {
         (state.anim_w, state.anim_h + top_bleed)
     }
 
-    /// Screen pixel bounds `(x, y, w, h)` for the HWND centered at top of `monitor_rect`.
+    /// Visible bounds used for outside clicks, independent of the larger backing surface.
     pub fn target_screen_bounds(
         state: &AppState,
         monitor_rect: RECT,
         dpi_scale: f32,
     ) -> (i32, i32, i32, i32) {
         let (cw, ch) = Self::canvas_size_dips(state);
-        let px_w = (cw * dpi_scale).ceil().max(4.0) as i32;
+        let px_w = 2 * (cw * dpi_scale * 0.5).ceil().max(2.0) as i32;
         let px_h = (ch * dpi_scale).ceil().max(4.0) as i32;
 
         let mon_cx = (monitor_rect.left + monitor_rect.right) / 2;
@@ -599,13 +702,28 @@ impl GlassRenderer {
         } else {
             AppearanceMode::LiquidGlass
         };
-        self.sync_frosted_glass(hwnd, state.config.glass_frost, effective_mode);
-        self.sync_album_art(&state.live.media);
+        self.sync_frosted_glass(state.config.glass_frost, effective_mode);
+        let media = &state.live.media;
+        if media.active && (media.art_rev != self.cached_art_rev || media.art_key != self.cached_art_key) {
+            if let Some(pair) = self.cached_art_bmp.take().zip(self.cached_art_brush.take()) {
+                self.previous_art = Some(pair);
+                self.previous_palette = self.cached_art_palette;
+            }
+            if self.previous_art.is_some() || media.art.is_some() {
+                state.artwork_mix = 0.0;
+            }
+        }
+        self.sync_album_art(media);
+        self.art_opacity = smooth(0.0, 1.0, state.artwork_mix);
+        if self.art_opacity >= 1.0 || !media.active {
+            self.previous_art = None;
+            self.previous_palette = None;
+        }
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
         }
         if state.lyrics_mode && state.has_synced_lyrics() {
-            let line = state.active_lyric_text().1;
+            let line = state.displayed_lyric();
             let measured = if line.is_empty() {
                 136.0
             } else if line == self.last_measured_lyric {
@@ -617,13 +735,25 @@ impl GlassRenderer {
                 self.last_measured_lyric_w = w;
                 w
             };
-            if (measured - state.lyric_display_width).abs() > 1.0 {
-                state.lyric_display_width = measured;
-            }
+            state.fit_lyric_width(measured, std::time::Instant::now());
         }
 
-        let (dst_x, dst_y, px_w, px_h) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
+        let (x, dst_y, width, height) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
+        let (surface_w, surface_h) = Self::surface_size(dpi_scale);
+        let px_w = (surface_w as i32).max(width);
+        let px_h = (surface_h as i32).max(height);
+        let left = (px_w - width) / 2;
+        let dst_x = x - left;
         let bounds = (dst_x, dst_y, px_w, px_h);
+        let diameter = (16.0 * dpi_scale).round().max(4.0) as i32;
+        let region = (left, left + width, height, diameter);
+        // Clip before exposing a larger HWND or drawing a smaller shell.
+        // Reveal new pixels only after Direct2D has painted them.
+        if self.last_bounds != bounds || self.last_rgn_state.is_some_and(
+            |(l, r, h, _)| left >= l && left + width <= r && height <= h,
+        ) {
+            self.sync_window_region(hwnd, region)?;
+        }
 
         unsafe {
             if bounds != self.last_bounds {
@@ -641,7 +771,7 @@ impl GlassRenderer {
                     self.topmost_applied = true;
                     HWND_TOPMOST
                 };
-                let _ = SetWindowPos(hwnd, z_after, dst_x, dst_y, px_w, px_h, flags);
+                SetWindowPos(hwnd, z_after, dst_x, dst_y, px_w, px_h, flags)?;
                 self.last_bounds = bounds;
             }
 
@@ -654,9 +784,10 @@ impl GlassRenderer {
                 self.last_px_size = new_px;
             }
         }
-        self.sync_window_region(hwnd, effective_mode, px_w, px_h, dpi_scale);
 
         let (cw, ch) = Self::canvas_size_dips(state);
+        // Keep the fractional center independent of the rounded Win32 region.
+        self.content_left_px = (px_w as f32 - cw * dpi_scale) * 0.5;
         let top_offset = match state.config.posture {
             Posture::Notch => metrics::NOTCH_TOP_BLEED,
             Posture::FloatingPill => 0.0,
@@ -686,63 +817,23 @@ impl GlassRenderer {
                 M12: 0.0,
                 M21: 0.0,
                 M22: dpi_scale,
-                M31: 0.0,
+                M31: self.content_left_px,
                 M32: 0.0,
             };
             self.rt.SetTransform(&scale_mtx);
 
-            self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)?;
-
             self.push_clip(RectF::new(0.0, 0.0, cw, ch));
-            let exp = state.expand_progress;
-            if exp <= 0.01 {
-                shell::draw_compact_notch(self, state, &tokens, body_rect)?;
-            } else if exp >= 0.99 {
-                shell::draw_expanded_shell(self, state, &tokens, body_rect)?;
-            } else {
-                let comp_alpha = (1.0 - (exp / 0.24)).clamp(0.0, 1.0);
-                if comp_alpha > 0.01 {
-                    let s = 1.0 - exp * 0.06;
-                    self.set_local_transform(
-                        0.0,
-                        0.0,
-                        s,
-                        body_rect.x + body_rect.w * 0.5,
-                        body_rect.y + body_rect.h * 0.5,
-                    );
-                    let comp_tokens = tokens.with_alpha(comp_alpha);
-                    let hit_start = state.hit_regions.len();
-                    shell::draw_compact_notch(self, state, &comp_tokens, body_rect)?;
-                    if state.expanded {
-                        state.hit_regions.truncate(hit_start);
-                    }
-                    self.reset_local_transform();
-                }
-
-                let raw_exp = ((exp - 0.14) / 0.80).clamp(0.0, 1.0);
-                let ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
-                if ease > 0.01 {
-                    let s = 0.94 + 0.06 * ease;
-                    let dy = -6.0 * (1.0 - ease);
-                    self.set_local_transform(
-                        0.0,
-                        dy,
-                        s,
-                        body_rect.x + body_rect.w * 0.5,
-                        body_rect.y + 20.0,
-                    );
-                    let exp_tokens = tokens.with_alpha(ease);
-                    let hit_start = state.hit_regions.len();
-                    shell::draw_expanded_shell(self, state, &exp_tokens, body_rect)?;
-                    if !state.expanded {
-                        state.hit_regions.truncate(hit_start);
-                    }
-                    self.reset_local_transform();
-                }
-            }
+            let result = self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
+                .and_then(|_| self.draw_panel(state, &tokens, body_rect));
             self.pop_clip();
-
             self.rt.EndDraw(None, None)?;
+            result?;
+            self.sync_window_region(hwnd, region)?;
+            if effective_mode == AppearanceMode::LiquidGlass {
+                self.backdrop.sync(hwnd, (x, dst_y, width, height))?;
+            } else {
+                self.hide_backdrop();
+            }
             let _ = ValidateRect(hwnd, None);
         }
 
@@ -750,34 +841,78 @@ impl GlassRenderer {
         Ok(())
     }
 
-    pub fn set_local_transform(&self, dx: f32, dy: f32, scale: f32, cx: f32, cy: f32) {
-        let d = self.last_dpi_scale;
-        let mtx = windows::Foundation::Numerics::Matrix3x2 {
-            M11: scale * d,
-            M12: 0.0,
-            M21: 0.0,
-            M22: scale * d,
-            M31: (cx * (1.0 - scale) + dx) * d,
-            M32: (cy * (1.0 - scale) + dy) * d,
-        };
-        unsafe {
-            self.rt.SetTransform(&mtx);
+    fn lyrics_palette(&self, ambient: D2D1_COLOR_F) -> ArtLiquidPalette {
+        let end = self.cached_art_palette.unwrap_or_else(|| palette_from_seed(ambient));
+        let Some(start) = self.previous_palette else { return end };
+        let mix = self.art_opacity;
+        ArtLiquidPalette {
+            light_a: lerp_color(start.light_a, end.light_a, mix),
+            light_b: lerp_color(start.light_b, end.light_b, mix),
+            mid: lerp_color(start.mid, end.mid, mix),
+            dark_a: lerp_color(start.dark_a, end.dark_a, mix),
+            dark_b: lerp_color(start.dark_b, end.dark_b, mix),
         }
     }
 
-    pub fn reset_local_transform(&self) {
-        let d = self.last_dpi_scale;
-        let mtx = windows::Foundation::Numerics::Matrix3x2 {
-            M11: d,
-            M12: 0.0,
-            M21: 0.0,
-            M22: d,
-            M31: 0.0,
-            M32: 0.0,
-        };
+    // Composite the whole subtree once. Bitmaps, custom glows and text then
+    // share the same fade, without multiplying foreground alpha twice.
+    pub fn fade(&self, rect: RectF, opacity: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        if opacity <= 0.001 { return Ok(()); }
+        if opacity >= 0.999 { return draw(); }
         unsafe {
-            self.rt.SetTransform(&mtx);
+            self.rt.PushLayer(&D2D1_LAYER_PARAMETERS {
+                contentBounds: to_d2d_rect(rect),
+                opacity,
+                ..Default::default()
+            }, None);
         }
+        let result = draw();
+        unsafe { self.rt.PopLayer(); }
+        result
+    }
+
+    fn draw_panel(&self, state: &mut AppState, tokens: &ThemeTokens, body: RectF) -> Result<()> {
+        let t = state.expand_progress;
+        if t <= 0.0 {
+            return shell::draw_compact_notch(self, state, tokens, body, false);
+        }
+        let (pw, ph) = state.panel_size();
+        // Keep all line breaks, nav widths and column anchors at their destination
+        // sizes while the HWND reveals the scene from its top center.
+        let panel = RectF::new((body.w - pw) * 0.5, body.y, pw, ph);
+        let (cw, ch) = state.compact_origin;
+        let compact = RectF::new((body.w - cw) * 0.5, body.y, cw, ch);
+        let shared_art = t < 1.0 && state.live.media.active
+            && matches!(state.panel_view(), PanelView::Lyrics(crate::config::LyricsLayout::Split))
+            && state.previous_view.is_none();
+        let moving_cover = shared_art.then(|| {
+            let scale = (ch / metrics::COMPACT_MEDIA_HEIGHT).clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE);
+            let start = RectF::new(compact.x + 8.0 * scale, compact.y + (ch - 26.0 * scale) * 0.5,
+                26.0 * scale, 26.0 * scale);
+            let end = lyrics::split_art_rect(shell::content_rect(panel));
+            let art = start.interpolate(end, t);
+            let radius = 6.5 * scale + (12.0 - 6.5 * scale) * t;
+            (art, radius)
+        });
+        let outgoing = 1.0 - smooth(0.02, 0.39, t);
+        let reveal = smooth(0.29, 0.94, t);
+        self.fade(compact, outgoing, || {
+            shell::draw_compact_notch(self, state, tokens, compact, shared_art)
+        })?;
+        state.hit_regions.clear();
+        self.fade(panel, reveal, || {
+            shell::draw_expanded_shell(self, state, tokens, panel, moving_cover.map(|(rect, _)| rect))
+        })?;
+        if let Some((art, radius)) = moving_cover {
+            lyrics::draw_cover(self, tokens, art, radius)?;
+        }
+        if !state.expanded || reveal < 0.65 {
+            state.hit_regions.clear();
+            if !state.expanded {
+                state.hit_regions.push(crate::state::HitRegion { rect: body, action: HitAction::ExpandPill });
+            }
+        }
+        Ok(())
     }
 
     pub fn push_scale_at(
@@ -833,21 +968,16 @@ impl GlassRenderer {
             } else {
                 0.0
             };
-            let lyrics_backdrop_alpha = if state.expand_progress > 0.14 {
-                let raw_exp = ((state.expand_progress - 0.14) / 0.80).clamp(0.0, 1.0);
-                let exp_ease = raw_exp * raw_exp * (3.0 - 2.0 * raw_exp);
-                let tab_t = state.spring_tab.value.clamp(0.0, 1.0);
-                let t = if !state.settings_open && state.active_tab == TabId::Lyrics {
-                    tab_t
-                } else if !state.settings_open && state.prev_tab == Some(TabId::Lyrics) {
-                    1.0 - tab_t
-                } else {
-                    0.0
+            let tab_t = smooth(0.0, 1.0, state.spring_tab.value);
+            let lyrics = matches!(state.panel_view(), PanelView::Lyrics(_));
+            let was_lyrics = matches!(state.previous_view, Some(PanelView::Lyrics(_)));
+            let lyrics_backdrop_alpha = smooth(0.06, 0.93, state.expand_progress)
+                * match (was_lyrics, lyrics) {
+                    (true, true) => 1.0,
+                    (false, true) => tab_t,
+                    (true, false) => 1.0 - tab_t,
+                    _ => 0.0,
                 };
-                exp_ease * t
-            } else {
-                0.0
-            };
 
             let oled_t = tokens.oled_t.clamp(0.0, 1.0);
             let glass_t = 1.0 - oled_t;
@@ -885,18 +1015,11 @@ impl GlassRenderer {
                 if state.live.media.active && lyrics_backdrop_alpha < 0.995 && !compact_banner {
                     let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                     let mut inner = glow_base;
-                    inner.a = if state.expand_progress < 0.35 {
-                        0.22 * glass_t
-                    } else {
-                        0.11 * (1.0 - lyrics_backdrop_alpha) * glass_t
-                    };
+                    let blend = smooth(0.0, 0.8, state.expand_progress);
+                    inner.a = (0.22 - 0.11 * blend) * (1.0 - lyrics_backdrop_alpha) * glass_t;
                     let mut outer = glow_base;
                     outer.a = 0.0;
-                    let gx = if state.expand_progress < 0.35 {
-                        body.x + 26.0
-                    } else {
-                        body.x + 96.0
-                    };
+                    let gx = body.x + 26.0 + 70.0 * blend;
                     let gy = body.y + body.h * 0.5;
                     let rx = (cw * 0.45).max(80.0);
                     let ry = (ch * 0.85).max(40.0);
@@ -1043,80 +1166,53 @@ impl GlassRenderer {
     ) -> Result<()> {
         unsafe {
             let brush = self.radial_gradient_brush(cx, cy, rx, ry, inner, outer)?;
-            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
-            self.rt.FillGeometry(&geom, &brush, None);
+            if radius == 0.0 && outer.a == 0.0 {
+                // The transparent outer stop contributes nothing beyond the ellipse.
+                let bounds = RectF::new(cx - rx, cy - ry, rx * 2.0, ry * 2.0);
+                if let Some(area) = bounds.intersect(rect) {
+                    self.rt.FillRectangle(&to_d2d_rect(area), &brush);
+                }
+            } else {
+                let geom = self.cached_rounded_rect_geometry(rect, radius)?;
+                self.rt.FillGeometry(&geom, &brush, None);
+            }
         }
         Ok(())
     }
 
-    /// Fills a rounded rectangle with a multi-stop linear gradient between `p0` and `p1`.
-    pub fn draw_rounded_multi_gradient(
+    // The lyric backdrop is rectangular. Keep its animated opacity separate
+    // from the color stops so a reveal can reuse the same gradient brush.
+    fn draw_lyrics_gradient(
         &self,
         rect: RectF,
-        radius: f32,
         p0: D2D_POINT_2F,
         p1: D2D_POINT_2F,
-        stops: &[D2D1_GRADIENT_STOP],
+        stops: &[D2D1_GRADIENT_STOP; 3],
+        opacity: f32,
     ) -> Result<()> {
-        if stops.is_empty() {
-            return Ok(());
-        }
+        let key = multi3_key(stops);
+        let mut cache = self.cached_multi_lin3_brushes.borrow_mut();
         unsafe {
-            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
-            if stops.len() == 3 {
-                let common_alpha = stops[0].color.a;
-                let uniform_alpha = common_alpha > 1e-5
-                    && (stops[1].color.a - common_alpha).abs() < 1e-6
-                    && (stops[2].color.a - common_alpha).abs() < 1e-6;
-                let (norm_stops, opacity) = if uniform_alpha {
-                    let mut s = [stops[0], stops[1], stops[2]];
-                    for stop in &mut s {
-                        stop.color.a = 1.0;
-                    }
-                    (s, common_alpha.clamp(0.0, 1.0))
-                } else {
-                    ([stops[0], stops[1], stops[2]], 1.0)
-                };
-                let key = multi3_key(&norm_stops);
-                let mut cache = self.cached_multi_lin3_brushes.borrow_mut();
-                let brush = if let Some(existing) = cache.get(&key) {
-                    existing.SetStartPoint(p0);
-                    existing.SetEndPoint(p1);
-                    existing.SetOpacity(opacity);
-                    existing.clone()
-                } else {
-                    if cache.len() >= 64 {
-                        cache.clear();
-                    }
+            if cache.len() >= 64 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            let brush = match cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
                     let collection = self.rt.CreateGradientStopCollection(
-                        &norm_stops,
-                        D2D1_GAMMA_1_0,
-                        D2D1_EXTEND_MODE_CLAMP,
+                        stops, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP,
                     )?;
                     let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                         startPoint: p0,
                         endPoint: p1,
                     };
-                    let created = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
-                    created.SetOpacity(opacity);
-                    cache.insert(key, created.clone());
-                    created
-                };
-                self.rt.FillGeometry(&geom, &brush, None);
-                return Ok(());
-            }
-
-            let collection = self.rt.CreateGradientStopCollection(
-                stops,
-                D2D1_GAMMA_1_0,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: p0,
-                endPoint: p1,
+                    e.insert(self.rt.CreateLinearGradientBrush(&props, None, &collection)?)
+                }
             };
-            let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
-            self.rt.FillGeometry(&geom, &brush, None);
+            brush.SetStartPoint(p0);
+            brush.SetEndPoint(p1);
+            brush.SetOpacity(opacity.clamp(0.0, 1.0));
+            self.rt.FillRectangle(&to_d2d_rect(rect), &*brush);
         }
         Ok(())
     }
@@ -1376,13 +1472,23 @@ impl GlassRenderer {
 
     /// Draws cached album art inside a rounded rectangle. Returns false if no art is available.
     pub fn draw_album_art(&self, rect: RectF, radius: f32) -> Result<bool> {
-        let (Some(ref bmp), Some(ref brush)) = (&self.cached_art_bmp, &self.cached_art_brush) else {
-            return Ok(false);
-        };
+        if let Some((bitmap, brush)) = &self.previous_art {
+            let opacity = if self.cached_art_bmp.is_some() { 1.0 } else { 1.0 - self.art_opacity };
+            self.paint_cover(bitmap, brush, rect, radius, opacity);
+        }
+        if let (Some(bmp), Some(brush)) = (&self.cached_art_bmp, &self.cached_art_brush) {
+            self.paint_cover(bmp, brush, rect, radius, self.art_opacity);
+            return Ok(true);
+        }
+        Ok(self.previous_art.is_some())
+    }
+
+    fn paint_cover(&self, bmp: &ID2D1Bitmap, brush: &ID2D1BitmapBrush, rect: RectF, radius: f32, opacity: f32) {
         unsafe {
+            brush.SetOpacity(opacity);
             let sz = bmp.GetSize();
             if sz.width <= 0.0 || sz.height <= 0.0 {
-                return Ok(false);
+                return;
             }
             let scale = (rect.w / sz.width).max(rect.h / sz.height);
             let draw_w = sz.width * scale;
@@ -1403,7 +1509,6 @@ impl GlassRenderer {
             };
             self.rt.FillRoundedRectangle(&rr, brush);
         }
-        Ok(true)
     }
 
     /// Draws a cached `DecodedThumb` (e.g. clipboard image) inside `rect`, creating its D2D bitmap & brush once.
@@ -1739,70 +1844,45 @@ impl GlassRenderer {
         }
     }
 
-    pub fn measure_wrapped_text_height(
-        &self,
-        text: &str,
-        format: &IDWriteTextFormat,
-        max_width: f32,
-    ) -> f32 {
-        let mut wide = self.utf16_scratch.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-        if wide.is_empty() {
-            return 0.0;
-        }
-        unsafe {
-            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, format, max_width.max(40.0), 300.0)
-            else {
-                return 0.0;
-            };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
-                metrics.height.ceil()
-            } else {
-                0.0
+    // A small window around the visible lines. Font identity includes the
+    // compact no-wrap format. The caller sets alignment for each draw.
+    fn lyric_layout(&self, text: &str, format: &IDWriteTextFormat, width: f32)
+        -> Option<std::cell::Ref<'_, LyricLayout>>
+    {
+        let width = width.max(4.0);
+        let mut cache = self.lyric_layouts.borrow_mut();
+        let index = if let Some(index) = cache.iter().position(|item|
+            item.width == width && item.format == *format && item.text == text
+        ) {
+            index
+        } else {
+            let mut wide = self.utf16_scratch.borrow_mut();
+            wide.clear();
+            wide.extend(text.encode_utf16());
+            let spans = find_standalone_love_ranges(text);
+            unsafe {
+                let layout = self.dwrite_factory.CreateTextLayout(&wide, format, width, 1024.0).ok()?;
+                apply_love_font_spans(&layout, &spans, format.GetFontSize());
+                for &(start, len) in &spans {
+                    let range = DWRITE_TEXT_RANGE { startPosition: start, length: len };
+                    let _ = layout.SetDrawingEffect(&self.love_rose_brush, range);
+                }
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics).ok()?;
+                if cache.len() == 48 { cache.pop_front(); }
+                cache.push_back(LyricLayout {
+                    text: text.to_owned(), format: format.clone(), width,
+                    height: metrics.height.ceil(), layout, spans,
+                });
             }
-        }
+            cache.len() - 1
+        };
+        drop(cache);
+        Some(std::cell::Ref::map(self.lyric_layouts.borrow(), |items| &items[index]))
     }
 
-    /// Measures wrapped lyric height accounting for inline Segoe Script "love" spans.
-    pub fn measure_lyric_wrapped_height(
-        &self,
-        text: &str,
-        format: &IDWriteTextFormat,
-        max_width: f32,
-    ) -> f32 {
-        let love_ranges = find_standalone_love_ranges(text);
-        if love_ranges.is_empty() {
-            return self.measure_wrapped_text_height(text, format, max_width);
-        }
-        let mut wide = self.utf16_scratch.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-        if wide.is_empty() {
-            return 0.0;
-        }
-        unsafe {
-            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, format, max_width.max(40.0), 300.0)
-            else {
-                return 0.0;
-            };
-            apply_love_font_spans(&layout, &love_ranges, format.GetFontSize());
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
-                metrics.height.ceil()
-            } else {
-                0.0
-            }
-        }
+    pub fn measure_lyric_wrapped_height(&self, text: &str, format: &IDWriteTextFormat, width: f32) -> f32 {
+        self.lyric_layout(text, format, width).map_or(0.0, |line| line.height)
     }
 
     pub fn draw_text(
@@ -1906,43 +1986,23 @@ impl GlassRenderer {
         align: TextAlign,
         love_glow_boost: f32,
     ) -> Result<()> {
-        let love_ranges = find_standalone_love_ranges(text);
-        if love_ranges.is_empty() {
+        let Some(line) = self.lyric_layout(text, format, rect.w) else {
             return self.draw_text(text, format, rect, color, align);
-        }
-
-        let mut wide = self.utf16_scratch.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-
+        };
+        let layout = &line.layout;
         unsafe {
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(&wide, format, rect.w.max(4.0), rect.h.max(4.0))
-            else {
-                return self.draw_text(text, format, rect, color, align);
+            let alignment = match align {
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::RightCenter => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
             };
-            match align {
-                TextAlign::LeftCenter => {
-                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                }
-                TextAlign::Center => {
-                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                }
-                TextAlign::RightCenter => {
-                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                }
-                TextAlign::LeftTop => {
-                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                }
-            }
-
-            let base_size = format.GetFontSize();
-            apply_love_font_spans(&layout, &love_ranges, base_size);
+            let paragraph = match align {
+                TextAlign::LeftTop => DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                _ => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            };
+            if layout.GetMaxHeight() != rect.h { layout.SetMaxHeight(rect.h.max(1.0))?; }
+            if layout.GetTextAlignment() != alignment { layout.SetTextAlignment(alignment)?; }
+            if layout.GetParagraphAlignment() != paragraph { layout.SetParagraphAlignment(paragraph)?; }
 
             let boost = love_glow_boost.clamp(0.0, 1.0);
             let warm_rose = D2D1_COLOR_F {
@@ -1955,13 +2015,7 @@ impl GlassRenderer {
             self.love_rose_brush.SetColor(&rose_fg);
 
             let glow_a = (color.a * (0.20 + 0.80 * boost)).clamp(0.0, 1.0);
-            for &(start, len) in &love_ranges {
-                let range = DWRITE_TEXT_RANGE {
-                    startPosition: start,
-                    length: len,
-                };
-                let _ = layout.SetDrawingEffect(&self.love_rose_brush, range);
-
+            for &(start, len) in &line.spans {
                 if glow_a > 0.02 {
                     let mut hit_buf = [DWRITE_HIT_TEST_METRICS::default(); 4];
                     let mut actual = 0u32;
@@ -2010,7 +2064,7 @@ impl GlassRenderer {
                     x: rect.x,
                     y: rect.y,
                 },
-                &layout,
+                layout,
                 &base_brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );

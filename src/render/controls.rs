@@ -26,32 +26,23 @@ pub fn draw_controls_tab(
     let t = state.subview_anim.clamp(0.0, 1.0);
     renderer.push_clip(content);
 
-    if t <= 0.005 {
-        draw_main_controls(renderer, state, tokens, content, true)?;
-    } else if t >= 0.995 {
-        draw_picker_view(renderer, state, tokens, content, state.active_picker, true)?;
-    } else {
+    let result = (|| {
         let ease = t * t * (3.0 - 2.0 * t);
-        let main_interactive = state.subview_target < 0.5;
-
+        let entering_main = state.subview_target < 0.5;
         let main_rect = content.offset(-ease * 34.0, 0.0);
-        let main_tokens = tokens.with_alpha(1.0 - ease);
-        draw_main_controls(renderer, state, &main_tokens, main_rect, main_interactive)?;
-
+        renderer.fade(content, 1.0 - ease, || {
+            draw_main_controls(renderer, state, tokens, main_rect, entering_main && ease < 0.4)
+        })?;
         let picker_rect = content.offset((1.0 - ease) * 44.0, 0.0);
-        let picker_tokens = tokens.with_alpha(ease);
-        draw_picker_view(
-            renderer,
-            state,
-            &picker_tokens,
-            picker_rect,
-            state.active_picker,
-            !main_interactive,
-        )?;
-    }
-
+        renderer.fade(content, ease, || {
+            draw_picker_view(
+                renderer, state, tokens, picker_rect, state.active_picker,
+                !entering_main && ease > 0.6,
+            )
+        })
+    })();
     renderer.pop_clip();
-    Ok(())
+    result
 }
 
 fn draw_picker_view(

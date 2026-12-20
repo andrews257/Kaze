@@ -1,9 +1,9 @@
 use crate::config::LyricsLayout;
 use crate::render::{
-    controls::format_mm_ss, icons, lerp_color, palette_from_seed, GlassRenderer, TextAlign,
+    controls::format_mm_ss, icons, lerp_color, GlassRenderer, TextAlign,
 };
 use crate::state::{AppState, HitAction, HitRegion, RectF};
-use crate::theme::ThemeTokens;
+use crate::theme::{metrics, ThemeTokens};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F};
 use windows::core::Result;
 
@@ -16,10 +16,12 @@ pub fn draw_lyrics_tab(
     state: &mut AppState,
     tokens: &ThemeTokens,
     content: RectF,
+    layout: LyricsLayout,
+    moving_cover: Option<RectF>,
 ) -> Result<()> {
-    match state.config.lyrics_layout {
+    match layout {
         LyricsLayout::Stacked => draw_stacked_lyrics_tab(renderer, state, tokens, content),
-        LyricsLayout::Split => draw_split_lyrics_tab(renderer, state, tokens, content),
+        LyricsLayout::Split => draw_split_lyrics_tab(renderer, state, tokens, content, moving_cover),
     }
 }
 
@@ -48,9 +50,12 @@ fn draw_stacked_lyrics_tab(
         (stage.w - 28.0).max(80.0),
         (stage.h - 16.0).max(40.0),
     );
-    draw_stacked_scrolling_lyrics(
+    renderer.push_clip(clip_rect);
+    let result = draw_stacked_scrolling_lyrics(
         renderer, state, tokens, clip_rect, view_alpha, ambient,
-    )?;
+    );
+    renderer.pop_clip();
+    result?;
 
     draw_bottom_bar(renderer, state, tokens, bar)?;
     Ok(())
@@ -61,13 +66,15 @@ fn draw_split_lyrics_tab(
     state: &mut AppState,
     tokens: &ThemeTokens,
     content: RectF,
+    moving_cover: Option<RectF>,
 ) -> Result<()> {
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
 
     // Subtle top-right corner icons (unobtrusive until hovered, matching Apple Music)
     let util_y = content.y + 12.0;
-    let right_edge = content.x + content.w - 14.0;
+    let inset = (content.w + 32.0 - state.anim_w).max(0.0) * 0.5;
+    let right_edge = content.x + content.w - 14.0 - inset;
     let toggle_rect = RectF::new(right_edge - 24.0, util_y, 24.0, 22.0);
     draw_compact_lyrics_button(renderer, state, tokens, toggle_rect, true)?;
 
@@ -75,20 +82,29 @@ fn draw_split_lyrics_tab(
     draw_layout_toggle_button(renderer, state, tokens, layout_rect, true)?;
 
     // Left half: artwork, centered track info, inline scrubber, and minimal transport
-    let left_col_w = (content.w * 0.42).clamp(300.0, 344.0);
-    let art_size = (content.h * 0.48).clamp(168.0, 204.0);
-    let left_pane = RectF::new(content.x, content.y, left_col_w, content.h);
-    draw_split_controls_pane(renderer, state, tokens, left_pane, art_size, view_alpha, ambient)?;
+    let left_pane = split_pane(content);
+    let art = split_art_rect(content);
+    draw_split_controls_pane(renderer, state, tokens, left_pane, art, view_alpha, ambient, moving_cover)?;
 
-    // Right half: full-height scrolling lyrics with dynamic wrapped-line spacing
-    let right_x = content.x + left_col_w + 6.0;
+    let right_x = content.x + left_pane.w + 6.0;
     let lyrics_clip = RectF::new(
         right_x,
         content.y + 8.0,
         (content.x + content.w - 18.0 - right_x).max(220.0),
         (content.h - 16.0).max(160.0),
     );
-    draw_split_scrolling_lyrics(renderer, state, tokens, lyrics_clip, view_alpha, ambient)?;
+    // Scale the column as a unit while space opens up, retaining all line breaks.
+    let scale = if moving_cover.is_some() {
+        (1.0 - (inset - 20.0).max(0.0) / lyrics_clip.w).clamp(0.65, 1.0)
+    } else {
+        1.0
+    };
+    let prev = renderer.push_scale_at(scale, right_x, lyrics_clip.y);
+    renderer.push_clip(lyrics_clip);
+    let result = draw_split_scrolling_lyrics(renderer, state, tokens, lyrics_clip, view_alpha, ambient);
+    renderer.pop_clip();
+    renderer.restore_transform(prev);
+    result?;
 
     Ok(())
 }
@@ -147,9 +163,7 @@ fn draw_fullbleed_lyrics_mesh(
     if view_alpha <= 0.005 {
         return Ok(());
     }
-    let palette = renderer
-        .cached_art_palette
-        .unwrap_or_else(|| palette_from_seed(ambient));
+    let palette = renderer.lyrics_palette(ambient);
     let pulse = if state.live.media.playing {
         state.liquid_pulse.clamp(0.0, 1.0)
     } else {
@@ -170,15 +184,17 @@ fn draw_fullbleed_lyrics_mesh(
     };
 
     let mut g_top = palette.mid;
-    g_top.a = if oled { 0.0 } else { 0.075 * view_alpha };
+    g_top.a = if oled { 0.0 } else { 0.075 };
     let mut g_mid = if oled {
         palette.mid
     } else {
         lerp_color(palette.mid, palette.light_a, 0.45)
     };
-    g_mid.a = (if oled { 0.18 } else { 0.24 }) * view_alpha;
-    let mut g_bot = lerp_color(palette.light_a, palette.light_b, 0.5 + 0.5 * s1);
-    g_bot.a = (if oled { 0.24 } else { 0.23 }) * view_alpha;
+    g_mid.a = if oled { 0.18 } else { 0.24 };
+    // Bound the cache for the faint color drift. Pool positions remain continuous.
+    let shade = ((0.5 + 0.5 * s1) * 31.0).round() / 31.0;
+    let mut g_bot = lerp_color(palette.light_a, palette.light_b, shade);
+    g_bot.a = if oled { 0.24 } else { 0.23 };
     let grad_stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
@@ -194,9 +210,8 @@ fn draw_fullbleed_lyrics_mesh(
         },
     ];
     let mid_x = full.x + full.w * 0.5;
-    renderer.draw_rounded_multi_gradient(
+    renderer.draw_lyrics_gradient(
         full,
-        0.0,
         D2D_POINT_2F {
             x: mid_x,
             y: grad_top_y,
@@ -206,6 +221,7 @@ fn draw_fullbleed_lyrics_mesh(
             y: full.y + full.h,
         },
         &grad_stops,
+        view_alpha,
     )?;
 
     let clamp_ry = |py: f32, ry: f32| -> f32 {
@@ -349,8 +365,6 @@ fn draw_stacked_scrolling_lyrics(
     view_alpha: f32,
     ambient: D2D1_COLOR_F,
 ) -> Result<()> {
-    renderer.push_clip(clip_rect);
-
     let stage_cx = clip_rect.x + clip_rect.w * 0.5;
     let stage_cy = clip_rect.y + clip_rect.h * 0.5;
     let active_cy = clip_rect.y + clip_rect.h * 0.33;
@@ -377,7 +391,6 @@ fn draw_stacked_scrolling_lyrics(
             sub_col,
             TextAlign::Center,
         )?;
-        renderer.pop_clip();
         return Ok(());
     }
 
@@ -410,7 +423,6 @@ fn draw_stacked_scrolling_lyrics(
             sub_col,
             TextAlign::Center,
         )?;
-        renderer.pop_clip();
         return Ok(());
     }
 
@@ -433,7 +445,6 @@ fn draw_stacked_scrolling_lyrics(
             sub_col,
             TextAlign::Center,
         )?;
-        renderer.pop_clip();
         return Ok(());
     }
 
@@ -452,7 +463,9 @@ fn draw_stacked_scrolling_lyrics(
         }
     }
 
-    for (i, line) in lines.iter().enumerate() {
+    let lo = (scroll - 1.6).max(0.0) as usize;
+    let hi = ((scroll + 4.6) as usize).min(lines.len());
+    for (i, line) in lines.iter().enumerate().take(hi).skip(lo) {
         let rel = i as f32 - scroll;
         if !(-1.60..=3.60).contains(&rel) {
             continue;
@@ -477,19 +490,19 @@ fn draw_stacked_scrolling_lyrics(
 
             let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 32.0, text_w, 64.0);
             let prev = renderer.push_scale_at(scale, stage_cx, y);
-            renderer.draw_lyric_text(
+            let result = renderer.draw_lyric_text(
                 &line.text,
                 &renderer.font_lyric_active,
                 line_rect,
                 color,
                 TextAlign::Center,
                 focus_ease,
-            )?;
+            );
             renderer.restore_transform(prev);
+            result?;
         }
     }
 
-    renderer.pop_clip();
     Ok(())
 }
 
@@ -501,8 +514,6 @@ fn draw_split_scrolling_lyrics(
     view_alpha: f32,
     ambient: D2D1_COLOR_F,
 ) -> Result<()> {
-    renderer.push_clip(clip_rect);
-
     let text_x = clip_rect.x + 2.0;
     let text_w = (clip_rect.w - 44.0).clamp(200.0, 426.0);
     let stage_cy = clip_rect.y + clip_rect.h * 0.5;
@@ -533,7 +544,6 @@ fn draw_split_scrolling_lyrics(
             sub_col,
             TextAlign::LeftCenter,
         )?;
-        renderer.pop_clip();
         return Ok(());
     }
 
@@ -566,7 +576,6 @@ fn draw_split_scrolling_lyrics(
             sub_col,
             TextAlign::LeftCenter,
         )?;
-        renderer.pop_clip();
         return Ok(());
     }
 
@@ -589,12 +598,10 @@ fn draw_split_scrolling_lyrics(
             sub_col,
             TextAlign::LeftCenter,
         )?;
-        renderer.pop_clip();
         return Ok(());
     }
 
     if lines.is_empty() {
-        renderer.pop_clip();
         return Ok(());
     }
 
@@ -602,14 +609,18 @@ fn draw_split_scrolling_lyrics(
     let frac = scroll - base as f32;
     let lo = (base - 5).max(0) as usize;
     let hi = ((base + 6).max(0) as usize).min(lines.len() - 1);
+    if lo > hi {
+        return Ok(());
+    }
     let count = hi - lo + 1;
     let row_gap = 18.0;
     let min_scale = 0.85;
 
-    let mut eff_h = vec![30.0f32; count];
-    let mut focus_eases = vec![0.0f32; count];
-    let mut scales = vec![min_scale; count];
-    let mut rels = vec![0.0f32; count];
+    // Five previous lines, the anchor and six upcoming lines.
+    let mut eff_h = [30.0f32; 12];
+    let mut focus_eases = [0.0f32; 12];
+    let mut scales = [min_scale; 12];
+    let mut rels = [0.0f32; 12];
 
     for idx in 0..count {
         let i = lo + idx;
@@ -630,7 +641,7 @@ fn draw_split_scrolling_lyrics(
         rels[idx] = rel;
     }
 
-    let mut ys = vec![active_cy; count];
+    let mut ys = [active_cy; 12];
     if base < 0 {
         // Pre-line-0 intro: anchor line 0 below active_cy smoothly
         let d0 = eff_h[0] + row_gap;
@@ -707,19 +718,19 @@ fn draw_split_scrolling_lyrics(
             let box_h = (h / scale) + 24.0;
             let line_rect = RectF::new(text_x, y - box_h * 0.5, text_w, box_h);
             let prev = renderer.push_scale_at(scale, text_x, y);
-            renderer.draw_lyric_text(
+            let result = renderer.draw_lyric_text(
                 &line.text,
                 lyric_font,
                 line_rect,
                 color,
                 TextAlign::LeftCenter,
                 focus_ease,
-            )?;
+            );
             renderer.restore_transform(prev);
+            result?;
         }
     }
 
-    renderer.pop_clip();
     Ok(())
 }
 
@@ -759,20 +770,40 @@ fn split_edge_fade(y: f32, h: f32, clip_rect: RectF) -> f32 {
     }
 }
 
+fn split_pane(content: RectF) -> RectF {
+    RectF::new(content.x, content.y, (content.w * 0.42).clamp(300.0, 344.0), content.h)
+}
+
+pub(super) fn split_art_rect(content: RectF) -> RectF {
+    let pane = split_pane(content);
+    let size = (pane.h * 0.48).clamp(168.0, 204.0);
+    // Reserve the sync row while lyrics load so the cover stays anchored.
+    let top = ((pane.h - size - 156.0) * 0.5).max(18.0);
+    RectF::new(pane.x + (pane.w - size) * 0.5, pane.y + top, size, size)
+}
+
+pub(super) fn draw_cover(renderer: &GlassRenderer, tokens: &ThemeTokens, rect: RectF, radius: f32) -> Result<()> {
+    if !renderer.draw_album_art(rect, radius)? {
+        renderer.draw_rounded_card(rect, radius, tokens.nav_pill_hover, None)?;
+        icons::draw_music_note(renderer, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, tokens.accent)?;
+    }
+    renderer.draw_rounded_card(rect, radius, D2D1_COLOR_F::default(), Some(tokens.card_rim_top))
+}
+
 fn draw_split_controls_pane(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     pane: RectF,
-    art_size: f32,
+    art_rect: RectF,
     view_alpha: f32,
     ambient: D2D1_COLOR_F,
+    moving_cover: Option<RectF>,
 ) -> Result<()> {
     let has_lyrics = state.has_synced_lyrics();
-    let stack_h = art_size + 16.0 + 38.0 + 14.0 + 16.0 + 12.0 + 30.0 + if has_lyrics { 30.0 } else { 0.0 };
-    let top_y = pane.y + ((pane.h - stack_h) * 0.5).max(18.0);
-    let cx = pane.x + pane.w * 0.5;
-    let art_rect = RectF::new(cx - art_size * 0.5, top_y, art_size, art_size);
+    let cover = moving_cover.unwrap_or(art_rect);
+    let cx = cover.x + cover.w * 0.5;
+    let art_size = art_rect.w;
 
     let glass_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
     if glass_glow > 0.01 {
@@ -790,32 +821,12 @@ fn draw_split_controls_pane(
         )?;
     }
 
-    if !renderer.draw_album_art(art_rect, 12.0)? {
-        renderer.draw_glass_card(
-            art_rect,
-            12.0,
-            tokens.nav_pill_active_top,
-            tokens.nav_pill_active_bottom,
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )?;
-        icons::draw_music_note(renderer, cx, art_rect.y + art_rect.h * 0.5, ambient)?;
-    } else {
-        renderer.draw_rounded_card(
-            art_rect,
-            12.0,
-            D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            },
-            Some(tokens.card_rim_top),
-        )?;
+    if moving_cover.is_none() {
+        draw_cover(renderer, tokens, art_rect, 12.0)?;
     }
 
     // Centered Title & Artist directly under the artwork (Apple Music style)
-    let title_y = art_rect.y + art_rect.h + 16.0;
+    let title_y = cover.y + cover.h + 16.0;
     let info_w = (pane.w - 36.0).max(160.0);
     let title = if state.live.media.title.is_empty() {
         "Now Playing"
@@ -828,10 +839,15 @@ fn draw_split_controls_pane(
         state.live.media.artist.as_str()
     };
 
+    let text_alpha = if moving_cover.is_some() {
+        view_alpha * crate::render::smooth(0.45, 0.78, state.expand_progress)
+    } else {
+        view_alpha
+    };
     let mut title_col = tokens.text_primary;
-    title_col.a *= view_alpha;
+    title_col.a *= text_alpha;
     let mut artist_col = lerp_color(tokens.text_secondary, tokens.text_primary, 0.10);
-    artist_col.a *= 0.72 * view_alpha;
+    artist_col.a *= 0.72 * text_alpha;
 
     renderer.draw_text(
         title,
@@ -848,69 +864,84 @@ fn draw_split_controls_pane(
         TextAlign::Center,
     )?;
 
-    // Inline timestamps + sleek progress scrubber matching Apple Music
-    let dur = state.live.media.duration_secs;
-    let pos = state.current_playback_pos().min(dur.max(0.0));
-    let (pos_str, dur_str) = if dur > 0.5 {
-        (format_mm_ss(pos), format_mm_ss(dur))
+    // Reveal the whole transport only when it fits below the growing cover.
+    let bottom = title_y + if has_lyrics { 135.0 } else { 108.0 };
+    let room = state.anim_h + pane.y - metrics::NAV_BAR_HEIGHT - 10.0 - bottom;
+    let alpha = if moving_cover.is_some() {
+        crate::render::smooth(0.0, 40.0, room)
     } else {
-        ("--:--".to_string(), "--:--".to_string())
+        1.0
     };
-    let row_y = title_y + 52.0;
-    let total_scrubber_w = (art_size + 18.0).min(pane.w - 32.0);
-    let time_w = 32.0;
-    let time_gap = 8.0;
-    let bar_w = (total_scrubber_w - (time_w + time_gap) * 2.0).max(80.0);
-    let scrubber_x = cx - total_scrubber_w * 0.5;
-    let bar_x = scrubber_x + time_w + time_gap;
-    let bar_y = row_y + 6.5;
+    let start = state.hit_regions.len();
+    renderer.fade(pane, alpha, || {
+        // Inline timestamps + sleek progress scrubber matching Apple Music
+        let dur = state.live.media.duration_secs;
+        let pos = state.current_playback_pos().min(dur.max(0.0));
+        let (pos_str, dur_str) = if dur > 0.5 {
+            (format_mm_ss(pos), format_mm_ss(dur))
+        } else {
+            ("--:--".to_string(), "--:--".to_string())
+        };
+        let row_y = title_y + 52.0;
+        let total_scrubber_w = (art_size + 18.0).min(pane.w - 32.0);
+        let time_w = 32.0;
+        let time_gap = 8.0;
+        let bar_w = (total_scrubber_w - (time_w + time_gap) * 2.0).max(80.0);
+        let scrubber_x = cx - total_scrubber_w * 0.5;
+        let bar_x = scrubber_x + time_w + time_gap;
+        let bar_y = row_y + 6.5;
 
-    let mut time_col = tokens.text_secondary;
-    time_col.a *= 0.65 * view_alpha;
-    renderer.draw_text(
-        &pos_str,
-        &renderer.font_micro,
-        RectF::new(scrubber_x, row_y, time_w, 16.0),
-        time_col,
-        TextAlign::RightCenter,
-    )?;
-    renderer.draw_text(
-        &dur_str,
-        &renderer.font_micro,
-        RectF::new(bar_x + bar_w + time_gap, row_y, time_w, 16.0),
-        time_col,
-        TextAlign::LeftCenter,
-    )?;
-
-    let mut track_col = tokens.text_primary;
-    track_col.a = 0.18 * view_alpha;
-    renderer.draw_rounded_card(RectF::new(bar_x, bar_y, bar_w, 3.0), 1.5, track_col, None)?;
-
-    let ratio = if dur > 0.5 {
-        (pos / dur).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    if ratio > 0.0 {
-        let fill_w = (bar_w * ratio).max(3.0);
-        let mut fill_col = tokens.text_primary;
-        fill_col.a = 0.86 * view_alpha;
-        renderer.draw_rounded_card(RectF::new(bar_x, bar_y, fill_w, 3.0), 1.5, fill_col, None)?;
-    }
-
-    // Minimal clean transport glyphs centered beneath scrubber
-    let btn_cy = row_y + 34.0;
-    draw_transport_controls(renderer, state, tokens, cx, btn_cy, 34.0, 28.0, 14.0, true)?;
-
-    // Quiet sync nudge below transport if synced lyrics exist
-    if has_lyrics {
-        let sync_cy = btn_cy + 29.0;
-        let minus_rect = RectF::new(cx - 42.0, sync_cy - 10.0, 20.0, 20.0);
-        let offset_rect = RectF::new(cx - 19.0, sync_cy - 10.0, 38.0, 20.0);
-        let plus_rect = RectF::new(cx + 22.0, sync_cy - 10.0, 20.0, 20.0);
-        draw_sync_nudge_controls(
-            renderer, state, tokens, minus_rect, offset_rect, plus_rect, true,
+        let mut time_col = tokens.text_secondary;
+        time_col.a *= 0.65 * view_alpha;
+        renderer.draw_text(
+            &pos_str,
+            &renderer.font_micro,
+            RectF::new(scrubber_x, row_y, time_w, 16.0),
+            time_col,
+            TextAlign::RightCenter,
         )?;
+        renderer.draw_text(
+            &dur_str,
+            &renderer.font_micro,
+            RectF::new(bar_x + bar_w + time_gap, row_y, time_w, 16.0),
+            time_col,
+            TextAlign::LeftCenter,
+        )?;
+
+        let mut track_col = tokens.text_primary;
+        track_col.a = 0.18 * view_alpha;
+        renderer.draw_rounded_card(RectF::new(bar_x, bar_y, bar_w, 3.0), 1.5, track_col, None)?;
+
+        let ratio = if dur > 0.5 {
+            (pos / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if ratio > 0.0 {
+            let fill_w = (bar_w * ratio).max(3.0);
+            let mut fill_col = tokens.text_primary;
+            fill_col.a = 0.86 * view_alpha;
+            renderer.draw_rounded_card(RectF::new(bar_x, bar_y, fill_w, 3.0), 1.5, fill_col, None)?;
+        }
+
+        // Minimal clean transport glyphs centered beneath scrubber
+        let btn_cy = row_y + 34.0;
+        draw_transport_controls(renderer, state, tokens, cx, btn_cy, 34.0, 28.0, 14.0, true)?;
+
+        // Quiet sync nudge below transport if synced lyrics exist
+        if has_lyrics {
+            let sync_cy = btn_cy + 29.0;
+            let minus_rect = RectF::new(cx - 42.0, sync_cy - 10.0, 20.0, 20.0);
+            let offset_rect = RectF::new(cx - 19.0, sync_cy - 10.0, 38.0, 20.0);
+            let plus_rect = RectF::new(cx + 22.0, sync_cy - 10.0, 20.0, 20.0);
+            draw_sync_nudge_controls(
+                renderer, state, tokens, minus_rect, offset_rect, plus_rect, true,
+            )?;
+        }
+        Ok(())
+    })?;
+    if alpha < 0.6 {
+        state.hit_regions.truncate(start);
     }
 
     Ok(())

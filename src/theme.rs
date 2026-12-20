@@ -299,6 +299,8 @@ impl ThemeTokens {
 
 /// Shared layout geometry constants in logical DIPs.
 pub mod metrics {
+    pub const SPLIT_SIZE: (f32, f32) = (840.0, 496.0);
+    pub const SETTINGS_SIZE: (f32, f32) = (720.0, 504.0);
     /// Hidden top tuck above y=0 in Notch posture so DWM's top rounded corners sit off-screen,
     /// leaving the visible notch 100% flush with the top bezel.
     pub const NOTCH_TOP_BLEED: f32 = 10.0;

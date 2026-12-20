@@ -2,7 +2,7 @@ use crate::render::{
     apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, lerp_color, lyrics, power,
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
-use crate::state::{AppState, BatteryBannerKind, HitAction, HitRegion, RectF, TabId};
+use crate::state::{AppState, PanelView, BatteryBannerKind, HitAction, HitRegion, RectF, TabId};
 use crate::theme::{metrics, rgba, ThemeTokens};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
@@ -15,6 +15,7 @@ pub fn draw_compact_notch(
     state: &mut AppState,
     tokens: &ThemeTokens,
     body: RectF,
+    shared_art: bool,
 ) -> Result<()> {
     state.hit_regions.push(HitRegion {
         rect: body,
@@ -28,24 +29,17 @@ pub fn draw_compact_notch(
     }
 
     if !state.live.media.active {
-        return draw_compact_idle_notch(renderer, state, tokens, body);
+        let alpha = 1.0 - crate::render::smooth(0.0, 0.95, state.spring_media.value);
+        return renderer.fade(body, alpha, || draw_compact_idle_notch(renderer, state, tokens, body));
     }
 
     // Smoothly fade in compact media content as the notch widens
-    let media_hover_t = state
-        .hover_t(HitAction::ExpandPill)
-        .max(state.hover_t(HitAction::ToggleLyrics))
-        .max(state.hover_t(HitAction::MediaPrev))
-        .max(state.hover_t(HitAction::MediaPlayPause))
-        .max(state.hover_t(HitAction::MediaNext));
-    let s = if state.expand_progress <= 0.02 {
-        (body.h / metrics::COMPACT_MEDIA_HEIGHT).clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE)
-    } else {
-        1.0 + (metrics::COMPACT_MEDIA_HOVER_SCALE - 1.0) * media_hover_t
-    };
+    let s = (body.h / metrics::COMPACT_MEDIA_HEIGHT)
+        .clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE);
     let unscaled_body = RectF::new(body.x, body.y, body.w / s, body.h / s);
 
-    let media_alpha = ((unscaled_body.w - 190.0) / 80.0).clamp(0.0, 1.0);
+    let media_alpha = ((unscaled_body.w - 190.0) / 80.0).clamp(0.0, 1.0)
+        .min(crate::render::smooth(0.0, 0.8, state.spring_media.value));
     if media_alpha <= 0.01 {
         return Ok(());
     }
@@ -57,7 +51,9 @@ pub fn draw_compact_notch(
         None
     };
 
-    let res = draw_compact_media_inner(renderer, state, tokens, unscaled_body, media_alpha);
+    let res = renderer.fade(unscaled_body, media_alpha, || {
+        draw_compact_media_inner(renderer, state, tokens, unscaled_body, shared_art)
+    });
 
     if let Some(mtx) = prev_mtx {
         renderer.restore_transform(mtx);
@@ -71,6 +67,9 @@ pub fn draw_compact_notch(
         }
     }
 
+    if media_alpha < 0.6 {
+        state.hit_regions.truncate(hit_start);
+    }
     res
 }
 
@@ -480,30 +479,15 @@ fn draw_compact_media_inner(
     state: &mut AppState,
     tokens: &ThemeTokens,
     body: RectF,
-    media_alpha: f32,
+    shared_art: bool,
 ) -> Result<()> {
-    let mt = tokens.with_alpha(media_alpha);
-    let ambient = renderer.cached_art_glow.unwrap_or(mt.accent);
-    let mut ambient_tint = ambient;
-    ambient_tint.a *= media_alpha;
+    let mt = *tokens;
+    let ambient_tint = renderer.cached_art_glow.unwrap_or(mt.accent);
 
     let art_rect = RectF::new(body.x + 8.0, body.y + (body.h - 26.0) * 0.5, 26.0, 26.0);
-    if !renderer.draw_album_art(art_rect, 6.5)? {
-        renderer.draw_rounded_card(art_rect, 6.5, mt.nav_pill_hover, None)?;
-        icons::draw_music_note(
-            renderer,
-            art_rect.x + art_rect.w * 0.5,
-            art_rect.y + art_rect.h * 0.5,
-            ambient_tint,
-        )?;
+    if !shared_art {
+        lyrics::draw_cover(renderer, tokens, art_rect, 6.5)?;
     }
-    // Delicate specular rim on album art
-    renderer.draw_rounded_card(
-        art_rect,
-        6.5,
-        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
-        Some(mt.card_rim_top),
-    )?;
 
     let has_lyrics = state.has_synced_lyrics();
     let lyrics_active = state.lyrics_mode && has_lyrics;
@@ -599,9 +583,20 @@ fn draw_compact_media_inner(
         let lt = state.spring_lyric.value.clamp(0.0, 1.0);
         let ease = lt * lt * (3.0 - 2.0 * lt);
         let dy = (1.0 - ease) * 8.0;
-        let line = state.active_lyric_text().1.to_string();
+        let line = state.displayed_lyric();
         let text_rect = RectF::new(title_x, body.y + 2.0, title_w, body.h - 4.0);
 
+        if ease < 0.999 {
+            if let Some(old) = state.previous_lyric.and_then(|i| state.live.lyrics.lines.get(i)) {
+                let mut ink = mt.text_primary;
+                ink.a *= 1.0 - ease;
+                renderer.push_clip(text_rect);
+                let result = renderer.draw_lyric_text(&old.text, &renderer.font_label,
+                    text_rect.offset(0.0, -8.0 * ease), ink, TextAlign::LeftCenter, 0.0);
+                renderer.pop_clip();
+                result?;
+            }
+        }
         if line.is_empty() {
             // Flowing liquid wave animation for explicit `.lrc` instrumental break markers
             let pitch = 5.4;
@@ -646,11 +641,11 @@ fn draw_compact_media_inner(
             }
         } else {
             let mut color = lerp_color(mt.text_primary, ambient_tint, 0.14);
-            color.a *= (0.18 + 0.82 * ease).clamp(0.0, 1.0);
+            color.a *= if state.previous_lyric.is_some() { ease } else { 0.18 + 0.82 * ease };
 
             renderer.push_clip(text_rect);
             renderer.draw_lyric_text(
-                &line,
+                line,
                 &renderer.font_label,
                 text_rect.offset(0.0, dy),
                 color,
@@ -729,6 +724,109 @@ fn draw_compact_btn_bg(
 
 /// Renders the expanded unified navigation dock with gliding tab capsule and smooth transitions.
 pub fn draw_expanded_shell(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    moving_cover: Option<RectF>,
+) -> Result<()> {
+    // Let the dock travel with the visible shell. Keep the columns below
+    // at their natural widths so the lyrics never rewrap during expansion.
+    let width = state.anim_w.min(body.w);
+    let dock_alpha = crate::render::smooth(580.0, 675.0, width);
+    if dock_alpha > 0.001 {
+        let dock = RectF::new(body.x + (body.w - width) * 0.5, body.y, width, body.h);
+        let start = state.hit_regions.len();
+        draw_navigation(renderer, state, &tokens.with_alpha(dock_alpha), dock)?;
+        if dock_alpha < 0.6 {
+            state.hit_regions.truncate(start);
+        }
+    }
+
+    let content = content_rect(body);
+    let t = crate::render::smooth(0.0, 1.0, state.spring_tab.value);
+    let current = state.panel_view();
+    renderer.push_clip(content);
+    let result = (|| {
+        if let Some(old) = state.previous_view.filter(|_| t < 0.999) {
+            let start = state.hit_regions.len();
+            let (w, h) = state.previous_size;
+            let old_body = RectF::new(body.x + (body.w - w) * 0.5, body.y, w, h);
+            let old_content = content_rect(old_body).offset(-state.tab_dir * 10.0 * t, 0.0);
+            renderer.fade(content, 1.0 - t, || {
+                draw_view(renderer, state, tokens, old_content, old, None)
+            })?;
+            state.hit_regions.truncate(start);
+            state.volume_slider_rect = None;
+            state.mic_volume_slider_rect = None;
+            state.brightness_slider_rect = None;
+            state.frost_slider_rect = None;
+        }
+        let start = state.hit_regions.len();
+        let offset = 1.0 - t;
+        let incoming = if state.settings_open {
+            content.offset(0.0, 8.0 * offset)
+        } else {
+            content.offset(state.tab_dir * 12.0 * offset, 0.0)
+        };
+        renderer.fade(content, t, || {
+            draw_view(renderer, state, tokens, incoming, current, moving_cover)
+        })?;
+        if t < 0.6 {
+            state.hit_regions.truncate(start);
+        } else {
+            let mut index = 0;
+            state.hit_regions.retain_mut(|hit| {
+                index += 1;
+                if index <= start {
+                    return true;
+                }
+                if let Some(visible) = hit.rect.intersect(content) {
+                    hit.rect = visible;
+                    return true;
+                }
+                false
+            });
+        }
+        Ok(())
+    })();
+    renderer.pop_clip();
+    result
+}
+
+pub(super) fn content_rect(body: RectF) -> RectF {
+    RectF::new(body.x + 16.0, body.y + metrics::NAV_BAR_HEIGHT + 10.0,
+        body.w - 32.0, body.h - metrics::NAV_BAR_HEIGHT - 22.0)
+}
+
+fn draw_view(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    content: RectF,
+    view: PanelView,
+    moving_cover: Option<RectF>,
+) -> Result<()> {
+    let tab = match view {
+        PanelView::Settings => return settings::draw_settings_view(renderer, state, tokens, content),
+        PanelView::Lyrics(layout) => return lyrics::draw_lyrics_tab(renderer, state, tokens, content, layout, moving_cover),
+        PanelView::Tab(tab) => tab,
+    };
+    match tab {
+        TabId::Controls => controls::draw_controls_tab(renderer, state, tokens, content)?,
+        TabId::Lyrics => unreachable!("lyrics layout is part of the view"),
+        TabId::Power => power::draw_power_tab(renderer, state, tokens, content)?,
+        TabId::Stats => stats::draw_stats_tab(renderer, state, tokens, content)?,
+        TabId::Clipboard => clipboard::draw_clipboard_tab(renderer, state, tokens, content)?,
+        TabId::Today => today::draw_today_tab(renderer, state, tokens, content)?,
+        TabId::Apps => apps::draw_apps_tab(renderer, state, tokens, content)?,
+        TabId::Wallpaper => wallpaper::draw_wallpaper_tab(renderer, state, tokens, content)?,
+        TabId::Shelf => shelf::draw_shelf_tab(renderer, state, tokens, content)?,
+    }
+    Ok(())
+}
+
+fn draw_navigation(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
@@ -868,9 +966,9 @@ pub fn draw_expanded_shell(
         });
 
         if *tab == state.active_tab {
-            state.tab_pill_target = Some((tab_rect.x, tab_rect.w));
+            state.tab_pill_target = Some((tab_rect.x - body.x, tab_rect.w));
             if !state.tab_pill_init {
-                state.tab_pill_x.set(tab_rect.x);
+                state.tab_pill_x.set(tab_rect.x - body.x);
                 state.tab_pill_w.set(tab_rect.w);
                 state.tab_pill_init = true;
             }
@@ -890,7 +988,7 @@ pub fn draw_expanded_shell(
     if state.tab_pill_init && pill_alpha > 0.01 {
         let pt = tokens.with_alpha(pill_alpha);
         let pill_rect = RectF::new(
-            state.tab_pill_x.value,
+            body.x + state.tab_pill_x.value,
             nav_y,
             state.tab_pill_w.value.max(30.0),
             nav_h,
@@ -954,81 +1052,6 @@ pub fn draw_expanded_shell(
                 None,
             );
         }
-    }
-
-    let content = RectF::new(
-        body.x + 16.0,
-        body.y + metrics::NAV_BAR_HEIGHT + 10.0,
-        body.w - 32.0,
-        body.h - metrics::NAV_BAR_HEIGHT - 22.0,
-    );
-
-    renderer.push_clip(content);
-    let t = state.spring_tab.value.clamp(0.0, 1.0);
-    let ease = t * t * (3.0 - 2.0 * t);
-
-    if ease >= 0.995 {
-        if state.settings_open {
-            settings::draw_settings_view(renderer, state, tokens, content)?;
-        } else {
-            draw_tab_content(renderer, state, tokens, content, state.active_tab, true)?;
-        }
-    } else {
-        let alpha = (0.14 + 0.86 * ease).clamp(0.0, 1.0);
-        let in_tokens = tokens.with_alpha(alpha);
-        let dx = if state.settings_open {
-            0.0
-        } else {
-            state.tab_dir * 16.0 * (1.0 - ease)
-        };
-        let dy = if state.settings_open {
-            (1.0 - ease) * 8.0
-        } else {
-            0.0
-        };
-        let scale = 0.982 + 0.018 * ease;
-
-        renderer.set_local_transform(
-            dx,
-            dy,
-            scale,
-            content.x + content.w * 0.5,
-            content.y + content.h * 0.5,
-        );
-        if state.settings_open {
-            settings::draw_settings_view(renderer, state, &in_tokens, content)?;
-        } else {
-            draw_tab_content(renderer, state, &in_tokens, content, state.active_tab, true)?;
-        }
-        renderer.reset_local_transform();
-    }
-    renderer.pop_clip();
-
-    Ok(())
-}
-
-fn draw_tab_content(
-    renderer: &GlassRenderer,
-    state: &mut AppState,
-    tokens: &ThemeTokens,
-    content: RectF,
-    tab: TabId,
-    interactive: bool,
-) -> Result<()> {
-    let hit_start = state.hit_regions.len();
-    match tab {
-        TabId::Controls => controls::draw_controls_tab(renderer, state, tokens, content)?,
-        TabId::Lyrics => lyrics::draw_lyrics_tab(renderer, state, tokens, content)?,
-        TabId::Power => power::draw_power_tab(renderer, state, tokens, content)?,
-        TabId::Stats => stats::draw_stats_tab(renderer, state, tokens, content)?,
-        TabId::Clipboard => clipboard::draw_clipboard_tab(renderer, state, tokens, content)?,
-        TabId::Today => today::draw_today_tab(renderer, state, tokens, content)?,
-        TabId::Apps => apps::draw_apps_tab(renderer, state, tokens, content)?,
-        TabId::Wallpaper => wallpaper::draw_wallpaper_tab(renderer, state, tokens, content)?,
-        TabId::Shelf => shelf::draw_shelf_tab(renderer, state, tokens, content)?,
-    }
-    if !interactive {
-        state.hit_regions.truncate(hit_start);
     }
     Ok(())
 }
