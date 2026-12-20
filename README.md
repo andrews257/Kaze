@@ -13,6 +13,10 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 ![Built with](https://img.shields.io/badge/built%20with-Rust-orange)
 ![No Electron](https://img.shields.io/badge/no-Electron%20%2F%20WebView-brightgreen)
 
+<br>
+
+[![Download Kaze](https://img.shields.io/badge/Download%20for%20Windows-Latest%20Release-5CE0A8?style=for-the-badge&logo=windows&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest)
+
 </div>
 
 > **Status: early release (v0.1.0).** Kaze is new and rough around the edges. Bug reports and feedback are very welcome.
