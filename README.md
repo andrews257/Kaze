@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **v0.1.1 is in development.** Bug reports and feedback are very welcome.
+> **v0.2.0 is in development.** Bug reports and feedback are very welcome.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
