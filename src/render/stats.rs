@@ -347,10 +347,12 @@ fn draw_top_apps_card(
             StatsSort::Ram => (app.ram_mb / max_ram).clamp(0.0, 1.0),
         };
         if ratio > 0.02 {
+            let mut bar_fill = tokens.accent_soft_bottom;
+            bar_fill.a *= 0.55;
             renderer.draw_rounded_card(
                 RectF::new(row.x, row.y, (row.w * ratio).max(8.0), row.h),
                 8.0,
-                tokens.accent_soft_bottom,
+                bar_fill,
                 None,
             )?;
         }
@@ -373,7 +375,7 @@ fn draw_top_apps_card(
             &renderer.font_mono,
             RectF::new(row.x + row.w - 126.0, row.y, 52.0, row.h),
             if state.stats_sort == StatsSort::Cpu {
-                tokens.accent
+                tokens.accent_text
             } else {
                 tokens.text_secondary
             },
@@ -390,7 +392,7 @@ fn draw_top_apps_card(
             &renderer.font_mono,
             RectF::new(row.x + row.w - 72.0, row.y, 62.0, row.h),
             if state.stats_sort == StatsSort::Ram {
-                tokens.accent
+                tokens.accent_text
             } else {
                 tokens.text_secondary
             },

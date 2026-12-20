@@ -38,6 +38,49 @@ fn lerp_rgba(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     }
 }
 
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+}
+
+/// Gently lifts dark/saturated accent colors toward white for readable small text
+/// on dark smoked glass and OLED black while preserving bright/balanced accents as-is.
+fn readable_accent_text(accent: RgbColor, alpha: f32) -> D2D1_COLOR_F {
+    let base = rgb_with_alpha(accent, alpha);
+    const MIN_LUM: f32 = 0.28;
+    if relative_luminance(base.r, base.g, base.b) >= MIN_LUM {
+        return base;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 0.72f32;
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5;
+        let r = base.r + (1.0 - base.r) * mid;
+        let g = base.g + (1.0 - base.g) * mid;
+        let b = base.b + (1.0 - base.b) * mid;
+        if relative_luminance(r, g, b) < MIN_LUM {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    D2D1_COLOR_F {
+        r: base.r + (1.0 - base.r) * hi,
+        g: base.g + (1.0 - base.g) * hi,
+        b: base.b + (1.0 - base.b) * hi,
+        a: alpha,
+    }
+}
+
 /// Centralized visual tokens for Kaze's layered dark liquid-glass surfaces.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
@@ -77,6 +120,8 @@ pub struct ThemeTokens {
     pub text_muted: D2D1_COLOR_F,
 
     pub accent: D2D1_COLOR_F,
+    /// Accent hue lifted when needed so small text stays readable on dark glass and OLED.
+    pub accent_text: D2D1_COLOR_F,
     pub accent_soft_top: D2D1_COLOR_F,
     pub accent_soft_bottom: D2D1_COLOR_F,
     pub accent_stroke: D2D1_COLOR_F,
@@ -146,6 +191,7 @@ impl ThemeTokens {
             text_muted: lerp_rgba(g.text_muted, o.text_muted, surf_t),
 
             accent: lerp_rgba(g.accent, o.accent, surf_t),
+            accent_text: lerp_rgba(g.accent_text, o.accent_text, surf_t),
             accent_soft_top: lerp_rgba(g.accent_soft_top, o.accent_soft_top, surf_t),
             accent_soft_bottom: lerp_rgba(g.accent_soft_bottom, o.accent_soft_bottom, surf_t),
             accent_stroke: lerp_rgba(g.accent_stroke, o.accent_stroke, surf_t),
@@ -159,10 +205,13 @@ impl ThemeTokens {
 
         let frost = cfg.glass_frost.clamp(0.0, 1.0);
 
-        let lum = 0.2126 * (accent.r as f32 / 255.0)
-            + 0.7152 * (accent.g as f32 / 255.0)
-            + 0.0722 * (accent.b as f32 / 255.0);
-        let accent_text_on = if lum > 0.56 {
+        let lum = relative_luminance(
+            accent.r as f32 / 255.0,
+            accent.g as f32 / 255.0,
+            accent.b as f32 / 255.0,
+        );
+        // Contrast threshold where dark ink outperforms white ink on solid accent fills.
+        let accent_text_on = if lum > 0.34 {
             rgba(12, 14, 18, 0.96)
         } else {
             rgba(248, 250, 252, 0.98)
@@ -200,9 +249,10 @@ impl ThemeTokens {
 
                 text_primary: rgba(255, 255, 255, 0.98),
                 text_secondary: rgba(208, 212, 220, 0.86),
-                text_muted: rgba(142, 148, 160, 0.78),
+                text_muted: rgba(158, 164, 176, 0.84),
 
                 accent: rgb_with_alpha(accent, 0.98),
+                accent_text: readable_accent_text(accent, 0.98),
                 accent_soft_top: rgb_with_alpha(accent, 0.16),
                 accent_soft_bottom: rgb_with_alpha(accent, 0.16),
                 accent_stroke: rgb_with_alpha(accent, 0.42),
@@ -244,9 +294,10 @@ impl ThemeTokens {
 
             text_primary: rgba(246, 248, 252, 0.97),
             text_secondary: rgba(206, 214, 228, 0.88),
-            text_muted: rgba(154, 164, 184, 0.78),
+            text_muted: rgba(168, 178, 198, 0.84),
 
             accent: rgb_with_alpha(accent, 0.96),
+            accent_text: readable_accent_text(accent, 0.96),
             accent_soft_top: rgb_with_alpha(accent, 0.24),
             accent_soft_bottom: rgb_with_alpha(accent, 0.09),
             accent_stroke: rgb_with_alpha(accent, 0.50),
@@ -288,6 +339,7 @@ impl ThemeTokens {
         scale(&mut self.text_secondary);
         scale(&mut self.text_muted);
         scale(&mut self.accent);
+        scale(&mut self.accent_text);
         scale(&mut self.accent_soft_top);
         scale(&mut self.accent_soft_bottom);
         scale(&mut self.accent_stroke);
@@ -320,6 +372,36 @@ pub mod metrics {
     /// Uniform scale multiplier for the compact notch when hovered.
     pub const COMPACT_MEDIA_HOVER_SCALE: f32 = 1.14;
     pub const NAV_BAR_HEIGHT: f32 = 48.0;
-    /// Minimum expanded width so all 8 tabs + utility buttons always stay on one crisp line.
+    /// Minimum expanded width so all 9 tabs + utility buttons always stay on one crisp line.
     pub const MIN_EXPANDED_WIDTH: f32 = 656.0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_accents_lift_for_readable_text_while_bright_accents_stay_unchanged() {
+        let dark_red = RgbColor { r: 140, g: 38, b: 18 };
+        let lifted = readable_accent_text(dark_red, 0.96);
+        assert!(
+            relative_luminance(lifted.r, lifted.g, lifted.b) >= 0.275,
+            "dark accent text should lift to readable luminance"
+        );
+        assert!(lifted.r > lifted.g && lifted.g > lifted.b, "hue order should stay intact");
+
+        let bright_gold = RgbColor { r: 224, g: 204, b: 132 };
+        let kept = readable_accent_text(bright_gold, 0.96);
+        assert!((kept.r - bright_gold.r as f32 / 255.0).abs() < 0.001);
+        assert!((kept.g - bright_gold.g as f32 / 255.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn accent_text_on_uses_linearized_luminance() {
+        let cfg = AppConfig::default();
+        let dark = ThemeTokens::with_accent(&cfg, RgbColor { r: 140, g: 38, b: 18 });
+        assert!(dark.accent_text_on.r > 0.9, "dark accent fills need light text");
+        let bright = ThemeTokens::with_accent(&cfg, RgbColor { r: 224, g: 204, b: 132 });
+        assert!(bright.accent_text_on.r < 0.1, "bright accent fills need dark text");
+    }
 }

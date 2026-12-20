@@ -390,7 +390,7 @@ fn draw_connectivity_pod(
             &renderer.font_small,
             RectF::new(label_rect.x + 2.0, label_rect.y + 17.0, label_rect.w - 4.0, 15.0),
             if node.active {
-                tokens.accent
+                tokens.accent_text
             } else {
                 tokens.text_muted
             },
@@ -553,7 +553,7 @@ fn draw_display_squircle(
         &renderer.font_small,
         RectF::new(card.x + 6.0, card.y + 78.0, card.w - 12.0, 16.0),
         if active {
-            tokens.accent
+            tokens.accent_text
         } else {
             tokens.text_muted
         },
@@ -646,7 +646,7 @@ fn draw_now_playing_square(
         source_label,
         &renderer.font_label,
         RectF::new(info_x, np_card.y + 16.0, info_w, 17.0),
-        tokens.accent,
+        tokens.accent_text,
         TextAlign::LeftCenter,
     )?;
 
@@ -835,7 +835,7 @@ fn draw_now_playing_square(
                 "Lyrics",
                 &renderer.font_micro,
                 label_rect,
-                lerp_color(tokens.accent, tokens.text_primary, lyrics_hover * 0.28),
+                lerp_color(tokens.accent_text, tokens.text_primary, lyrics_hover * 0.28),
                 TextAlign::Center,
             )?;
         } else {
@@ -1176,7 +1176,7 @@ fn draw_wifi_picker(
                 &renderer.font_micro,
                 RectF::new(row.x + 42.0, row.y + 23.0, row.w - 116.0, 16.0),
                 if selected || net.connected {
-                    tokens.accent
+                    tokens.accent_text
                 } else {
                     tokens.text_muted
                 },
@@ -1188,7 +1188,7 @@ fn draw_wifi_picker(
                 &renderer.font_mono,
                 RectF::new(row.x + row.w - 72.0, row.y, 58.0, row.h),
                 if net.connected {
-                    tokens.accent
+                    tokens.accent_text
                 } else {
                     tokens.text_secondary
                 },
@@ -1619,7 +1619,7 @@ fn draw_bt_picker(
                 &renderer.font_micro,
                 RectF::new(row.x + 42.0, row.y + 23.0, row.w - 56.0, 16.0),
                 if selected || dev.connected {
-                    tokens.accent
+                    tokens.accent_text
                 } else {
                     tokens.text_muted
                 },
@@ -2123,7 +2123,7 @@ fn draw_audio_device_row(
             &renderer.font_small,
             RectF::new(row.x + row.w - 88.0, row.y, 74.0, row.h),
             if is_default {
-                tokens.accent
+                tokens.accent_text
             } else {
                 tokens.text_secondary
             },
