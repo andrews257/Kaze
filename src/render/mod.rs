@@ -153,6 +153,7 @@ struct LyricLayout {
     text: String,
     format: IDWriteTextFormat,
     width: f32,
+    natural_width: f32,
     height: f32,
     layout: IDWriteTextLayout,
     spans: Vec<(u32, u32)>,
@@ -216,6 +217,69 @@ pub(super) fn smooth(start: f32, end: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+const D2DERR_RECREATE_TARGET_HR: windows::core::HRESULT =
+    windows::core::HRESULT(0x8899_000Cu32 as i32);
+
+unsafe fn create_rt_resources(
+    d2d_factory: &ID2D1Factory,
+    hwnd: HWND,
+    initial_w: u32,
+    initial_h: u32,
+) -> Result<(
+    ID2D1HwndRenderTarget,
+    ID2D1SolidColorBrush,
+    ID2D1SolidColorBrush,
+    Option<ID2D1BitmapBrush>,
+)> {
+    let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+        hwnd,
+        pixelSize: D2D_SIZE_U {
+            width: initial_w.max(4),
+            height: initial_h.max(4),
+        },
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    };
+    let rt = d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+    let cached_solid = rt.CreateSolidColorBrush(
+        &D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        },
+        None,
+    )?;
+    let love_rose_brush = rt.CreateSolidColorBrush(
+        &D2D1_COLOR_F {
+            r: 1.0,
+            g: 0.68,
+            b: 0.80,
+            a: 1.0,
+        },
+        None,
+    )?;
+    let noise_brush = create_glass_grain_bitmap(&rt).and_then(|grain| {
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_WRAP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        };
+        rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
+    });
+    Ok((rt, cached_solid, love_rose_brush, noise_brush))
+}
+
 impl GlassRenderer {
     pub fn new(hwnd: HWND, initial_w: u32, initial_h: u32) -> Result<Self> {
         unsafe {
@@ -225,44 +289,8 @@ impl GlassRenderer {
             )?;
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: D2D_SIZE_U {
-                    width: initial_w.max(4),
-                    height: initial_h.max(4),
-                },
-                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-            };
-            let rt = d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
-            let cached_solid = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                },
-                None,
-            )?;
-            let love_rose_brush = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 0.68,
-                    b: 0.80,
-                    a: 1.0,
-                },
-                None,
-            )?;
+            let (rt, cached_solid, love_rose_brush, noise_brush) =
+                create_rt_resources(&d2d_factory, hwnd, initial_w, initial_h)?;
             let round_stroke = d2d_factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES {
                     startCap: D2D1_CAP_STYLE_ROUND,
@@ -275,14 +303,6 @@ impl GlassRenderer {
                 },
                 None,
             )?;
-            let noise_brush = create_glass_grain_bitmap(&rt).and_then(|grain| {
-                let props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                    extendModeX: D2D1_EXTEND_MODE_WRAP,
-                    extendModeY: D2D1_EXTEND_MODE_WRAP,
-                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                };
-                rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
-            });
 
             let font_title = create_text_format(
                 &dwrite_factory,
@@ -541,6 +561,52 @@ impl GlassRenderer {
         self.backdrop.hide();
     }
 
+    /// Forces window bounds, region, DWM acrylic policy, topmost z-order, and
+    /// backdrop sync to be re-applied on the next frame (e.g. after sleep/resume,
+    /// monitor/DPI change, or device-loss recovery).
+    pub fn invalidate_surface(&mut self) {
+        self.last_composition_policy = (u32::MAX, 0);
+        self.last_rgn_state = None;
+        self.last_bounds = (0, 0, 0, 0);
+        self.topmost_applied = false;
+        self.backdrop.bounds = None;
+    }
+
+    /// Recreates the Direct2D HWND render target and all RT-dependent brushes,
+    /// bitmaps, and text layouts referencing them while preserving AppState,
+    /// DirectWrite formats, factories, and the backdrop window.
+    pub fn recreate_target(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<()> {
+        let w = width.max(4);
+        let h = height.max(4);
+        let (rt, cached_solid, love_rose_brush, noise_brush) =
+            unsafe { create_rt_resources(&self.d2d_factory, hwnd, w, h)? };
+
+        self.rt = rt;
+        self.cached_solid = cached_solid;
+        self.love_rose_brush = love_rose_brush;
+        self.noise_brush = noise_brush;
+
+        self.previous_art = None;
+        self.cached_art_bmp = None;
+        self.cached_art_brush = None;
+        self.cached_art_key.clear();
+        self.cached_art_rev = 0;
+
+        self.cached_clip_bmps.borrow_mut().clear();
+        self.cached_lin2_brushes.borrow_mut().clear();
+        self.cached_lin3_brushes.borrow_mut().clear();
+        self.cached_multi_lin3_brushes.borrow_mut().clear();
+        self.cached_rad2_brushes.borrow_mut().clear();
+        // Lyric layouts hold drawing-effect references to the previous love_rose_brush.
+        self.lyric_layouts.borrow_mut().clear();
+        self.last_measured_lyric.clear();
+        self.last_measured_lyric_w = 136.0;
+
+        self.last_px_size = (w, h);
+        self.invalidate_surface();
+        Ok(())
+    }
+
     fn sync_frosted_glass(&mut self, glass_frost: f32, appearance_mode: AppearanceMode) {
         let hwnd = self.backdrop.hwnd;
         let (accent_state, gradient_color) = match appearance_mode {
@@ -688,8 +754,52 @@ impl GlassRenderer {
         (dst_x, base_y - slide_px, px_w, px_h)
     }
 
+    /// Updates the compact lyric pill target width from the current lyric line,
+    /// reusing the cached `NO_WRAP` DirectWrite layout (including Segoe Script "love" spans).
+    pub fn sync_compact_lyric_width(&mut self, state: &mut AppState) {
+        if state.expanded || !state.lyrics_mode || !state.has_synced_lyrics() {
+            return;
+        }
+        let line = state.active_lyric_text().1;
+        let measured = if line.is_empty() {
+            136.0
+        } else if line == self.last_measured_lyric {
+            self.last_measured_lyric_w
+        } else {
+            let w = self
+                .lyric_layout(line, &self.font_label, 1200.0)
+                .map(|layout| layout.natural_width)
+                .unwrap_or_else(|| self.measure_text_width(line, &self.font_label));
+            self.last_measured_lyric.clear();
+            self.last_measured_lyric.push_str(line);
+            self.last_measured_lyric_w = w;
+            w
+        };
+        state.fit_lyric_width(measured);
+    }
+
     /// Renders and presents Kaze cleanly at `monitor_rect` top-center.
     pub fn render_and_present(
+        &mut self,
+        hwnd: HWND,
+        state: &mut AppState,
+        monitor_rect: RECT,
+        dpi_scale: f32,
+    ) -> Result<()> {
+        for attempt in 0..2 {
+            match self.render_and_present_once(hwnd, state, monitor_rect, dpi_scale) {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt == 0 && err.code() == D2DERR_RECREATE_TARGET_HR => {
+                    let (sw, sh) = Self::surface_size(dpi_scale);
+                    self.recreate_target(hwnd, sw, sh)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn render_and_present_once(
         &mut self,
         hwnd: HWND,
         state: &mut AppState,
@@ -722,21 +832,7 @@ impl GlassRenderer {
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
         }
-        if state.lyrics_mode && state.has_synced_lyrics() {
-            let line = state.displayed_lyric();
-            let measured = if line.is_empty() {
-                136.0
-            } else if line == self.last_measured_lyric {
-                self.last_measured_lyric_w
-            } else {
-                let w = self.measure_text_width(line, &self.font_label);
-                self.last_measured_lyric.clear();
-                self.last_measured_lyric.push_str(line);
-                self.last_measured_lyric_w = w;
-                w
-            };
-            state.fit_lyric_width(measured);
-        }
+        self.sync_compact_lyric_width(state);
 
         let (x, dst_y, width, height) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
         let (surface_w, surface_h) = Self::surface_size(dpi_scale);
@@ -822,11 +918,18 @@ impl GlassRenderer {
             };
             self.rt.SetTransform(&scale_mtx);
 
-            self.push_clip(RectF::new(0.0, 0.0, cw, ch));
-            let result = self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
-                .and_then(|_| self.draw_panel(state, &tokens, body_rect));
-            self.pop_clip();
-            self.rt.EndDraw(None, None)?;
+            let result = self.with_clip(RectF::new(0.0, 0.0, cw, ch), || {
+                self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
+                    .and_then(|_| self.draw_panel(state, &tokens, body_rect))
+            });
+            let end_res = self.rt.EndDraw(None, None);
+            if let Err(err) = end_res {
+                if err.code() == D2DERR_RECREATE_TARGET_HR {
+                    return Err(err);
+                }
+                state.dirty = true;
+                return Err(err);
+            }
             result?;
             self.sync_window_region(hwnd, region)?;
             if effective_mode == AppearanceMode::LiquidGlass {
@@ -1669,6 +1772,14 @@ impl GlassRenderer {
         }
     }
 
+    /// Runs `draw` inside an axis-aligned clip, always popping the clip even on error.
+    pub fn with_clip(&self, rect: RectF, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.push_clip(rect);
+        let res = draw();
+        self.pop_clip();
+        res
+    }
+
     pub fn solid_brush(&self, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
         unsafe {
             self.cached_solid.SetColor(&color);
@@ -1864,15 +1975,19 @@ impl GlassRenderer {
     }
 
     // A small window around the visible lines. Font identity includes the
-    // compact no-wrap format. The caller sets alignment for each draw.
+    // compact no-wrap format, which is keyed without width so animating pill
+    // resizes reuse the same layout instead of thrashing the cache.
     fn lyric_layout(&self, text: &str, format: &IDWriteTextFormat, width: f32)
         -> Option<std::cell::Ref<'_, LyricLayout>>
     {
-        let width = width.max(4.0);
+        let no_wrap = *format == self.font_label;
+        let layout_w = if no_wrap { 1200.0 } else { width.max(4.0) };
         let mut cache = self.lyric_layouts.borrow_mut();
-        let index = if let Some(index) = cache.iter().position(|item|
-            item.width == width && item.format == *format && item.text == text
-        ) {
+        let index = if let Some(index) = cache.iter().position(|item| {
+            item.format == *format
+                && item.text == text
+                && (no_wrap || item.width == layout_w)
+        }) {
             index
         } else {
             let mut wide = self.utf16_scratch.borrow_mut();
@@ -1880,7 +1995,7 @@ impl GlassRenderer {
             wide.extend(text.encode_utf16());
             let spans = find_standalone_love_ranges(text);
             unsafe {
-                let layout = self.dwrite_factory.CreateTextLayout(&wide, format, width, 1024.0).ok()?;
+                let layout = self.dwrite_factory.CreateTextLayout(&wide, format, layout_w, 1024.0).ok()?;
                 apply_love_font_spans(&layout, &spans, format.GetFontSize());
                 for &(start, len) in &spans {
                     let range = DWRITE_TEXT_RANGE { startPosition: start, length: len };
@@ -1890,8 +2005,13 @@ impl GlassRenderer {
                 layout.GetMetrics(&mut metrics).ok()?;
                 if cache.len() == 48 { cache.pop_front(); }
                 cache.push_back(LyricLayout {
-                    text: text.to_owned(), format: format.clone(), width,
-                    height: metrics.height.ceil(), layout, spans,
+                    text: text.to_owned(),
+                    format: format.clone(),
+                    width: layout_w,
+                    natural_width: metrics.width.ceil(),
+                    height: metrics.height.ceil(),
+                    layout,
+                    spans,
                 });
             }
             cache.len() - 1
@@ -2019,7 +2139,10 @@ impl GlassRenderer {
                 TextAlign::LeftTop => DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 _ => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             };
-            if layout.GetMaxHeight() != rect.h { layout.SetMaxHeight(rect.h.max(1.0))?; }
+            let max_w = rect.w.max(4.0);
+            let max_h = rect.h.max(1.0);
+            if layout.GetMaxWidth() != max_w { layout.SetMaxWidth(max_w)?; }
+            if layout.GetMaxHeight() != max_h { layout.SetMaxHeight(max_h)?; }
             if layout.GetTextAlignment() != alignment { layout.SetTextAlignment(alignment)?; }
             if layout.GetParagraphAlignment() != paragraph { layout.SetParagraphAlignment(paragraph)?; }
 

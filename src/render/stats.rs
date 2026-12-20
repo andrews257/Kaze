@@ -125,13 +125,13 @@ fn draw_gauge_card(
     };
 
     if pct.is_some() {
-        renderer.push_clip(card);
-        let mut inner = ring_color;
-        inner.a = 0.16;
-        let mut outer = ring_color;
-        outer.a = 0.0;
-        renderer.draw_radial_glow(ring_cx, ring_cy, 44.0, 44.0, inner, outer)?;
-        renderer.pop_clip();
+        renderer.with_clip(card, || {
+            let mut inner = ring_color;
+            inner.a = 0.16;
+            let mut outer = ring_color;
+            outer.a = 0.0;
+            renderer.draw_radial_glow(ring_cx, ring_cy, 44.0, 44.0, inner, outer)
+        })?;
     }
 
     draw_ring_gauge(

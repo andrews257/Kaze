@@ -1100,105 +1100,104 @@ fn draw_wifi_picker(
     let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
-    renderer.push_clip(list_rect);
+    renderer.with_clip(list_rect, || {
+        for (idx, net) in state.live.wifi_networks.iter().enumerate() {
+            let ry = list_y + idx as f32 * (row_h + gap) - scroll;
+            if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
+                continue;
+            }
 
-    for (idx, net) in state.live.wifi_networks.iter().enumerate() {
-        let ry = list_y + idx as f32 * (row_h + gap) - scroll;
-        if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
-            continue;
-        }
+            let row = RectF::new(list_rect.x, ry, row_w, row_h);
+            let action = HitAction::SelectWifiIdx(idx);
+            let selected = selected_ssid == Some(net.ssid.as_str());
+            let hovered = interactive && state.hover_action == Some(action);
+            push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
 
-        let row = RectF::new(list_rect.x, ry, row_w, row_h);
-        let action = HitAction::SelectWifiIdx(idx);
-        let selected = selected_ssid == Some(net.ssid.as_str());
-        let hovered = interactive && state.hover_action == Some(action);
-        push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
-
-        let (ft, fb, rt, rb) = if selected {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(row, 11.0, ft, fb, rt, rb)?;
-
-        icons::draw_wifi(
-            renderer,
-            row.x + 22.0,
-            row.y + row.h * 0.5,
-            if net.connected {
-                tokens.accent
+            let (ft, fb, rt, rb) = if selected {
+                (
+                    tokens.accent_soft_top,
+                    tokens.accent_soft_bottom,
+                    tokens.accent_stroke,
+                    tokens.card_rim_bottom,
+                )
+            } else if hovered {
+                (
+                    tokens.card_hover_top,
+                    tokens.card_hover_bottom,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                )
             } else {
-                tokens.text_secondary
-            },
-        )?;
-        if net.secured {
-            icons::draw_lock(
+                (
+                    tokens.card_top,
+                    tokens.card_bottom,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                )
+            };
+            renderer.draw_glass_card(row, 11.0, ft, fb, rt, rb)?;
+
+            icons::draw_wifi(
                 renderer,
-                row.x + 30.0,
-                row.y + row.h * 0.5 + 5.0,
-                tokens.text_secondary,
+                row.x + 22.0,
+                row.y + row.h * 0.5,
+                if net.connected {
+                    tokens.accent
+                } else {
+                    tokens.text_secondary
+                },
+            )?;
+            if net.secured {
+                icons::draw_lock(
+                    renderer,
+                    row.x + 30.0,
+                    row.y + row.h * 0.5 + 5.0,
+                    tokens.text_secondary,
+                )?;
+            }
+
+            renderer.draw_text(
+                &net.ssid,
+                &renderer.font_label,
+                RectF::new(row.x + 42.0, row.y + 4.0, row.w - 116.0, 18.0),
+                tokens.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+
+            let status = if net.connected {
+                "Connected"
+            } else if net.has_profile {
+                "Saved"
+            } else {
+                net.security_label()
+            };
+            renderer.draw_text(
+                status,
+                &renderer.font_micro,
+                RectF::new(row.x + 42.0, row.y + 23.0, row.w - 116.0, 16.0),
+                if selected || net.connected {
+                    tokens.accent
+                } else {
+                    tokens.text_muted
+                },
+                TextAlign::LeftCenter,
+            )?;
+
+            renderer.draw_text(
+                &format!("{}%", net.signal),
+                &renderer.font_mono,
+                RectF::new(row.x + row.w - 72.0, row.y, 58.0, row.h),
+                if net.connected {
+                    tokens.accent
+                } else {
+                    tokens.text_secondary
+                },
+                TextAlign::RightCenter,
             )?;
         }
 
-        renderer.draw_text(
-            &net.ssid,
-            &renderer.font_label,
-            RectF::new(row.x + 42.0, row.y + 4.0, row.w - 116.0, 18.0),
-            tokens.text_primary,
-            TextAlign::LeftCenter,
-        )?;
-
-        let status = if net.connected {
-            "Connected"
-        } else if net.has_profile {
-            "Saved"
-        } else {
-            net.security_label()
-        };
-        renderer.draw_text(
-            status,
-            &renderer.font_micro,
-            RectF::new(row.x + 42.0, row.y + 23.0, row.w - 116.0, 16.0),
-            if selected || net.connected {
-                tokens.accent
-            } else {
-                tokens.text_muted
-            },
-            TextAlign::LeftCenter,
-        )?;
-
-        renderer.draw_text(
-            &format!("{}%", net.signal),
-            &renderer.font_mono,
-            RectF::new(row.x + row.w - 72.0, row.y, 58.0, row.h),
-            if net.connected {
-                tokens.accent
-            } else {
-                tokens.text_secondary
-            },
-            TextAlign::RightCenter,
-        )?;
-    }
-
-    draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)?;
-    renderer.pop_clip();
+        draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)
+    })?;
     draw_wifi_details(renderer, state, tokens, detail_rect, interactive)
 }
 
@@ -1552,85 +1551,84 @@ fn draw_bt_picker(
     let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
-    renderer.push_clip(list_rect);
+    renderer.with_clip(list_rect, || {
+        for (idx, dev) in state.live.bt_devices.iter().enumerate() {
+            let ry = list_y + idx as f32 * (row_h + gap) - scroll;
+            if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
+                continue;
+            }
 
-    for (idx, dev) in state.live.bt_devices.iter().enumerate() {
-        let ry = list_y + idx as f32 * (row_h + gap) - scroll;
-        if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
-            continue;
+            let row = RectF::new(list_rect.x, ry, row_w, row_h);
+            let action = HitAction::SelectBluetoothIdx(idx);
+            let selected = selected_address == Some(dev.address);
+            let hovered = interactive && state.hover_action == Some(action);
+            push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
+
+            let (ft, fb, rt, rb) = if selected {
+                (
+                    tokens.accent_soft_top,
+                    tokens.accent_soft_bottom,
+                    tokens.accent_stroke,
+                    tokens.card_rim_bottom,
+                )
+            } else if hovered {
+                (
+                    tokens.card_hover_top,
+                    tokens.card_hover_bottom,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                )
+            } else {
+                (
+                    tokens.card_top,
+                    tokens.card_bottom,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                )
+            };
+            renderer.draw_glass_card(row, 11.0, ft, fb, rt, rb)?;
+
+            icons::draw_bluetooth(
+                renderer,
+                row.x + 22.0,
+                row.y + row.h * 0.5,
+                if dev.connected {
+                    tokens.accent
+                } else {
+                    tokens.text_secondary
+                },
+            )?;
+
+            renderer.draw_text(
+                &dev.name,
+                &renderer.font_label,
+                RectF::new(row.x + 42.0, row.y + 4.0, row.w - 56.0, 18.0),
+                tokens.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+
+            let status = if dev.connected {
+                "Connected"
+            } else if dev.paired {
+                "Paired"
+            } else {
+                "Nearby · Not paired"
+            };
+            renderer.draw_text(
+                status,
+                &renderer.font_micro,
+                RectF::new(row.x + 42.0, row.y + 23.0, row.w - 56.0, 16.0),
+                if selected || dev.connected {
+                    tokens.accent
+                } else {
+                    tokens.text_muted
+                },
+                TextAlign::LeftCenter,
+            )?;
         }
 
-        let row = RectF::new(list_rect.x, ry, row_w, row_h);
-        let action = HitAction::SelectBluetoothIdx(idx);
-        let selected = selected_address == Some(dev.address);
-        let hovered = interactive && state.hover_action == Some(action);
-        push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
-
-        let (ft, fb, rt, rb) = if selected {
-            (
-                tokens.accent_soft_top,
-                tokens.accent_soft_bottom,
-                tokens.accent_stroke,
-                tokens.card_rim_bottom,
-            )
-        } else if hovered {
-            (
-                tokens.card_hover_top,
-                tokens.card_hover_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        } else {
-            (
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )
-        };
-        renderer.draw_glass_card(row, 11.0, ft, fb, rt, rb)?;
-
-        icons::draw_bluetooth(
-            renderer,
-            row.x + 22.0,
-            row.y + row.h * 0.5,
-            if dev.connected {
-                tokens.accent
-            } else {
-                tokens.text_secondary
-            },
-        )?;
-
-        renderer.draw_text(
-            &dev.name,
-            &renderer.font_label,
-            RectF::new(row.x + 42.0, row.y + 4.0, row.w - 56.0, 18.0),
-            tokens.text_primary,
-            TextAlign::LeftCenter,
-        )?;
-
-        let status = if dev.connected {
-            "Connected"
-        } else if dev.paired {
-            "Paired"
-        } else {
-            "Nearby · Not paired"
-        };
-        renderer.draw_text(
-            status,
-            &renderer.font_micro,
-            RectF::new(row.x + 42.0, row.y + 23.0, row.w - 56.0, 16.0),
-            if selected || dev.connected {
-                tokens.accent
-            } else {
-                tokens.text_muted
-            },
-            TextAlign::LeftCenter,
-        )?;
-    }
-
-    draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)?;
-    renderer.pop_clip();
+        draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)
+    })?;
     draw_bluetooth_details(renderer, state, tokens, detail_rect, interactive)
 }
 
@@ -1934,124 +1932,122 @@ fn draw_audio_picker(
     let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
-    renderer.push_clip(list_rect);
+    renderer.with_clip(list_rect, || {
+        let mut cur_y = list_y - scroll;
 
-    let mut cur_y = list_y - scroll;
-
-    // Output Devices section
-    if cur_y + sec_h >= list_rect.y - 2.0 && cur_y <= list_rect.y + list_rect.h + 2.0 {
-        renderer.draw_text(
-            "Output Devices",
-            &renderer.font_small,
-            RectF::new(list_rect.x + 2.0, cur_y, row_w, sec_h),
-            tokens.text_secondary,
-            TextAlign::LeftCenter,
-        )?;
-    }
-    cur_y += sec_h + 4.0;
-
-    if out_count == 0 {
-        let empty = RectF::new(list_rect.x, cur_y, row_w, row_h);
-        if empty.y + empty.h >= list_rect.y && empty.y <= list_rect.y + list_rect.h {
-            renderer.draw_glass_card(
-                empty,
-                11.0,
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )?;
+        // Output Devices section
+        if cur_y + sec_h >= list_rect.y - 2.0 && cur_y <= list_rect.y + list_rect.h + 2.0 {
             renderer.draw_text(
-                "No active output devices detected",
+                "Output Devices",
                 &renderer.font_small,
-                empty,
-                tokens.text_muted,
-                TextAlign::Center,
+                RectF::new(list_rect.x + 2.0, cur_y, row_w, sec_h),
+                tokens.text_secondary,
+                TextAlign::LeftCenter,
             )?;
         }
-        cur_y += row_h + 6.0;
-    } else {
-        for (idx, dev) in state.live.audio.outputs.iter().enumerate() {
-            let row = RectF::new(list_rect.x, cur_y, row_w, row_h);
-            cur_y += row_h + row_gap;
-            if row.y + row.h < list_rect.y - 2.0 || row.y > list_rect.y + list_rect.h + 2.0 {
-                continue;
+        cur_y += sec_h + 4.0;
+
+        if out_count == 0 {
+            let empty = RectF::new(list_rect.x, cur_y, row_w, row_h);
+            if empty.y + empty.h >= list_rect.y && empty.y <= list_rect.y + list_rect.h {
+                renderer.draw_glass_card(
+                    empty,
+                    11.0,
+                    tokens.card_top,
+                    tokens.card_bottom,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                )?;
+                renderer.draw_text(
+                    "No active output devices detected",
+                    &renderer.font_small,
+                    empty,
+                    tokens.text_muted,
+                    TextAlign::Center,
+                )?;
             }
-            draw_audio_device_row(
-                renderer,
-                &mut state.hit_regions,
-                state.hover_action,
-                tokens,
-                row,
-                list_rect,
-                &dev.name,
-                dev.is_default,
-                false,
-                HitAction::SelectAudioOutput(idx),
-                interactive,
-            )?;
+            cur_y += row_h + 6.0;
+        } else {
+            for (idx, dev) in state.live.audio.outputs.iter().enumerate() {
+                let row = RectF::new(list_rect.x, cur_y, row_w, row_h);
+                cur_y += row_h + row_gap;
+                if row.y + row.h < list_rect.y - 2.0 || row.y > list_rect.y + list_rect.h + 2.0 {
+                    continue;
+                }
+                draw_audio_device_row(
+                    renderer,
+                    &mut state.hit_regions,
+                    state.hover_action,
+                    tokens,
+                    row,
+                    list_rect,
+                    &dev.name,
+                    dev.is_default,
+                    false,
+                    HitAction::SelectAudioOutput(idx),
+                    interactive,
+                )?;
+            }
         }
-    }
 
-    cur_y += 8.0;
+        cur_y += 8.0;
 
-    // Microphones (Input) section
-    if cur_y + sec_h >= list_rect.y - 2.0 && cur_y <= list_rect.y + list_rect.h + 2.0 {
-        renderer.draw_text(
-            "Microphones (Input)",
-            &renderer.font_small,
-            RectF::new(list_rect.x + 2.0, cur_y, row_w, sec_h),
-            tokens.text_secondary,
-            TextAlign::LeftCenter,
-        )?;
-    }
-    cur_y += sec_h + 4.0;
-
-    if in_count == 0 {
-        let empty = RectF::new(list_rect.x, cur_y, row_w, row_h);
-        if empty.y + empty.h >= list_rect.y && empty.y <= list_rect.y + list_rect.h {
-            renderer.draw_glass_card(
-                empty,
-                11.0,
-                tokens.card_top,
-                tokens.card_bottom,
-                tokens.card_rim_top,
-                tokens.card_rim_bottom,
-            )?;
+        // Microphones (Input) section
+        if cur_y + sec_h >= list_rect.y - 2.0 && cur_y <= list_rect.y + list_rect.h + 2.0 {
             renderer.draw_text(
-                "No active microphones detected",
+                "Microphones (Input)",
                 &renderer.font_small,
-                empty,
-                tokens.text_muted,
-                TextAlign::Center,
+                RectF::new(list_rect.x + 2.0, cur_y, row_w, sec_h),
+                tokens.text_secondary,
+                TextAlign::LeftCenter,
             )?;
         }
-    } else {
-        for (idx, dev) in state.live.audio.inputs.iter().enumerate() {
-            let row = RectF::new(list_rect.x, cur_y, row_w, row_h);
-            cur_y += row_h + row_gap;
-            if row.y + row.h < list_rect.y - 2.0 || row.y > list_rect.y + list_rect.h + 2.0 {
-                continue;
-            }
-            draw_audio_device_row(
-                renderer,
-                &mut state.hit_regions,
-                state.hover_action,
-                tokens,
-                row,
-                list_rect,
-                &dev.name,
-                dev.is_default,
-                true,
-                HitAction::SelectAudioInput(idx),
-                interactive,
-            )?;
-        }
-    }
+        cur_y += sec_h + 4.0;
 
-    draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)?;
-    renderer.pop_clip();
-    Ok(())
+        if in_count == 0 {
+            let empty = RectF::new(list_rect.x, cur_y, row_w, row_h);
+            if empty.y + empty.h >= list_rect.y && empty.y <= list_rect.y + list_rect.h {
+                renderer.draw_glass_card(
+                    empty,
+                    11.0,
+                    tokens.card_top,
+                    tokens.card_bottom,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                )?;
+                renderer.draw_text(
+                    "No active microphones detected",
+                    &renderer.font_small,
+                    empty,
+                    tokens.text_muted,
+                    TextAlign::Center,
+                )?;
+            }
+        } else {
+            for (idx, dev) in state.live.audio.inputs.iter().enumerate() {
+                let row = RectF::new(list_rect.x, cur_y, row_w, row_h);
+                cur_y += row_h + row_gap;
+                if row.y + row.h < list_rect.y - 2.0 || row.y > list_rect.y + list_rect.h + 2.0 {
+                    continue;
+                }
+                draw_audio_device_row(
+                    renderer,
+                    &mut state.hit_regions,
+                    state.hover_action,
+                    tokens,
+                    row,
+                    list_rect,
+                    &dev.name,
+                    dev.is_default,
+                    true,
+                    HitAction::SelectAudioInput(idx),
+                    interactive,
+                )?;
+            }
+        }
+
+        draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

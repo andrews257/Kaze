@@ -182,79 +182,77 @@ pub fn draw_apps_tab(
     let usable_w = grid_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
     let tile_w = (usable_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
-    renderer.push_clip(grid_rect);
+    renderer.with_clip(grid_rect, || {
+        for (vis_idx, &app_idx) in filtered.iter().enumerate() {
+            let r = vis_idx / cols;
+            let c = vis_idx % cols;
+            let ty = grid_y + r as f32 * (tile_h + gap) - scroll;
+            if ty + tile_h < grid_rect.y - 2.0 || ty > grid_rect.y + grid_rect.h + 2.0 {
+                continue;
+            }
+            let tx = grid_rect.x + c as f32 * (tile_w + gap);
+            let tile = RectF::new(tx, ty, tile_w, tile_h);
 
-    for (vis_idx, &app_idx) in filtered.iter().enumerate() {
-        let r = vis_idx / cols;
-        let c = vis_idx % cols;
-        let ty = grid_y + r as f32 * (tile_h + gap) - scroll;
-        if ty + tile_h < grid_rect.y - 2.0 || ty > grid_rect.y + grid_rect.h + 2.0 {
-            continue;
-        }
-        let tx = grid_rect.x + c as f32 * (tile_w + gap);
-        let tile = RectF::new(tx, ty, tile_w, tile_h);
+            let app = &state.live.apps[app_idx];
+            let id = app.id;
+            let action = HitAction::LaunchApp(id);
+            let hover_t = state.hover_t(action);
+            let is_top_search_hit = has_query && vis_idx == 0;
 
-        let app = &state.live.apps[app_idx];
-        let id = app.id;
-        let action = HitAction::LaunchApp(id);
-        let hover_t = state.hover_t(action);
-        let is_top_search_hit = has_query && vis_idx == 0;
+            if let Some(vis) = tile.intersect(grid_rect) {
+                state.hit_regions.push(HitRegion { rect: vis, action });
+            }
 
-        if let Some(vis) = tile.intersect(grid_rect) {
-            state.hit_regions.push(HitRegion { rect: vis, action });
-        }
+            renderer.draw_interactive_card(state, tile, 12.0, is_top_search_hit, action, tokens)?;
 
-        renderer.draw_interactive_card(state, tile, 12.0, is_top_search_hit, action, tokens)?;
+            let icon_rect = RectF::new(tile.x + (tile.w - 38.0) * 0.5, tile.y + 11.0, 38.0, 38.0);
+            let drawn = app
+                .icon
+                .as_ref()
+                .and_then(|ic| renderer.draw_decoded_thumb(APP_BITMAP_TAG | id, ic, icon_rect, 8.0).ok())
+                .unwrap_or(false);
+            if !drawn {
+                renderer.draw_rounded_card(icon_rect, 10.0, tokens.nav_pill_hover, None)?;
+                let initial = app
+                    .name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .unwrap_or_else(|| "A".to_string());
+                renderer.draw_text(
+                    &initial,
+                    &renderer.font_title,
+                    icon_rect,
+                    tokens.accent,
+                    TextAlign::Center,
+                )?;
+            }
 
-        let icon_rect = RectF::new(tile.x + (tile.w - 38.0) * 0.5, tile.y + 11.0, 38.0, 38.0);
-        let drawn = app
-            .icon
-            .as_ref()
-            .and_then(|ic| renderer.draw_decoded_thumb(APP_BITMAP_TAG | id, ic, icon_rect, 8.0).ok())
-            .unwrap_or(false);
-        if !drawn {
-            renderer.draw_rounded_card(icon_rect, 10.0, tokens.nav_pill_hover, None)?;
-            let initial = app
-                .name
-                .chars()
-                .next()
-                .map(|c| c.to_ascii_uppercase().to_string())
-                .unwrap_or_else(|| "A".to_string());
             renderer.draw_text(
-                &initial,
-                &renderer.font_title,
-                icon_rect,
-                tokens.accent,
+                &app.name,
+                &renderer.font_small,
+                RectF::new(tile.x + 8.0, tile.y + 55.0, tile.w - 16.0, 20.0),
+                if is_top_search_hit {
+                    tokens.text_primary
+                } else {
+                    lerp_color(tokens.text_secondary, tokens.text_primary, hover_t)
+                },
                 TextAlign::Center,
             )?;
         }
 
-        renderer.draw_text(
-            &app.name,
-            &renderer.font_small,
-            RectF::new(tile.x + 8.0, tile.y + 55.0, tile.w - 16.0, 20.0),
-            if is_top_search_hit {
-                tokens.text_primary
-            } else {
-                lerp_color(tokens.text_secondary, tokens.text_primary, hover_t)
-            },
-            TextAlign::Center,
-        )?;
-    }
-
-    if max_scroll > 0.5 {
-        let track_x = grid_rect.x + grid_rect.w - 4.0;
-        let thumb_h = ((grid_rect.h / total_h) * grid_rect.h).clamp(24.0, grid_rect.h * 0.8);
-        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = grid_rect.y + ratio * (grid_rect.h - thumb_h);
-        renderer.draw_rounded_card(
-            RectF::new(track_x, thumb_y, 3.5, thumb_h),
-            1.75,
-            tokens.text_muted,
-            None,
-        )?;
-    }
-
-    renderer.pop_clip();
-    Ok(())
+        if max_scroll > 0.5 {
+            let track_x = grid_rect.x + grid_rect.w - 4.0;
+            let thumb_h = ((grid_rect.h / total_h) * grid_rect.h).clamp(24.0, grid_rect.h * 0.8);
+            let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = grid_rect.y + ratio * (grid_rect.h - thumb_h);
+            renderer.draw_rounded_card(
+                RectF::new(track_x, thumb_y, 3.5, thumb_h),
+                1.75,
+                tokens.text_muted,
+                None,
+            )?;
+        }
+        Ok(())
+    })
 }

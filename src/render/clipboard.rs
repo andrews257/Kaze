@@ -101,35 +101,33 @@ pub fn draw_clipboard_tab(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    renderer.push_clip(list_rect);
-
-    for (vis_idx, &entry_idx) in filtered.iter().enumerate() {
-        let row_idx = vis_idx / 2;
-        let col_idx = vis_idx % 2;
-        let cy = list_y + row_idx as f32 * (CARD_HEIGHT + CARD_ROW_GAP) - scroll;
-        if cy + CARD_HEIGHT < list_rect.y - 2.0 || cy > list_rect.y + list_rect.h + 2.0 {
-            continue;
+    renderer.with_clip(list_rect, || {
+        for (vis_idx, &entry_idx) in filtered.iter().enumerate() {
+            let row_idx = vis_idx / 2;
+            let col_idx = vis_idx % 2;
+            let cy = list_y + row_idx as f32 * (CARD_HEIGHT + CARD_ROW_GAP) - scroll;
+            if cy + CARD_HEIGHT < list_rect.y - 2.0 || cy > list_rect.y + list_rect.h + 2.0 {
+                continue;
+            }
+            let cx = list_rect.x + col_idx as f32 * (card_w + CARD_COL_GAP);
+            let card = RectF::new(cx, cy, card_w, CARD_HEIGHT);
+            draw_clip_card(renderer, state, tokens, list_rect, card, entry_idx, now_unix)?;
         }
-        let cx = list_rect.x + col_idx as f32 * (card_w + CARD_COL_GAP);
-        let card = RectF::new(cx, cy, card_w, CARD_HEIGHT);
-        draw_clip_card(renderer, state, tokens, list_rect, card, entry_idx, now_unix)?;
-    }
 
-    if max_scroll > 0.5 {
-        let track_x = list_rect.x + list_rect.w - 4.0;
-        let thumb_h = ((list_rect.h / total_h) * list_rect.h).clamp(24.0, list_rect.h * 0.8);
-        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = list_rect.y + ratio * (list_rect.h - thumb_h);
-        renderer.draw_rounded_card(
-            RectF::new(track_x, thumb_y, 3.5, thumb_h),
-            1.75,
-            tokens.text_muted,
-            None,
-        )?;
-    }
-
-    renderer.pop_clip();
-    Ok(())
+        if max_scroll > 0.5 {
+            let track_x = list_rect.x + list_rect.w - 4.0;
+            let thumb_h = ((list_rect.h / total_h) * list_rect.h).clamp(24.0, list_rect.h * 0.8);
+            let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = list_rect.y + ratio * (list_rect.h - thumb_h);
+            renderer.draw_rounded_card(
+                RectF::new(track_x, thumb_y, 3.5, thumb_h),
+                1.75,
+                tokens.text_muted,
+                None,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn reset_scroll(state: &mut AppState) {

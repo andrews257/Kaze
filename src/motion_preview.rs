@@ -134,10 +134,15 @@ pub(super) fn run() {
             if frame == 240 {
                 state.config.appearance_mode = crate::config::AppearanceMode::OledBlack;
             }
+            if frame == 365 {
+                let (sw, sh) = GlassRenderer::surface_size(scale);
+                renderer.recreate_target(hwnd, sw, sh).unwrap();
+            }
             let start = Instant::now();
             if fixed_dt {
                 state.last_tick = start - Duration::from_secs_f32(1.0 / 60.0);
             }
+            renderer.sync_compact_lyric_width(&mut state);
             state.step_animations();
             renderer
                 .render_and_present(hwnd, &mut state, monitor, scale)

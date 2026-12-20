@@ -75,6 +75,10 @@ const TIMER_MONITOR: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_CANCELMODE: u32 = 0x001F;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 struct Runtime {
     hwnd: HWND,
@@ -95,6 +99,7 @@ struct Runtime {
     last_mic_volume_sent: f32,
     shelf_dragging_out: Arc<AtomicBool>,
     shelf_drag_pending: Option<(Vec<String>, (f32, f32))>,
+    render_retry_after: Option<Instant>,
 }
 
 thread_local! {
@@ -277,6 +282,7 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 let _ = renderer.render_and_present(hwnd, &mut state, mon, dpi_scale);
             }
+            worker.window_visible.store(window_visible, Ordering::Relaxed);
 
             let _ = SetTimer(hwnd, TIMER_MONITOR, 90, None);
 
@@ -300,6 +306,7 @@ unsafe extern "system" fn wnd_proc(
                     last_mic_volume_sent: -1.0,
                     shelf_dragging_out,
                     shelf_drag_pending: None,
+                    render_retry_after: None,
                 });
             });
             LRESULT(0)
@@ -601,10 +608,36 @@ unsafe extern "system" fn wnd_proc(
         WM_POWERBROADCAST => {
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                        let mon = primary_monitor_rect();
+                        rt.monitor_rect = mon;
+                        let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
+                        rt.dpi_scale = dpi / 96.0;
+                        rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd);
+                        rt.renderer.invalidate_surface();
+                        rt.render_retry_after = None;
+                        rt.state.dirty = true;
+                        sync_window_visibility(rt);
+                        ensure_anim_timer(rt);
+                    }
                     sync_live_power(rt);
                 }
             });
             LRESULT(1)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    let lost_self = msg == WM_CANCELMODE || lparam.0 != rt.hwnd.0 as isize;
+                    if lost_self {
+                        rt.shelf_drag_pending = None;
+                        if rt.state.active_drag.take().is_some() {
+                            rt.state.dirty = true;
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
         }
         WM_MOUSELEAVE => {
             RUNTIME.with(|cell| {
@@ -923,7 +956,11 @@ unsafe extern "system" fn wnd_proc(
                     let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
                     rt.dpi_scale = dpi / 96.0;
                     rt.monitor_rect = primary_monitor_rect();
+                    rt.renderer.invalidate_surface();
+                    rt.render_retry_after = None;
                     rt.state.dirty = true;
+                    sync_window_visibility(rt);
+                    ensure_anim_timer(rt);
                 }
             });
             LRESULT(0)
@@ -983,6 +1020,9 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
         ensure_visible(rt);
     }
     rt.worker
+        .window_visible
+        .store(rt.window_visible, Ordering::Relaxed);
+    rt.worker
         .active_ui
         .store(rt.state.expanded || rt.state.peeking, Ordering::Relaxed);
     rt.state
@@ -1041,12 +1081,29 @@ unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
 // Coalesce input, worker and timer updates. Only the display loop presents,
 // after draining queued messages, so a burst cannot advance motion twice.
 unsafe fn tick_animation(rt: &mut Runtime) {
+    rt.renderer.sync_compact_lyric_width(&mut rt.state);
     rt.state.step_animations();
     sync_window_visibility(rt);
     if rt.window_visible {
-        let _ = rt.renderer.render_and_present(
-            rt.hwnd, &mut rt.state, rt.monitor_rect, rt.dpi_scale,
-        );
+        let ready = rt
+            .render_retry_after
+            .is_none_or(|deadline| Instant::now() >= deadline);
+        if ready {
+            match rt.renderer.render_and_present(
+                rt.hwnd,
+                &mut rt.state,
+                rt.monitor_rect,
+                rt.dpi_scale,
+            ) {
+                Ok(()) => {
+                    rt.render_retry_after = None;
+                }
+                Err(_) => {
+                    rt.state.dirty = true;
+                    rt.render_retry_after = Some(Instant::now() + Duration::from_millis(250));
+                }
+            }
+        }
     }
     stop_anim_timer_if_idle(rt);
 }
@@ -1180,7 +1237,9 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.wifi_password.clear();
     rt.state.wifi_password_active = false;
     rt.state.hex_error = false;
-    rt.state.active_drag = None;
+    if rt.state.active_drag.take().is_some() {
+        let _ = ReleaseCapture();
+    }
     rt.shelf_drag_pending = None;
     rt.state.shelf_drag_hover = false;
     rt.state.pending_power = None;

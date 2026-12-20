@@ -205,120 +205,118 @@ pub fn draw_shelf_tab(
     let usable_w = zone_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
     let tile_w = (usable_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
-    renderer.push_clip(zone_rect);
-
     let snap: Vec<(u64, String, bool, u64)> = items
         .iter()
         .map(|i| (i.id, i.name.clone(), i.is_dir, i.size_bytes))
         .collect();
 
-    for (idx, (id, name, is_dir, size_bytes)) in snap.iter().enumerate() {
-        let r = idx / cols;
-        let c = idx % cols;
-        let ty = zone_y + r as f32 * (tile_h + gap) - scroll;
-        if ty + tile_h < zone_rect.y - 2.0 || ty > zone_rect.y + zone_rect.h + 2.0 {
-            continue;
-        }
-        let tx = zone_rect.x + c as f32 * (tile_w + gap);
-        let tile = RectF::new(tx, ty, tile_w, tile_h);
+    renderer.with_clip(zone_rect, || {
+        for (idx, (id, name, is_dir, size_bytes)) in snap.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            let ty = zone_y + r as f32 * (tile_h + gap) - scroll;
+            if ty + tile_h < zone_rect.y - 2.0 || ty > zone_rect.y + zone_rect.h + 2.0 {
+                continue;
+            }
+            let tx = zone_rect.x + c as f32 * (tile_w + gap);
+            let tile = RectF::new(tx, ty, tile_w, tile_h);
 
-        let rm_rect = RectF::new(tile.x + tile.w - 24.0, tile.y + 4.0, 20.0, 20.0);
-        let drag_action = HitAction::ShelfItemDrag(*id);
-        let rm_action = HitAction::RemoveShelfItem(*id);
+            let rm_rect = RectF::new(tile.x + tile.w - 24.0, tile.y + 4.0, 20.0, 20.0);
+            let drag_action = HitAction::ShelfItemDrag(*id);
+            let rm_action = HitAction::RemoveShelfItem(*id);
 
-        if let Some(vis) = tile.intersect(zone_rect) {
-            state.hit_regions.push(HitRegion {
-                rect: vis,
-                action: drag_action,
-            });
-        }
-        if let Some(vis) = rm_rect.intersect(zone_rect) {
-            state.hit_regions.push(HitRegion {
-                rect: vis,
-                action: rm_action,
-            });
-        }
+            if let Some(vis) = tile.intersect(zone_rect) {
+                state.hit_regions.push(HitRegion {
+                    rect: vis,
+                    action: drag_action,
+                });
+            }
+            if let Some(vis) = rm_rect.intersect(zone_rect) {
+                state.hit_regions.push(HitRegion {
+                    rect: vis,
+                    action: rm_action,
+                });
+            }
 
-        let hovered = state.hover_action == Some(drag_action);
-        let rm_hover = state.hover_action == Some(rm_action);
-        renderer.draw_interactive_card(state, tile, 12.0, false, drag_action, tokens)?;
+            let hovered = state.hover_action == Some(drag_action);
+            let rm_hover = state.hover_action == Some(rm_action);
+            renderer.draw_interactive_card(state, tile, 12.0, false, drag_action, tokens)?;
 
-        let icon_rect = RectF::new(tile.x + (tile.w - 34.0) * 0.5, tile.y + 10.0, 34.0, 34.0);
-        let drawn = state.live.shelf[idx]
-            .icon
-            .as_ref()
-            .and_then(|ic| {
-                renderer
-                    .draw_decoded_thumb(SHELF_BITMAP_TAG | *id, ic, icon_rect, 7.0)
-                    .ok()
-            })
-            .unwrap_or(false);
-        if !drawn {
-            renderer.draw_rounded_card(icon_rect, 8.0, tokens.nav_pill_hover, None)?;
+            let icon_rect = RectF::new(tile.x + (tile.w - 34.0) * 0.5, tile.y + 10.0, 34.0, 34.0);
+            let drawn = state.live.shelf[idx]
+                .icon
+                .as_ref()
+                .and_then(|ic| {
+                    renderer
+                        .draw_decoded_thumb(SHELF_BITMAP_TAG | *id, ic, icon_rect, 7.0)
+                        .ok()
+                })
+                .unwrap_or(false);
+            if !drawn {
+                renderer.draw_rounded_card(icon_rect, 8.0, tokens.nav_pill_hover, None)?;
+                renderer.draw_text(
+                    if *is_dir { "DIR" } else { "FILE" },
+                    &renderer.font_small,
+                    icon_rect,
+                    tokens.accent,
+                    TextAlign::Center,
+                )?;
+            }
+
             renderer.draw_text(
-                if *is_dir { "DIR" } else { "FILE" },
+                name,
                 &renderer.font_small,
-                icon_rect,
-                tokens.accent,
+                RectF::new(tile.x + 8.0, tile.y + 48.0, tile.w - 16.0, 17.0),
+                tokens.text_primary,
                 TextAlign::Center,
             )?;
-        }
-
-        renderer.draw_text(
-            name,
-            &renderer.font_small,
-            RectF::new(tile.x + 8.0, tile.y + 48.0, tile.w - 16.0, 17.0),
-            tokens.text_primary,
-            TextAlign::Center,
-        )?;
-        let sub = if hovered {
-            "Drag out".to_string()
-        } else {
-            format_size(*size_bytes, *is_dir)
-        };
-        renderer.draw_text(
-            &sub,
-            &renderer.font_small,
-            RectF::new(tile.x + 8.0, tile.y + 65.0, tile.w - 16.0, 14.0),
-            if hovered {
-                tokens.accent
+            let sub = if hovered {
+                "Drag out".to_string()
             } else {
-                tokens.text_muted
-            },
-            TextAlign::Center,
-        )?;
-
-        if hovered || rm_hover {
-            if rm_hover {
-                renderer.draw_rounded_card(rm_rect, 6.0, rgba(242, 95, 92, 0.22), None)?;
-            }
-            icons::draw_close_x(
-                renderer,
-                rm_rect.x + rm_rect.w * 0.5,
-                rm_rect.y + rm_rect.h * 0.5,
-                3.2,
-                if rm_hover {
-                    tokens.danger
+                format_size(*size_bytes, *is_dir)
+            };
+            renderer.draw_text(
+                &sub,
+                &renderer.font_small,
+                RectF::new(tile.x + 8.0, tile.y + 65.0, tile.w - 16.0, 14.0),
+                if hovered {
+                    tokens.accent
                 } else {
                     tokens.text_muted
                 },
+                TextAlign::Center,
+            )?;
+
+            if hovered || rm_hover {
+                if rm_hover {
+                    renderer.draw_rounded_card(rm_rect, 6.0, rgba(242, 95, 92, 0.22), None)?;
+                }
+                icons::draw_close_x(
+                    renderer,
+                    rm_rect.x + rm_rect.w * 0.5,
+                    rm_rect.y + rm_rect.h * 0.5,
+                    3.2,
+                    if rm_hover {
+                        tokens.danger
+                    } else {
+                        tokens.text_muted
+                    },
+                )?;
+            }
+        }
+
+        if max_scroll > 0.5 {
+            let track_x = zone_rect.x + zone_rect.w - 4.0;
+            let thumb_h = ((zone_rect.h / total_h) * zone_rect.h).clamp(24.0, zone_rect.h * 0.8);
+            let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = zone_rect.y + ratio * (zone_rect.h - thumb_h);
+            renderer.draw_rounded_card(
+                RectF::new(track_x, thumb_y, 3.5, thumb_h),
+                1.75,
+                tokens.text_muted,
+                None,
             )?;
         }
-    }
-
-    if max_scroll > 0.5 {
-        let track_x = zone_rect.x + zone_rect.w - 4.0;
-        let thumb_h = ((zone_rect.h / total_h) * zone_rect.h).clamp(24.0, zone_rect.h * 0.8);
-        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = zone_rect.y + ratio * (zone_rect.h - thumb_h);
-        renderer.draw_rounded_card(
-            RectF::new(track_x, thumb_y, 3.5, thumb_h),
-            1.75,
-            tokens.text_muted,
-            None,
-        )?;
-    }
-
-    renderer.pop_clip();
-    Ok(())
+        Ok(())
+    })
 }

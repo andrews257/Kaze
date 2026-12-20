@@ -105,6 +105,102 @@ unsafe fn enumerate_devices(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -
     items
 }
 
+#[derive(Default)]
+pub struct AudioPoller {
+    enumerator: Option<IMMDeviceEnumerator>,
+    render_id: Option<String>,
+    render_name: String,
+    capture_id: Option<String>,
+    capture_name: String,
+}
+
+impl AudioPoller {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn poll(&mut self, include_device_lists: bool) -> AudioState {
+        unsafe {
+            if self.enumerator.is_none() {
+                self.enumerator = create_enumerator().ok();
+            }
+            let Some(enumerator) = self.enumerator.as_ref() else {
+                return AudioState::default();
+            };
+
+            let mut state = AudioState::default();
+            let mut enumerator_ok = false;
+
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                enumerator_ok = true;
+                if let Ok(ep_vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    if let Ok(v) = ep_vol.GetMasterVolumeLevelScalar() {
+                        state.volume = v.clamp(0.0, 1.0);
+                    }
+                    if let Ok(m) = ep_vol.GetMute() {
+                        state.muted = m.as_bool();
+                    }
+                }
+                if let Ok(meter) = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) {
+                    if let Ok(p) = meter.GetPeakValue() {
+                        state.peak = p.clamp(0.0, 1.0);
+                    }
+                }
+                let id = device_id(&device);
+                if include_device_lists || id != self.render_id || self.render_name.is_empty() {
+                    self.render_id = id;
+                    self.render_name = device_friendly_name(&device)
+                        .unwrap_or_else(|| "Default Audio".to_string());
+                }
+                state.device_name = self.render_name.clone();
+            } else {
+                self.render_id = None;
+                self.render_name.clear();
+            }
+
+            if let Ok(mic) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
+                enumerator_ok = true;
+                state.mic_available = true;
+                if let Ok(ep_vol) = mic.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    if let Ok(v) = ep_vol.GetMasterVolumeLevelScalar() {
+                        state.mic_volume = v.clamp(0.0, 1.0);
+                    }
+                    if let Ok(m) = ep_vol.GetMute() {
+                        state.mic_muted = m.as_bool();
+                    }
+                }
+                if let Ok(meter) = mic.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) {
+                    if let Ok(p) = meter.GetPeakValue() {
+                        state.mic_peak = p.clamp(0.0, 1.0);
+                    }
+                }
+                let id = device_id(&mic);
+                if include_device_lists || id != self.capture_id || self.capture_name.is_empty() {
+                    self.capture_id = id;
+                    self.capture_name = device_friendly_name(&mic)
+                        .unwrap_or_else(|| "Default Microphone".to_string());
+                }
+                state.mic_device_name = self.capture_name.clone();
+            } else {
+                self.capture_id = None;
+                self.capture_name.clear();
+            }
+
+            if include_device_lists {
+                state.outputs = enumerate_devices(enumerator, eRender);
+                state.inputs = enumerate_devices(enumerator, eCapture);
+            }
+
+            if !enumerator_ok && !include_device_lists {
+                // Force fresh enumerator creation on next poll if endpoints transiently failed.
+                self.enumerator = None;
+            }
+
+            state
+        }
+    }
+}
+
 pub fn read_audio_state(include_device_lists: bool) -> AudioState {
     unsafe {
         let Ok(enumerator) = create_enumerator() else {

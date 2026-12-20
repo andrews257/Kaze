@@ -3,7 +3,7 @@ use crate::render::extract_average_accent;
 use crate::sys::apps::{AppItem, AppsCatalog};
 use crate::sys::audio::{
     read_audio_state, set_default_audio_device, set_master_volume, set_mic_volume, toggle_mic_mute,
-    toggle_mute, AudioState,
+    toggle_mute, AudioPoller, AudioState,
 };
 use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
 use crate::sys::controls::{
@@ -191,6 +191,7 @@ pub struct LiveSnapshot {
 pub struct SystemWorker {
     pub snapshot: Arc<Mutex<LiveSnapshot>>,
     pub tx: mpsc::Sender<SystemCommand>,
+    pub window_visible: Arc<AtomicBool>,
     pub active_ui: Arc<AtomicBool>,
     pub stats_active: Arc<AtomicBool>,
     pub apps_active: Arc<AtomicBool>,
@@ -205,12 +206,14 @@ impl SystemWorker {
     ) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveSnapshot::default()));
         let (tx, rx) = mpsc::channel::<SystemCommand>();
+        let window_visible = Arc::new(AtomicBool::new(true));
         let active_ui = Arc::new(AtomicBool::new(false));
         let stats_active = Arc::new(AtomicBool::new(false));
         let apps_active = Arc::new(AtomicBool::new(false));
         let wallpaper_active = Arc::new(AtomicBool::new(false));
 
         let snap_clone = Arc::clone(&snapshot);
+        let visible_clone = Arc::clone(&window_visible);
         let active_clone = Arc::clone(&active_ui);
         let stats_clone = Arc::clone(&stats_active);
         let apps_clone = Arc::clone(&apps_active);
@@ -226,6 +229,8 @@ impl SystemWorker {
                 let _ = wake_tx.send(SystemCommand::MediaWake);
             });
             let mut media_ctrl = MediaController::new(Some(wake_cb));
+            let mut audio_poller = AudioPoller::new();
+            let mut last_audio = AudioState::default();
             let mut stats_collector = StatsCollector::new();
             let speed_test = SpeedTestHandle::new();
             let mut clip_store = ClipboardStore::load();
@@ -320,12 +325,13 @@ impl SystemWorker {
             let mut last_speed_phase = SpeedTestPhase::Idle;
 
             loop {
+                let is_visible = visible_clone.load(Ordering::Relaxed);
                 let is_ui_open = active_clone.load(Ordering::Relaxed);
                 let is_stats_open = stats_clone.load(Ordering::Relaxed);
                 let is_apps_open = apps_clone.load(Ordering::Relaxed);
                 let is_wp_open = wp_clone.load(Ordering::Relaxed);
                 let speed_running = speed_test.is_running();
-                let timeout = if is_ui_open || last_playing || speed_running {
+                let timeout = if is_ui_open || (is_visible && last_playing) || speed_running {
                     Duration::from_millis(120)
                 } else {
                     Duration::from_millis(320)
@@ -426,7 +432,14 @@ impl SystemWorker {
                     || (last_slow_poll.elapsed() >= Duration::from_millis(1800)
                         && (is_ui_open || last_slow_poll.elapsed() >= Duration::from_secs(5)));
 
-                let mut audio = read_audio_state(do_slow);
+                let audio_polled = do_slow || force_refresh || is_visible || is_ui_open;
+                let mut audio = if audio_polled {
+                    let polled = audio_poller.poll(do_slow);
+                    last_audio = polled.clone();
+                    polled
+                } else {
+                    last_audio.clone()
+                };
 
                 let mut wp_accent_updated = false;
                 if do_slow {
@@ -774,12 +787,12 @@ impl SystemWorker {
                     || media.timeline_updated_ticks != last_timeline_ticks
                     || (audio.volume - last_vol).abs() > 0.005
                     || audio.muted != last_muted
-                    || ((is_ui_open || media.playing) && (audio.peak - last_peak).abs() > 0.015)
+                    || (is_visible && (is_ui_open || media.playing) && (audio.peak - last_peak).abs() > 0.015)
                     || (audio.mic_volume - last_mic_vol).abs() > 0.005
                     || audio.mic_muted != last_mic_muted
                     || audio.device_name != last_dev_name
                     || audio.mic_device_name != last_mic_name
-                    || (is_ui_open && audio.mic_available && audio.mic_peak > 0.02);
+                    || (is_visible && is_ui_open && audio.mic_available && audio.mic_peak > 0.02);
 
                 last_active = media.active;
                 last_playing = media.playing;
@@ -796,20 +809,23 @@ impl SystemWorker {
                 last_dev_name = audio.device_name.clone();
                 last_mic_name = audio.mic_device_name.clone();
 
-                if let Ok(mut guard) = snap_clone.lock() {
-                    if !do_slow {
-                        audio.outputs = std::mem::take(&mut guard.audio.outputs);
-                        audio.inputs = std::mem::take(&mut guard.audio.inputs);
-                    }
-                    guard.media = media;
-                    guard.lyrics = current_lyrics.clone();
-                    guard.audio = audio;
-                    guard.controls = last_controls.clone();
-                    guard.power = last_power.clone();
-                    guard.stats = last_stats.clone();
-                    if wp_accent_updated {
-                        guard.wallpapers = Arc::new(wp_catalog.items.clone());
-                        guard.active_wallpaper_accent = active_wp_accent;
+                let update_snapshot = changed || do_slow;
+                if update_snapshot {
+                    if let Ok(mut guard) = snap_clone.lock() {
+                        if !do_slow {
+                            audio.outputs = std::mem::take(&mut guard.audio.outputs);
+                            audio.inputs = std::mem::take(&mut guard.audio.inputs);
+                        }
+                        guard.media = media;
+                        guard.lyrics = current_lyrics.clone();
+                        guard.audio = audio;
+                        guard.controls = last_controls.clone();
+                        guard.power = last_power.clone();
+                        guard.stats = last_stats.clone();
+                        if wp_accent_updated {
+                            guard.wallpapers = Arc::new(wp_catalog.items.clone());
+                            guard.active_wallpaper_accent = active_wp_accent;
+                        }
                     }
                 }
 
@@ -826,6 +842,7 @@ impl SystemWorker {
         Self {
             snapshot,
             tx,
+            window_visible,
             active_ui,
             stats_active,
             apps_active,
