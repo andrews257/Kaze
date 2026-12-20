@@ -1392,6 +1392,15 @@ impl GlassRenderer {
     }
 
     fn draw_selection_pill(&self, rect: RectF, tokens: &ThemeTokens) -> Result<()> {
+        self.draw_selection_pill_with_indicator(rect, tokens, SelectionIndicator::Bottom)
+    }
+
+    fn draw_selection_pill_with_indicator(
+        &self,
+        rect: RectF,
+        tokens: &ThemeTokens,
+        indicator: SelectionIndicator,
+    ) -> Result<()> {
         self.draw_glass_card(
             rect,
             8.0,
@@ -1400,14 +1409,27 @@ impl GlassRenderer {
             tokens.card_rim_top,
             tokens.card_rim_bottom,
         )?;
-        let underline_width = (rect.w * 0.38).clamp(12.0, 22.0);
-        let underline = RectF::new(
-            rect.x + (rect.w - underline_width) * 0.5,
-            rect.y + rect.h - 2.2,
-            underline_width,
-            1.8,
-        );
-        self.draw_rounded_card(underline, 0.9, tokens.accent, None)
+        let bar = match indicator {
+            SelectionIndicator::Bottom => {
+                let width = (rect.w * 0.38).clamp(12.0, 22.0);
+                RectF::new(
+                    rect.x + (rect.w - width) * 0.5,
+                    rect.y + rect.h - 2.2,
+                    width,
+                    1.8,
+                )
+            }
+            SelectionIndicator::Right => {
+                let height = (rect.h * 0.38).clamp(12.0, 22.0);
+                RectF::new(
+                    rect.x + rect.w - 2.2,
+                    rect.y + (rect.h - height) * 0.5,
+                    1.8,
+                    height,
+                )
+            }
+        };
+        self.draw_rounded_card(bar, 0.9, tokens.accent, None)
     }
 
     /// Draws a glassmorphism card/button with a vertical translucent fill, top-lit rim, and subtle top catchlight.
@@ -2249,6 +2271,47 @@ impl GlassRenderer {
         Ok(())
     }
 
+    fn draw_multiline_input(
+        &self,
+        text: &[u16],
+        rect: RectF,
+        color: D2D1_COLOR_F,
+        show_caret: bool,
+    ) -> Result<()> {
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend_from_slice(text);
+        // Keep a layout position after a trailing newline, including in an empty field.
+        wide.push(0x200B);
+        unsafe {
+            let layout = self.dwrite_factory.CreateTextLayout(&wide, &self.font_body, rect.w, 4096.0)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            let mut caret_x = 0.0;
+            let mut caret_y = 0.0;
+            let mut caret = Default::default();
+            layout.HitTestTextPosition(text.len() as u32, false, &mut caret_x, &mut caret_y, &mut caret)?;
+            let scroll = (caret_y + caret.height - rect.h).max(0.0);
+            let origin = D2D_POINT_2F { x: rect.x, y: rect.y - scroll };
+            let brush = self.solid_brush(color)?;
+            self.push_clip(rect);
+            self.rt.DrawTextLayout(
+                origin,
+                &layout,
+                &brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            if show_caret {
+                let top = D2D_POINT_2F { x: origin.x + caret_x, y: origin.y + caret_y + 1.0 };
+                let bottom = D2D_POINT_2F { y: top.y + caret.height - 2.0, ..top };
+                self.rt.DrawLine(top, bottom, &brush, 1.0, None);
+            }
+            self.pop_clip();
+        }
+        Ok(())
+    }
+
     /// Draws wrapped multi-line text inside `rect` with clean character-level ellipsis trimming.
     pub fn draw_text_wrapped(
         &self,
@@ -2512,6 +2575,11 @@ pub enum TextAlign {
     Center,
     RightCenter,
     LeftTop,
+}
+
+enum SelectionIndicator {
+    Bottom,
+    Right,
 }
 
 #[inline]

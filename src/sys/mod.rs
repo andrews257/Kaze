@@ -2,6 +2,7 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 pub mod controls;
+pub mod feedback;
 pub mod fullscreen;
 pub mod lyrics;
 pub mod media;

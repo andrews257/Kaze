@@ -11,7 +11,7 @@ mod motion_preview;
 
 use crate::config::{AppConfig, LyricsLayout, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
-use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId};
+use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId, FEEDBACK_LIMIT};
 use crate::sys::fullscreen::{
     is_cursor_in_top_trigger, is_fullscreen_app_active, primary_monitor_rect,
 };
@@ -27,6 +27,7 @@ use crate::sys::tray::{
     TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
     CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
+use crate::sys::feedback::{self, FeedbackStatus, WM_FEEDBACK_RESULT};
 use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
 use crate::sys::today::WeatherSource;
 use crate::sys::worker::{
@@ -495,6 +496,28 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_FEEDBACK_RESULT => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(rt) = borrow.as_mut() {
+                    if rt.state.feedback_status == FeedbackStatus::Sending {
+                        rt.state.feedback_status = match wparam.0 {
+                            204 => {
+                                rt.state.feedback_message.clear();
+                                FeedbackStatus::Sent
+                            }
+                            429 => FeedbackStatus::RateLimited,
+                            _ => FeedbackStatus::Failed,
+                        };
+                        rt.state.dirty = true;
+                        if rt.window_visible {
+                            ensure_anim_timer(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             let id = wparam.0;
             RUNTIME.with(|cell| {
@@ -813,6 +836,7 @@ unsafe extern "system" fn wnd_proc(
                             | HitAction::ClearAppsSearch
                             | HitAction::OpenCustomHexPrompt
                             | HitAction::FocusCityInput
+                            | HitAction::FocusFeedbackMessage
                             | HitAction::FocusWifiPassword
                             | HitAction::ToggleWifiPasswordVisibility
                     );
@@ -893,7 +917,30 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.has_text_focus() {
                     rt.state.reset_caret_blink();
                 }
-                if rt.state.hex_input_active {
+                if rt.state.feedback_input_active {
+                    let unit = wparam.0 as u16;
+                    let message = &mut rt.state.feedback_message;
+                    let before = message.len();
+                    if message.len() < FEEDBACK_LIMIT {
+                        if unit == 13 {
+                            message.push(10);
+                        } else if (0xD800..=0xDBFF).contains(&unit) {
+                            if message.len() + 1 < FEEDBACK_LIMIT {
+                                message.push(unit);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&unit) {
+                            if message.last().is_some_and(|prev| (0xD800..=0xDBFF).contains(prev)) {
+                                message.push(unit);
+                            }
+                        } else if ch.is_some_and(|ch| !ch.is_control()) {
+                            message.push(unit);
+                        }
+                    }
+                    if message.len() != before {
+                        rt.state.feedback_status = FeedbackStatus::Idle;
+                        rt.state.dirty = true;
+                    }
+                } else if rt.state.hex_input_active {
                     if let Some(c) = ch {
                         if c.is_ascii_hexdigit() && rt.state.hex_buffer.len() < 6 {
                             rt.state.hex_buffer.push(c.to_ascii_uppercase());
@@ -954,7 +1001,23 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.has_text_focus() {
                     rt.state.reset_caret_blink();
                 }
-                if rt.state.hex_input_active {
+                if rt.state.feedback_input_active {
+                    if vk == VK_BACK.0 {
+                        let message = &mut rt.state.feedback_message;
+                        if message.pop().is_some_and(|unit| (0xDC00..=0xDFFF).contains(&unit))
+                            && message.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
+                        {
+                            message.pop();
+                        }
+                        rt.state.feedback_status = FeedbackStatus::Idle;
+                        rt.state.dirty = true;
+                    } else if vk == VK_ESCAPE.0 {
+                        rt.state.feedback_input_active = false;
+                        set_no_activate(rt.hwnd, true);
+                        sync_caret_timer(rt);
+                        rt.state.dirty = true;
+                    }
+                } else if rt.state.hex_input_active {
                     if vk == VK_BACK.0 {
                         rt.state.hex_buffer.pop();
                         rt.state.hex_error = false;
@@ -1433,6 +1496,7 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.todo_input_active = false;
     rt.state.apps_search_active = false;
     rt.state.city_input_active = false;
+    rt.state.feedback_input_active = false;
     rt.state.wifi_password.clear();
     rt.state.wifi_password_active = false;
     rt.state.hex_error = false;
@@ -1511,14 +1575,17 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::ToggleSettings => {
             rt.state.begin_view_change();
+            if !rt.state.settings_open {
+                rt.state.select_settings_section(SettingsSection::Appearance);
+            }
             rt.state.settings_open = !rt.state.settings_open;
             rt.state.tab_dir = if rt.state.settings_open { 1.0 } else { -1.0 };
             if !rt.state.settings_open {
                 rt.state.hex_input_active = false;
                 rt.state.hex_error = false;
                 rt.state.city_input_active = false;
+                rt.state.feedback_input_active = false;
             } else {
-                rt.state.select_settings_section(SettingsSection::Appearance);
                 rt.state.clip_search_active = false;
                 rt.state.todo_input_active = false;
                 rt.state.apps_search_active = false;
@@ -1530,6 +1597,46 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::SelectSettingsSection(section) => {
             rt.state.select_settings_section(section);
             set_no_activate(rt.hwnd, true);
+            ensure_anim_timer(rt);
+        }
+        HitAction::SetFeedbackKind(kind) => {
+            if rt.state.feedback_status == FeedbackStatus::Sending {
+                return;
+            }
+            rt.state.feedback_kind = kind;
+            rt.state.feedback_status = FeedbackStatus::Idle;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusFeedbackMessage => {
+            if rt.state.feedback_status == FeedbackStatus::Sending {
+                return;
+            }
+            rt.state.blur_text_inputs();
+            rt.state.feedback_input_active = true;
+            rt.state.reset_caret_blink();
+            set_no_activate(rt.hwnd, false);
+            sync_caret_timer(rt);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::SendFeedback => {
+            if !feedback::configured() || rt.state.feedback_status == FeedbackStatus::Sending {
+                return;
+            }
+            let message = String::from_utf16_lossy(&rt.state.feedback_message);
+            let message = message.trim();
+            if message.is_empty() {
+                return;
+            }
+            rt.state.feedback_input_active = false;
+            set_no_activate(rt.hwnd, true);
+            sync_caret_timer(rt);
+            rt.state.feedback_status = FeedbackStatus::Sending;
+            if feedback::submit(rt.hwnd, rt.state.feedback_kind, message.to_owned()).is_err() {
+                rt.state.feedback_status = FeedbackStatus::Failed;
+            }
+            rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
         HitAction::CheckForUpdates => {
@@ -1692,8 +1799,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::OpenWeatherSettings => {
             rt.state.begin_view_change();
-            rt.state.settings_open = true;
             rt.state.select_settings_section(SettingsSection::Privacy);
+            rt.state.settings_open = true;
             rt.state.tab_dir = 1.0;
             rt.state.clip_search_active = false;
             rt.state.todo_input_active = false;

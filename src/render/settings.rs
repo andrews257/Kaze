@@ -1,9 +1,11 @@
 use crate::config::{AppearanceMode, Posture, VisibilityMode, ACCENT_PRESETS};
-use crate::render::{draw_gear_icon, icons, lerp_color, GlassRenderer, TextAlign};
+use crate::render::{draw_gear_icon, icons, lerp_color, GlassRenderer, SelectionIndicator, TextAlign};
 use crate::state::{
-    ActiveDrag, AppState, HitAction, HitRegion, RectF, SettingsChoice, SettingsSection,
+    ActiveDrag, AppState, FeedbackKind, HitAction, HitRegion, RectF, SettingsChoice, SettingsSection,
+    FEEDBACK_LIMIT,
 };
 use crate::sys::updater::UpdateStatus;
+use crate::sys::feedback::{self, FeedbackStatus};
 use crate::theme::{rgb_with_alpha, rgba, ThemeTokens};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
@@ -13,6 +15,23 @@ const RAIL_WIDTH: f32 = 136.0;
 const GAP: f32 = 14.0;
 const INSET: f32 = 14.0;
 const RADIUS: f32 = 12.0;
+
+fn selection_rect(
+    first: RectF,
+    (dx, dy): (f32, f32),
+    count: usize,
+    (start, end): (f32, f32),
+) -> RectF {
+    let limit = count as f32;
+    let start = start.clamp(0.0, limit);
+    let stretch = (end.clamp(start, limit) - start - 1.0).max(0.0);
+    RectF::new(
+        first.x + dx * start,
+        first.y + dy * start,
+        first.w + dx * stretch,
+        first.h + dy * stretch,
+    )
+}
 
 pub fn draw_settings_view(
     renderer: &GlassRenderer,
@@ -27,14 +46,8 @@ pub fn draw_settings_view(
 
     let x = rail.x + rail.w + GAP;
     let w = content.w - rail.w - GAP;
-    let title = match section {
-        SettingsSection::Appearance => "Appearance",
-        SettingsSection::Behavior => "Behavior",
-        SettingsSection::Privacy => "Privacy",
-        SettingsSection::Updates => "Updates",
-    };
     renderer.draw_text(
-        title,
+        section.label(),
         &renderer.font_big,
         RectF::new(x, content.y, w, 29.0),
         tokens.text_primary,
@@ -46,6 +59,7 @@ pub fn draw_settings_view(
         SettingsSection::Behavior => view.behavior(state, page),
         SettingsSection::Privacy => view.privacy(state, page),
         SettingsSection::Updates => view.updates(state, page),
+        SettingsSection::Feedback => view.feedback(state, page),
     }
 }
 
@@ -68,32 +82,29 @@ impl SettingsView<'_> {
             "Settings",
             RectF::new(rail.x + INSET, rail.y + 9.0, rail.w - 2.0 * INSET, 28.0),
         )?;
-        for (index, (section, label)) in [
-            (SettingsSection::Appearance, "Appearance"),
-            (SettingsSection::Behavior, "Behavior"),
-            (SettingsSection::Privacy, "Privacy"),
-            (SettingsSection::Updates, "Updates"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let row = RectF::new(
-                rail.x + 6.0,
-                rail.y + 44.0 + index as f32 * 40.0,
-                rail.w - 12.0,
-                36.0,
-            );
+        let first = RectF::new(rail.x + 6.0, rail.y + 44.0, rail.w - 12.0, 36.0);
+        let row_step = 40.0;
+        let rows = SettingsSection::ALL
+            .map(|section| first.offset(0.0, section as usize as f32 * row_step));
+        for (section, row) in SettingsSection::ALL.into_iter().zip(rows) {
             let action = HitAction::SelectSettingsSection(section);
-            let active = section == selected;
             state.hit_regions.push(HitRegion { rect: row, action });
-            if active || state.hover_t(action) > 0.01 || state.press_t(action) > 0.01 {
-                r.draw_interactive_card(state, row, 8.0, active, action, t)?;
+            let hover = state.hover_t(action).max(state.press_t(action));
+            if section != selected && hover > 0.01 {
+                let mut fill = t.nav_pill_hover;
+                fill.a *= hover;
+                r.draw_rounded_card(row, 8.0, fill, None)?;
             }
-            let color = if active {
-                t.text_primary
-            } else {
-                t.text_secondary
-            };
+        }
+
+        let span = state.settings_section_span();
+        let pill = selection_rect(first, (0.0, row_step), rows.len(), span);
+        r.draw_selection_pill(pill, t)?;
+
+        let center = (span.0 + span.1 - 1.0) * 0.5;
+        for (index, (section, row)) in SettingsSection::ALL.into_iter().zip(rows).enumerate() {
+            let proximity = (1.0 - (center - index as f32).abs()).clamp(0.0, 1.0);
+            let color = lerp_color(t.text_secondary, t.text_primary, proximity);
             let cx = row.x + 17.0;
             let cy = row.y + row.h * 0.5;
             match section {
@@ -101,9 +112,10 @@ impl SettingsView<'_> {
                 SettingsSection::Behavior => icons::draw_eye(r, cx, cy, color, false)?,
                 SettingsSection::Privacy => icons::draw_lock(r, cx, cy, color)?,
                 SettingsSection::Updates => icons::draw_restart(r, cx, cy, color)?,
+                SettingsSection::Feedback => icons::draw_lyrics(r, cx, cy, color)?,
             }
             r.draw_text(
-                label,
+                section.label(),
                 &r.font_label,
                 RectF::new(row.x + 32.0, row.y, row.w - 49.0, row.h),
                 color,
@@ -727,6 +739,83 @@ impl SettingsView<'_> {
         )
     }
 
+    fn feedback(&self, state: &mut AppState, page: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        self.panel(page)?;
+        let x = page.x + INSET;
+        let w = page.w - 2.0 * INSET;
+        self.label("Report type", RectF::new(x, page.y + 9.0, w, 23.0))?;
+        let choice_w = (w - 14.0) / 3.0;
+        let slots = self.selection_group(
+            state,
+            SettingsChoice::FeedbackKind,
+            RectF::new(x + 3.0, page.y + 39.0, choice_w, 32.0),
+            (choice_w + 4.0, 0.0),
+            FeedbackKind::ALL.map(HitAction::SetFeedbackKind),
+        )?;
+        for (index, (kind, slot)) in FeedbackKind::ALL.into_iter().zip(slots).enumerate() {
+            r.draw_text(
+                kind.label(),
+                &r.font_label,
+                slot,
+                self.selection_text(state, SettingsChoice::FeedbackKind, index),
+                TextAlign::Center,
+            )?;
+        }
+
+        let message_y = page.y + 114.0;
+        let footer_y = page.y + page.h - 46.0;
+        self.label("Message", RectF::new(x, page.y + 85.0, w, 23.0))?;
+        r.draw_text(
+            &format!("{} / {FEEDBACK_LIMIT}", state.feedback_message.len()),
+            &r.font_small,
+            RectF::new(x, page.y + 85.0, w, 23.0),
+            t.text_secondary,
+            TextAlign::RightCenter,
+        )?;
+        let field = RectF::new(x, message_y, w, footer_y - message_y - 12.0);
+        let editing = state.feedback_input_active;
+        self.field(state, field, HitAction::FocusFeedbackMessage, editing, false)?;
+        let text = RectF::new(field.x + 10.0, field.y + 9.0, field.w - 20.0, field.h - 18.0);
+        if state.feedback_message.is_empty() && !editing {
+            let hint = match state.feedback_kind {
+                FeedbackKind::Bug => "What happened, and how can we reproduce it?",
+                FeedbackKind::Feedback => "Tell us about your experience with Kaze.",
+                FeedbackKind::Feature => "What would you like Kaze to do?",
+            };
+            r.draw_text_wrapped(hint, &r.font_body, text, t.text_secondary)?;
+        } else {
+            r.draw_multiline_input(
+                &state.feedback_message,
+                text,
+                t.text_primary,
+                editing && state.caret_visible(),
+            )?;
+        }
+
+        if !feedback::configured() {
+            return self.detail("Feedback delivery is not configured in this build.", RectF::new(x, footer_y, w, 32.0));
+        }
+        let status = match state.feedback_status {
+            FeedbackStatus::Idle => "Reports go to the Kaze team’s Discord channel.",
+            FeedbackStatus::Sending => "Sending report…",
+            FeedbackStatus::Sent => "Report sent.",
+            FeedbackStatus::RateLimited => "Too many reports. Try again in a moment.",
+            FeedbackStatus::Failed => "Couldn’t confirm delivery. Your draft is still here.",
+        };
+        let button = RectF::new(x + w - 112.0, footer_y, 112.0, 32.0);
+        let has_message = char::decode_utf16(state.feedback_message.iter().copied())
+            .any(|ch| ch.map_or(true, |ch| !ch.is_whitespace()));
+        if has_message && state.feedback_status != FeedbackStatus::Sending {
+            self.button(state, button, HitAction::SendFeedback, "Send report", true)?;
+        } else {
+            r.draw_sunken_field(button, 8.0, t)?;
+            r.draw_text("Send report", &r.font_label, button, t.text_muted, TextAlign::Center)?;
+        }
+        self.detail(status, RectF::new(x, footer_y, w - 124.0, 32.0))
+    }
+
     fn selection_group<const N: usize>(
         &self,
         state: &mut AppState,
@@ -748,7 +837,7 @@ impl SettingsView<'_> {
         r.draw_sunken_field(track, RADIUS, t)?;
 
         let slots = std::array::from_fn(|index| first.offset(dx * index as f32, dy * index as f32));
-        let selected = choice.target(&state.config) as usize;
+        let selected = choice.target(&state.config, state.feedback_kind) as usize;
         for (index, (slot, action)) in slots.into_iter().zip(actions).enumerate() {
             state.hit_regions.push(HitRegion { rect: slot, action });
             let hover = state.hover_t(action).max(state.press_t(action));
@@ -758,17 +847,14 @@ impl SettingsView<'_> {
                 r.draw_rounded_card(slot, 8.0, fill, None)?;
             }
         }
-        let (start, end) = state.settings_choice_span(choice);
-        let start = start.clamp(0.0, last + 1.0);
-        let end = end.clamp(start, last + 1.0);
-        let span = (end - start - 1.0).max(0.0);
-        let pill = RectF::new(
-            first.x + dx * start,
-            first.y + dy * start,
-            first.w + dx * span,
-            first.h + dy * span,
-        );
-        r.draw_selection_pill(pill, t)?;
+        let pill = selection_rect(first, stride, N, state.settings_choice_span(choice));
+        let indicator = match choice {
+            SettingsChoice::Visibility => SelectionIndicator::Right,
+            SettingsChoice::Posture | SettingsChoice::Theme | SettingsChoice::FeedbackKind => {
+                SelectionIndicator::Bottom
+            }
+        };
+        r.draw_selection_pill_with_indicator(pill, t, indicator)?;
         Ok(slots)
     }
 

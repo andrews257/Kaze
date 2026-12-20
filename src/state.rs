@@ -303,26 +303,75 @@ pub enum SettingsSection {
     Behavior,
     Privacy,
     Updates,
+    Feedback,
 }
+
+impl SettingsSection {
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Behavior,
+        Self::Privacy,
+        Self::Updates,
+        Self::Feedback,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Behavior => "Behavior",
+            Self::Privacy => "Privacy",
+            Self::Updates => "Updates",
+            Self::Feedback => "Feedback",
+        }
+    }
+
+    fn slot(self) -> f32 {
+        self as usize as f32
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeedbackKind {
+    Bug,
+    #[default]
+    Feedback,
+    Feature,
+}
+
+impl FeedbackKind {
+    pub const ALL: [Self; 3] = [Self::Bug, Self::Feedback, Self::Feature];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bug => "Bug report",
+            Self::Feedback => "Feedback",
+            Self::Feature => "Feature suggestion",
+        }
+    }
+}
+
+pub const FEEDBACK_LIMIT: usize = 2000;
 
 #[derive(Debug, Clone, Copy)]
 pub enum SettingsChoice {
     Posture,
     Theme,
     Visibility,
+    FeedbackKind,
 }
 
 impl SettingsChoice {
-    const ALL: [Self; 3] = [Self::Posture, Self::Theme, Self::Visibility];
+    const ALL: [Self; 4] = [Self::Posture, Self::Theme, Self::Visibility, Self::FeedbackKind];
 
     fn section(self) -> SettingsSection {
         match self {
             Self::Posture | Self::Theme => SettingsSection::Appearance,
             Self::Visibility => SettingsSection::Behavior,
+            Self::FeedbackKind => SettingsSection::Feedback,
         }
     }
 
-    pub fn target(self, config: &AppConfig) -> f32 {
+    pub fn target(self, config: &AppConfig, feedback_kind: FeedbackKind) -> f32 {
         match self {
             Self::Posture => match config.posture {
                 Posture::Notch => 0.0,
@@ -337,6 +386,7 @@ impl SettingsChoice {
                 VisibilityMode::AlwaysVisible => 1.0,
                 VisibilityMode::AutoHideTopHover => 2.0,
             },
+            Self::FeedbackKind => feedback_kind as usize as f32,
         }
     }
 }
@@ -347,6 +397,9 @@ pub enum HitAction {
     SelectTab(TabId),
     ToggleSettings,
     SelectSettingsSection(SettingsSection),
+    SetFeedbackKind(FeedbackKind),
+    FocusFeedbackMessage,
+    SendFeedback,
     CheckForUpdates,
     InstallUpdate,
     DismissUpdate,
@@ -484,6 +537,11 @@ pub struct AppState {
     pub active_tab: TabId,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
+    settings_section_pill: StretchyPill,
+    pub feedback_kind: FeedbackKind,
+    pub feedback_message: Vec<u16>,
+    pub feedback_input_active: bool,
+    pub feedback_status: crate::sys::feedback::FeedbackStatus,
     settings_choice_pills: [StretchyPill; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
 
@@ -681,7 +739,7 @@ impl AppState {
             0.0
         };
         let settings_choice_pills = SettingsChoice::ALL.map(|choice| {
-            let p = choice.target(&config);
+            let p = choice.target(&config, FeedbackKind::default());
             StretchyPill::new(p, p + 1.0)
         });
         let init_frost = config.glass_frost.clamp(0.0, 1.0);
@@ -691,6 +749,11 @@ impl AppState {
             active_tab: TabId::Controls,
             settings_open: false,
             settings_section: SettingsSection::Appearance,
+            settings_section_pill: StretchyPill::new(0.0, 1.0),
+            feedback_kind: FeedbackKind::default(),
+            feedback_message: Vec::new(),
+            feedback_input_active: false,
+            feedback_status: Default::default(),
             settings_choice_pills,
             update_status: UpdateStatus::Idle,
             live: LiveSnapshot::default(),
@@ -1332,12 +1395,16 @@ impl AppState {
     }
 
     pub fn select_settings_section(&mut self, section: SettingsSection) {
+        if !self.settings_open {
+            let slot = section.slot();
+            self.settings_section_pill.set(slot, slot + 1.0);
+        }
         if self.settings_section != section {
             for choice in SettingsChoice::ALL
                 .into_iter()
                 .filter(|choice| choice.section() == section)
             {
-                let p = choice.target(&self.config);
+                let p = choice.target(&self.config, self.feedback_kind);
                 self.settings_choice_pills[choice as usize].set(p, p + 1.0);
             }
             self.hit_regions.clear();
@@ -1348,7 +1415,12 @@ impl AppState {
         self.hex_input_active = false;
         self.hex_error = false;
         self.city_input_active = false;
+        self.feedback_input_active = false;
         self.dirty = true;
+    }
+
+    pub fn settings_section_span(&self) -> (f32, f32) {
+        self.settings_section_pill.span()
     }
 
     pub fn settings_choice_position(&self, choice: SettingsChoice) -> f32 {
@@ -1373,6 +1445,7 @@ impl AppState {
             || self.apps_search_active
             || self.hex_input_active
             || self.city_input_active
+            || self.feedback_input_active
             || self.wifi_password_active
     }
 
@@ -1392,6 +1465,7 @@ impl AppState {
         self.hex_input_active = false;
         self.hex_error = false;
         self.city_input_active = false;
+        self.feedback_input_active = false;
         self.wifi_password_active = false;
         had
     }
@@ -1464,6 +1538,7 @@ impl AppState {
         self.apps_search_active = false;
         self.hex_input_active = false;
         self.city_input_active = false;
+        self.feedback_input_active = false;
         self.dirty = true;
     }
 
@@ -1536,11 +1611,17 @@ impl AppState {
                 self.tab_pill.is_moving(tx, tx + tw, 0.25)
             });
         let settings_choice_moving = SettingsChoice::ALL.into_iter().any(|choice| {
-            let target = choice.target(&self.config);
+            let target = choice.target(&self.config, self.feedback_kind);
             self.settings_choice_visible(choice)
                 && self.settings_choice_pills[choice as usize]
                     .is_moving(target, target + 1.0, SETTINGS_SELECTION_EPSILON)
         });
+        let section_slot = self.settings_section.slot();
+        let settings_section_moving = self.settings_section_pill.is_moving(
+            section_slot,
+            section_slot + 1.0,
+            SETTINGS_SELECTION_EPSILON,
+        );
         let toggle_moving = self.toggle_anim.iter().any(|(&k, &v)| {
             let target = if *self.toggle_targets.get(&k).unwrap_or(&false) {
                 1.0
@@ -1619,6 +1700,7 @@ impl AppState {
             || lyric_scrolling
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
+            || settings_section_moving
             || settings_choice_moving
             || toggle_moving
             || frost_moving
@@ -1795,8 +1877,15 @@ impl AppState {
                 any_moved |= self.tab_pill.step(px, px + pw, dt, 0.25);
             }
         }
+        let section_slot = self.settings_section.slot();
+        any_moved |= self.settings_section_pill.step(
+            section_slot,
+            section_slot + 1.0,
+            dt,
+            SETTINGS_SELECTION_EPSILON,
+        );
         for choice in SettingsChoice::ALL {
-            let target = choice.target(&self.config);
+            let target = choice.target(&self.config, self.feedback_kind);
             let visible = self.settings_choice_visible(choice);
             let pill = &mut self.settings_choice_pills[choice as usize];
             if visible && pill.is_moving(target, target + 1.0, SETTINGS_SELECTION_EPSILON) {

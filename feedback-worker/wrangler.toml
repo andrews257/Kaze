@@ -1,0 +1,15 @@
+name = "kaze-feedback"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = true
+preview_urls = false
+
+[[ratelimits]]
+name = "REPORT_LIMIT"
+namespace_id = "17342901"
+simple = { limit = 4, period = 60 }
+
+[[ratelimits]]
+name = "CHANNEL_LIMIT"
+namespace_id = "17342902"
+simple = { limit = 30, period = 60 }
