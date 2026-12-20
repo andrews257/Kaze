@@ -14,9 +14,68 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LYRICS_HOLD_DURATION: Duration = Duration::from_secs(12);
-const SELECTION_STIFFNESS: f32 = 480.0;
-const SELECTION_DAMPING: f32 = 40.0;
+const SELECTION_LEAD_STIFFNESS: f32 = 680.0;
+const SELECTION_LEAD_DAMPING: f32 = 46.0;
+const SELECTION_TRAIL_STIFFNESS: f32 = 340.0;
+const SELECTION_TRAIL_DAMPING: f32 = 32.0;
 const SETTINGS_SELECTION_EPSILON: f32 = 0.0015;
+
+/// Dual-edge selection indicator where the leading edge heading toward the
+/// target travels slightly faster than the trailing edge, producing a smooth
+/// elastic stretch on every move and reversal.
+#[derive(Debug, Clone, Copy)]
+pub struct StretchyPill {
+    pub start: Spring,
+    pub end: Spring,
+}
+
+impl StretchyPill {
+    pub const fn new(start: f32, end: f32) -> Self {
+        Self {
+            start: Spring::new(start),
+            end: Spring::new(end),
+        }
+    }
+
+    pub fn set(&mut self, start: f32, end: f32) {
+        self.start.set(start);
+        self.end.set(end);
+    }
+
+    pub fn is_moving(&self, target_start: f32, target_end: f32, eps: f32) -> bool {
+        self.start.is_moving(target_start, eps) || self.end.is_moving(target_end, eps)
+    }
+
+    pub fn step(&mut self, target_start: f32, target_end: f32, dt: f32, eps: f32) -> bool {
+        let delta_center = (target_start + target_end) - (self.start.value + self.end.value);
+        let (sk, sd, ek, ed) = if delta_center >= 0.0 {
+            (
+                SELECTION_TRAIL_STIFFNESS,
+                SELECTION_TRAIL_DAMPING,
+                SELECTION_LEAD_STIFFNESS,
+                SELECTION_LEAD_DAMPING,
+            )
+        } else {
+            (
+                SELECTION_LEAD_STIFFNESS,
+                SELECTION_LEAD_DAMPING,
+                SELECTION_TRAIL_STIFFNESS,
+                SELECTION_TRAIL_DAMPING,
+            )
+        };
+        let moved_start = self.start.step(target_start, dt, sk, sd, eps);
+        let moved_end = self.end.step(target_end, dt, ek, ed, eps);
+        moved_start || moved_end
+    }
+
+    pub fn span(&self) -> (f32, f32) {
+        (self.start.value, self.end.value.max(self.start.value))
+    }
+
+    pub fn center_slot(&self) -> f32 {
+        (self.start.value + self.end.value - 1.0) * 0.5
+    }
+}
 
 /// Damped harmonic spring for natural, smooth UI motion across any refresh rate.
 #[derive(Debug, Clone, Copy)]
@@ -423,7 +482,7 @@ pub struct AppState {
     pub active_tab: TabId,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
-    settings_choice_springs: [Spring; SettingsChoice::ALL.len()],
+    settings_choice_pills: [StretchyPill; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
 
     // Live hardware/media state synced from background SystemWorker
@@ -469,8 +528,7 @@ pub struct AppState {
     pub artwork_mix: f32,
     pub tab_dir: f32,
     pub tab_pill_target: Option<(f32, f32)>,
-    pub tab_pill_x: Spring,
-    pub tab_pill_w: Spring,
+    pub tab_pill: StretchyPill,
     pub tab_pill_init: bool,
 
     // Reactive audio bars, dynamic album-art accent & ambient pulse
@@ -485,9 +543,13 @@ pub struct AppState {
     pub accent_rgb: [f32; 3],
     pub appearance_oled_anim: f32,
 
-    // Per-control hover & click-press micro-animations
+    // Per-control hover, toggle & click-press micro-animations
     pub hover_anim: HashMap<u64, f32>,
+    pub toggle_anim: HashMap<u64, f32>,
+    pub toggle_targets: HashMap<u64, bool>,
     pub press_anim: Option<(u64, f32)>,
+    pub frost_anim: f32,
+    pub wp_carousel_rect: Option<RectF>,
 
     pub mouse_pos: Option<(f32, f32)>,
     pub hover_action: Option<HitAction>,
@@ -602,15 +664,18 @@ impl AppState {
         } else {
             0.0
         };
-        let settings_choice_springs =
-            SettingsChoice::ALL.map(|choice| Spring::new(choice.target(&config)));
+        let settings_choice_pills = SettingsChoice::ALL.map(|choice| {
+            let p = choice.target(&config);
+            StretchyPill::new(p, p + 1.0)
+        });
+        let init_frost = config.glass_frost.clamp(0.0, 1.0);
         Self {
             config,
             expanded: false,
             active_tab: TabId::Controls,
             settings_open: false,
             settings_section: SettingsSection::Appearance,
-            settings_choice_springs,
+            settings_choice_pills,
             update_status: UpdateStatus::Idle,
             live: LiveSnapshot::default(),
             controls_view: ControlsSubView::Main,
@@ -648,8 +713,7 @@ impl AppState {
             artwork_mix: 1.0,
             tab_dir: 1.0,
             tab_pill_target: None,
-            tab_pill_x: Spring::new(0.0),
-            tab_pill_w: Spring::new(0.0),
+            tab_pill: StretchyPill::new(0.0, 0.0),
             tab_pill_init: false,
             spectrum: AudioSpectrum::new_idle(),
             wave_bars: [0.18; 5],
@@ -662,7 +726,11 @@ impl AppState {
             accent_rgb: init_accent,
             appearance_oled_anim: init_oled,
             hover_anim: HashMap::with_capacity(16),
+            toggle_anim: HashMap::with_capacity(16),
+            toggle_targets: HashMap::with_capacity(16),
             press_anim: None,
+            frost_anim: init_frost,
+            wp_carousel_rect: None,
             mouse_pos: None,
             hover_action: None,
             hit_regions: Vec::with_capacity(64),
@@ -1197,6 +1265,7 @@ impl AppState {
         self.spring_subview.set(0.0);
         self.picker_scroll_target = 0.0;
         self.picker_scroll_anim = 0.0;
+        self.wp_carousel_rect = None;
     }
 
     pub fn panel_view(&self) -> PanelView {
@@ -1215,7 +1284,8 @@ impl AppState {
                 .into_iter()
                 .filter(|choice| choice.section() == section)
             {
-                self.settings_choice_springs[choice as usize].set(choice.target(&self.config));
+                let p = choice.target(&self.config);
+                self.settings_choice_pills[choice as usize].set(p, p + 1.0);
             }
             self.hit_regions.clear();
             self.frost_slider_rect = None;
@@ -1229,7 +1299,19 @@ impl AppState {
     }
 
     pub fn settings_choice_position(&self, choice: SettingsChoice) -> f32 {
-        self.settings_choice_springs[choice as usize].value
+        self.settings_choice_pills[choice as usize].center_slot()
+    }
+
+    pub fn settings_choice_span(&self, choice: SettingsChoice) -> (f32, f32) {
+        self.settings_choice_pills[choice as usize].span()
+    }
+
+    /// Returns a smoothly animated `0.0..=1.0` toggle progress for any boolean control.
+    pub fn toggle_t(&mut self, action: HitAction, active: bool) -> f32 {
+        let key = action_key(action);
+        self.toggle_targets.insert(key, active);
+        let init = if active { 1.0 } else { 0.0 };
+        *self.toggle_anim.entry(key).or_insert(init)
     }
 
     fn settings_choice_visible(&self, choice: SettingsChoice) -> bool {
@@ -1369,13 +1451,23 @@ impl AppState {
 
         let pill_moving = self.tab_pill_init
             && self.tab_pill_target.map_or(false, |(tx, tw)| {
-                self.tab_pill_x.is_moving(tx, 0.25) || self.tab_pill_w.is_moving(tw, 0.25)
+                self.tab_pill.is_moving(tx, tx + tw, 0.25)
             });
         let settings_choice_moving = SettingsChoice::ALL.into_iter().any(|choice| {
+            let target = choice.target(&self.config);
             self.settings_choice_visible(choice)
-                && self.settings_choice_springs[choice as usize]
-                    .is_moving(choice.target(&self.config), SETTINGS_SELECTION_EPSILON)
+                && self.settings_choice_pills[choice as usize]
+                    .is_moving(target, target + 1.0, SETTINGS_SELECTION_EPSILON)
         });
+        let toggle_moving = self.toggle_anim.iter().any(|(&k, &v)| {
+            let target = if *self.toggle_targets.get(&k).unwrap_or(&false) {
+                1.0
+            } else {
+                0.0
+            };
+            (v - target).abs() > 0.004
+        });
+        let frost_moving = (self.frost_anim - self.config.glass_frost.clamp(0.0, 1.0)).abs() > 0.002;
 
         let target_acc = self.target_accent_rgb();
         let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
@@ -1407,6 +1499,8 @@ impl AppState {
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
             || settings_choice_moving
+            || toggle_moving
+            || frost_moving
             || hover_moving
             || self.press_anim.is_some()
             || accent_moving
@@ -1562,30 +1656,41 @@ impl AppState {
         }
         if self.tab_pill_init {
             if let Some((px, pw)) = self.tab_pill_target {
-                any_moved |= self
-                    .tab_pill_x
-                    .step(px, dt, SELECTION_STIFFNESS, SELECTION_DAMPING, 0.25);
-                any_moved |= self
-                    .tab_pill_w
-                    .step(pw, dt, SELECTION_STIFFNESS, SELECTION_DAMPING, 0.25);
+                any_moved |= self.tab_pill.step(px, px + pw, dt, 0.25);
             }
         }
         for choice in SettingsChoice::ALL {
             let target = choice.target(&self.config);
             let visible = self.settings_choice_visible(choice);
-            let spring = &mut self.settings_choice_springs[choice as usize];
-            if visible && spring.is_moving(target, SETTINGS_SELECTION_EPSILON) {
-                spring.step(
-                    target,
-                    dt,
-                    SELECTION_STIFFNESS,
-                    SELECTION_DAMPING,
-                    SETTINGS_SELECTION_EPSILON,
-                );
-                any_moved = true;
+            let pill = &mut self.settings_choice_pills[choice as usize];
+            if visible && pill.is_moving(target, target + 1.0, SETTINGS_SELECTION_EPSILON) {
+                any_moved |= pill.step(target, target + 1.0, dt, SETTINGS_SELECTION_EPSILON);
             } else {
-                spring.set(target);
+                pill.set(target, target + 1.0);
             }
+        }
+        let k_toggle = 1.0 - (-16.0 * dt).exp();
+        for (&k, v) in self.toggle_anim.iter_mut() {
+            let target = if *self.toggle_targets.get(&k).unwrap_or(&false) {
+                1.0
+            } else {
+                0.0
+            };
+            let diff = target - *v;
+            if diff.abs() <= 0.004 {
+                *v = target;
+            } else {
+                *v += diff * k_toggle;
+                any_moved = true;
+            }
+        }
+        let target_frost = self.config.glass_frost.clamp(0.0, 1.0);
+        let frost_diff = target_frost - self.frost_anim;
+        if frost_diff.abs() <= 0.002 {
+            self.frost_anim = target_frost;
+        } else {
+            self.frost_anim += frost_diff * (1.0 - (-18.0 * dt).exp());
+            any_moved = true;
         }
 
         if !self.spring_tab.is_moving(1.0, 0.004) {
@@ -1954,6 +2059,29 @@ mod tests {
         state.city_input_active = true;
         state.select_settings_section(SettingsSection::Updates);
         assert!(!state.city_input_active);
+    }
+
+    #[test]
+    fn stretchy_pill_leads_with_the_moving_edge_and_settles() {
+        let mut pill = super::StretchyPill::new(0.0, 1.0);
+        let dt = 1.0 / 60.0;
+        // Move right: end (leading edge) travels faster than start (trailing edge), stretching width > 1.0.
+        for _ in 0..4 {
+            pill.step(2.0, 3.0, dt, 0.001);
+        }
+        let (s, e) = pill.span();
+        assert!(e - s > 1.05, "expected forward stretch, got width {}", e - s);
+        for _ in 0..80 {
+            pill.step(2.0, 3.0, dt, 0.001);
+        }
+        assert_eq!(pill.span(), (2.0, 3.0));
+
+        // Move left: start (leading edge) now outpaces end, stretching width > 1.0 again.
+        for _ in 0..4 {
+            pill.step(0.0, 1.0, dt, 0.001);
+        }
+        let (s2, e2) = pill.span();
+        assert!(e2 - s2 > 1.05, "expected backward stretch, got width {}", e2 - s2);
     }
 
     #[test]

@@ -167,7 +167,7 @@ impl SettingsView<'_> {
             let color = self.selection_text(state, SettingsChoice::Theme, index);
             self.appearance_label(slot, mode.label(), color)?;
             let sample = RectF::new(slot.x + (slot.w - 62.0) * 0.5, slot.y + 11.0, 62.0, 42.0);
-            self.theme_preview(sample, mode, state.config.glass_frost)?;
+            self.theme_preview(sample, mode, state.frost_anim)?;
         }
 
         let mut next_y = y + 89.0 + GAP;
@@ -244,7 +244,7 @@ impl SettingsView<'_> {
             RectF::new(panel.x + INSET, panel.y + 30.0, 152.0, 19.0),
         )?;
 
-        let frost = state.config.glass_frost.clamp(0.0, 1.0);
+        let frost = state.frost_anim.clamp(0.0, 1.0);
         let value = format!("{:.0}%", frost * 100.0);
         let end = panel.x + panel.w - INSET;
         r.draw_text(
@@ -758,8 +758,17 @@ impl SettingsView<'_> {
                 r.draw_rounded_card(slot, 8.0, fill, None)?;
             }
         }
-        let position = state.settings_choice_position(choice).clamp(0.0, last);
-        r.draw_selection_pill(first.offset(dx * position, dy * position), t)?;
+        let (start, end) = state.settings_choice_span(choice);
+        let start = start.clamp(0.0, last + 1.0);
+        let end = end.clamp(start, last + 1.0);
+        let span = (end - start - 1.0).max(0.0);
+        let pill = RectF::new(
+            first.x + dx * start,
+            first.y + dy * start,
+            first.w + dx * span,
+            first.h + dy * span,
+        );
+        r.draw_selection_pill(pill, t)?;
         Ok(slots)
     }
 
@@ -885,18 +894,11 @@ impl SettingsView<'_> {
             38.0,
             20.0,
         );
-        let fill = if enabled {
-            t.accent_soft_top
-        } else {
-            t.surface_sunken
-        };
-        let rim = if enabled {
-            t.text_secondary
-        } else {
-            t.surface_sunken_rim
-        };
+        let t_on = state.toggle_t(action, enabled);
+        let fill = lerp_color(t.surface_sunken, t.accent_soft_top, t_on);
+        let rim = lerp_color(t.surface_sunken_rim, t.text_secondary, t_on);
         r.draw_rounded_card(track, 10.0, fill, Some(rim))?;
-        let thumb = if enabled { 28.0 } else { 10.0 };
+        let thumb = 10.0 + 18.0 * t_on;
         self.disc(track.x + thumb, track.y + 10.0, 6.0, t.text_primary, None)?;
         r.draw_text(
             if enabled { "On" } else { "Off" },

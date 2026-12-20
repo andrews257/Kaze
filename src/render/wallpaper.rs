@@ -138,6 +138,7 @@ pub fn draw_wallpaper_tab(
         content.w,
         (content.y + content.h - car_y).max(120.0),
     );
+    state.wp_carousel_rect = Some(car_rect);
 
     if items.is_empty() {
         state.wp_max_scroll = 0.0;

@@ -812,7 +812,7 @@ impl GlassRenderer {
         } else {
             AppearanceMode::LiquidGlass
         };
-        self.sync_frosted_glass(state.config.glass_frost, effective_mode);
+        self.sync_frosted_glass(state.frost_anim, effective_mode);
         let media = &state.live.media;
         if media.active && (media.art_rev != self.cached_art_rev || media.art_key != self.cached_art_key) {
             if let Some(pair) = self.cached_art_bmp.take().zip(self.cached_art_brush.take()) {

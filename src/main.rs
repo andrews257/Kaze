@@ -77,8 +77,70 @@ const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_CANCELMODE: u32 = 0x001F;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+struct HWheelSwipeGate {
+    accum: f32,
+    locked: bool,
+    last_dir: i8,
+    last_event: Option<Instant>,
+}
+
+impl HWheelSwipeGate {
+    const fn new() -> Self {
+        Self {
+            accum: 0.0,
+            locked: false,
+            last_dir: 0,
+            last_event: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.accum = 0.0;
+        self.locked = false;
+        self.last_dir = 0;
+        self.last_event = None;
+    }
+
+    /// Returns `Some(1)` or `Some(-1)` at most once per continuous swipe gesture
+    /// (including touchpad inertia tails). Unlocks only after an idle gap or a
+    /// deliberate opposite-direction swipe.
+    fn feed(&mut self, delta: f32, now: Instant) -> Option<isize> {
+        if delta.abs() < 0.01 {
+            return None;
+        }
+        let dir: i8 = if delta > 0.0 { 1 } else { -1 };
+        let gap = self.last_event.map(|t| now.saturating_duration_since(t));
+        self.last_event = Some(now);
+
+        if gap.is_some_and(|g| g >= Duration::from_millis(160)) {
+            self.locked = false;
+            self.accum = 0.0;
+        } else if self.last_dir != 0 && dir != self.last_dir && delta.abs() >= 25.0 {
+            self.locked = false;
+            self.accum = 0.0;
+        } else if self.locked {
+            return None;
+        }
+        self.last_dir = dir;
+
+        if self.locked {
+            return None;
+        }
+        self.accum += delta;
+        if self.accum.abs() >= 120.0 {
+            let step = if self.accum > 0.0 { 1 } else { -1 };
+            self.accum = 0.0;
+            self.locked = true;
+            Some(step)
+        } else {
+            None
+        }
+    }
+}
 
 struct Runtime {
     hwnd: HWND,
@@ -100,6 +162,7 @@ struct Runtime {
     shelf_dragging_out: Arc<AtomicBool>,
     shelf_drag_pending: Option<(Vec<String>, (f32, f32))>,
     render_retry_after: Option<Instant>,
+    hwheel_gate: HWheelSwipeGate,
 }
 
 thread_local! {
@@ -307,6 +370,7 @@ unsafe extern "system" fn wnd_proc(
                     shelf_dragging_out,
                     shelf_drag_pending: None,
                     render_retry_after: None,
+                    hwheel_gate: HWheelSwipeGate::new(),
                 });
             });
             LRESULT(0)
@@ -564,6 +628,50 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if !rt.state.expanded || rt.state.settings_open || rt.state.active_drag.is_some() {
+                    return;
+                }
+                // On Wallpaper, side-swiping over the carousel scrolls the cards instead of changing tabs.
+                let over_wp_carousel = rt.state.active_tab == TabId::Wallpaper
+                    && rt.state.wp_carousel_rect.is_some_and(|car| {
+                        rt.state
+                            .mouse_pos
+                            .is_some_and(|(mx, my)| car.contains(mx, my))
+                    });
+                if over_wp_carousel {
+                    rt.hwheel_gate.reset();
+                    if rt.state.wp_max_scroll > 0.5 {
+                        let notches = delta / 120.0;
+                        rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 140.0)
+                            .clamp(0.0, rt.state.wp_max_scroll);
+                        rt.state.dirty = true;
+                        ensure_anim_timer(rt);
+                    }
+                    return;
+                }
+                if let Some(dir) = rt.hwheel_gate.feed(delta, Instant::now()) {
+                    let tabs = rt.state.visible_tabs();
+                    if let Some(pos) = tabs.iter().position(|&t| t == rt.state.active_tab) {
+                        let next = (pos as isize + dir).clamp(0, tabs.len() as isize - 1) as usize;
+                        if next != pos {
+                            rt.state.select_tab(tabs[next]);
+                            set_no_activate(rt.hwnd, true);
+                            sync_window_visibility(rt);
+                            let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
+                            ensure_anim_timer(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_SHELF_DRAG_OVER => {
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
@@ -626,13 +734,17 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(1)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            // Use try_borrow_mut: SetCapture/ReleaseCapture can fire WM_CAPTURECHANGED
+            // synchronously while an input handler already holds RUNTIME borrowed.
             RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    let lost_self = msg == WM_CANCELMODE || lparam.0 != rt.hwnd.0 as isize;
-                    if lost_self {
-                        rt.shelf_drag_pending = None;
-                        if rt.state.active_drag.take().is_some() {
-                            rt.state.dirty = true;
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        let lost_self = msg == WM_CANCELMODE || lparam.0 != rt.hwnd.0 as isize;
+                        if lost_self {
+                            rt.shelf_drag_pending = None;
+                            if rt.state.active_drag.take().is_some() {
+                                rt.state.dirty = true;
+                            }
                         }
                     }
                 }
@@ -671,6 +783,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut need_capture = false;
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(rt) = borrow.as_mut() else {
@@ -683,11 +796,17 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.trigger_press(action);
                     ensure_anim_timer(rt);
                     handle_hit_action(rt, action, dip_x, dip_y);
+                    need_capture = rt.state.active_drag.is_some();
                 }
             });
+            // Call SetCapture outside the RUNTIME borrow to avoid synchronous re-entry panics.
+            if need_capture {
+                SetCapture(hwnd);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let mut release_capture = false;
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(rt) = borrow.as_mut() else {
@@ -695,7 +814,7 @@ unsafe extern "system" fn wnd_proc(
                 };
                 rt.shelf_drag_pending = None;
                 if let Some(drag) = rt.state.active_drag.take() {
-                    let _ = ReleaseCapture();
+                    release_capture = true;
                     match drag {
                         ActiveDrag::Frost => rt.state.config.save(),
                         ActiveDrag::Volume => {
@@ -719,6 +838,10 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.dirty = true;
                 }
             });
+            // Call ReleaseCapture outside the RUNTIME borrow so synchronous WM_CAPTURECHANGED cannot panic.
+            if release_capture {
+                let _ = ReleaseCapture();
+            }
             LRESULT(0)
         }
         WM_CHAR => {
@@ -1255,6 +1378,7 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
             if let Some(t) = AppState::slider_ratio(rt.state.frost_slider_rect, dip_x) {
                 if (t - rt.state.config.glass_frost).abs() > 0.002 {
                     rt.state.config.glass_frost = t;
+                    rt.state.frost_anim = t;
                     rt.state.dirty = true;
                 }
             }
@@ -1379,22 +1503,24 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::FrostSlider => {
             rt.state.active_drag = Some(ActiveDrag::Frost);
-            SetCapture(rt.hwnd);
-            handle_drag_move(rt, ActiveDrag::Frost, dip_x, dip_y);
+            // Set target without snapping frost_anim so clicking empty track smoothly glides.
+            // Subsequent mouse drags snap frost_anim 1:1 inside handle_drag_move.
+            if let Some(t) = AppState::slider_ratio(rt.state.frost_slider_rect, dip_x) {
+                rt.state.config.glass_frost = t;
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::VolumeSlider => {
             rt.state.active_drag = Some(ActiveDrag::Volume);
-            SetCapture(rt.hwnd);
             handle_drag_move(rt, ActiveDrag::Volume, dip_x, dip_y);
         }
         HitAction::MicVolumeSlider => {
             rt.state.active_drag = Some(ActiveDrag::MicVolume);
-            SetCapture(rt.hwnd);
             handle_drag_move(rt, ActiveDrag::MicVolume, dip_x, dip_y);
         }
         HitAction::BrightnessSlider => {
             rt.state.active_drag = Some(ActiveDrag::Brightness);
-            SetCapture(rt.hwnd);
             handle_drag_move(rt, ActiveDrag::Brightness, dip_x, dip_y);
         }
         HitAction::SelectAccent(color) => {
@@ -2100,4 +2226,43 @@ unsafe fn handle_tray_command(cmd: u32) {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod swipe_tests {
+    use super::HWheelSwipeGate;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn swipe_gate_fires_once_per_gesture_even_with_long_inertia() {
+        let mut gate = HWheelSwipeGate::new();
+        let mut now = Instant::now();
+        let mut steps = Vec::new();
+        // Long continuous right swipe + 1.5s inertia tail at 20ms intervals.
+        for _ in 0..75 {
+            if let Some(dir) = gate.feed(60.0, now) {
+                steps.push(dir);
+            }
+            now += Duration::from_millis(20);
+        }
+        assert_eq!(steps, vec![1], "single continuous swipe must change only one page");
+
+        // Tiny touchpad bounce-back during lock must not unlock.
+        now += Duration::from_millis(16);
+        assert_eq!(gate.feed(-8.0, now), None);
+        now += Duration::from_millis(16);
+        assert_eq!(gate.feed(120.0, now), None);
+
+        // Lift fingers (>160ms pause), then swipe right again -> exactly one more page.
+        now += Duration::from_millis(220);
+        assert_eq!(gate.feed(80.0, now), None);
+        now += Duration::from_millis(16);
+        assert_eq!(gate.feed(80.0, now), Some(1));
+        now += Duration::from_millis(16);
+        assert_eq!(gate.feed(200.0, now), None);
+
+        // Deliberate opposite-direction swipe unlocks cleanly.
+        now += Duration::from_millis(16);
+        assert_eq!(gate.feed(-140.0, now), Some(-1));
+    }
 }

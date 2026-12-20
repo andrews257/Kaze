@@ -968,10 +968,10 @@ fn draw_navigation(
         });
 
         if *tab == state.active_tab {
-            state.tab_pill_target = Some((tab_rect.x - body.x, tab_rect.w));
+            let rel_x = tab_rect.x - body.x;
+            state.tab_pill_target = Some((rel_x, tab_rect.w));
             if !state.tab_pill_init {
-                state.tab_pill_x.set(tab_rect.x - body.x);
-                state.tab_pill_w.set(tab_rect.w);
+                state.tab_pill.set(rel_x, rel_x + tab_rect.w);
                 state.tab_pill_init = true;
             }
         }
@@ -985,14 +985,15 @@ fn draw_navigation(
         }
     }
 
-    // Draw the gliding active tab pill + subtle glowing accent underline inside the dock
+    // Draw the gliding stretchy active tab pill inside the dock
     let pill_alpha = (1.0 - settings_t).clamp(0.0, 1.0);
     if state.tab_pill_init && pill_alpha > 0.01 {
         let pt = tokens.with_alpha(pill_alpha);
+        let (ps, pe) = state.tab_pill.span();
         let pill_rect = RectF::new(
-            body.x + state.tab_pill_x.value,
+            body.x + ps,
             nav_y,
-            state.tab_pill_w.value.max(30.0),
+            (pe - ps).max(30.0),
             nav_h,
         );
         renderer.draw_selection_pill(pill_rect, &pt)?;
