@@ -1127,7 +1127,8 @@ fn read_ddc_brightness() -> Option<u8> {
             GetMonitorBrightness(monitors[0].hPhysicalMonitor, &mut min, &mut cur, &mut max) != 0;
         let _ = DestroyPhysicalMonitors(&monitors);
         if ok && max > min {
-            let pct = (((cur - min) as f32 / (max - min) as f32) * 100.0).round() as u8;
+            let clamped = cur.clamp(min, max);
+            let pct = (((clamped - min) as f32 / (max - min) as f32) * 100.0).round() as u8;
             Some(pct.min(100))
         } else {
             None

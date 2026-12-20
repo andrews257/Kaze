@@ -202,8 +202,13 @@ pub fn draw_wallpaper_tab(
                 .unwrap_or(false);
             if !drawn {
                 renderer.draw_rounded_card(thumb_rect, 8.0, tokens.nav_pill_hover, None)?;
+                let placeholder = if state.live.wallpapers[idx].thumb_tried {
+                    "Preview unavailable"
+                } else {
+                    "Loading..."
+                };
                 renderer.draw_text(
-                    "Loading...",
+                    placeholder,
                     &renderer.font_small,
                     thumb_rect,
                     tokens.text_muted,

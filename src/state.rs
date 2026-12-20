@@ -521,6 +521,7 @@ pub struct AppState {
     pub spring_settings: Spring,
     pub spring_media: Spring,
     pub spring_tab: Spring,
+    lyrics_tab_spring: Spring,
     pub spring_power_confirm: Spring,
 
     // Sliding tab pill & tab-switch transition state
@@ -721,6 +722,7 @@ impl AppState {
             spring_settings: Spring::new(0.0),
             spring_media: Spring::new(0.0),
             spring_tab: Spring::new(1.0),
+            lyrics_tab_spring: Spring::new(0.0),
             spring_power_confirm: Spring::new(0.0),
             previous_view: None,
             previous_size: (0.0, 0.0),
@@ -880,6 +882,18 @@ impl AppState {
 
     pub fn lyrics_tab_visible(&self) -> bool {
         self.is_lyrics_sticky() || (self.expanded && self.active_tab == TabId::Lyrics)
+    }
+
+    pub fn lyrics_tab_progress(&self) -> f32 {
+        self.lyrics_tab_spring.value.clamp(0.0, 1.0)
+    }
+
+    fn lyrics_tab_target(&self) -> f32 {
+        if self.lyrics_tab_visible() {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     pub fn is_battery_banner_active(&self) -> bool {
@@ -1593,6 +1607,10 @@ impl AppState {
             || self.spring_settings.is_moving(target_settings, 0.004)
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
+            || ((self.expanded || self.expand_progress > 0.0)
+                && self
+                    .lyrics_tab_spring
+                    .is_moving(self.lyrics_tab_target(), 0.004))
             || self.spring_lyric.is_moving(1.0, 0.004)
             || self.spring_lyric_nudge.is_moving(1.0, 0.004)
             || self.spring_picker_detail.is_moving(1.0, 0.004)
@@ -1713,6 +1731,14 @@ impl AppState {
             .spring_media
             .step(target_media, dt, 300.0, 33.0, 0.004);
         any_moved |= self.spring_tab.step(1.0, dt, 560.0, 46.0, 0.004);
+        let lyrics_tab_target = self.lyrics_tab_target();
+        if self.expanded || self.expand_progress > 0.0 {
+            any_moved |= self
+                .lyrics_tab_spring
+                .step(lyrics_tab_target, dt, 340.0, 37.0, 0.004);
+        } else {
+            self.lyrics_tab_spring.set(lyrics_tab_target);
+        }
         any_moved |= self.spring_lyric.step(1.0, dt, 500.0, 42.0, 0.004);
         if self.spring_lyric_nudge.step(1.0, dt, 520.0, 42.0, 0.004) {
             any_moved = true;
@@ -1938,7 +1964,7 @@ impl AppState {
             }
         }
         if let Some(t) = self.focus_finished_flash {
-            if t.elapsed().as_secs_f32() > 2.5 {
+            if t.elapsed().as_secs_f32() > 4.0 {
                 self.focus_finished_flash = None;
                 self.dirty = true;
             } else {

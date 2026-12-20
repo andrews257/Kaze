@@ -934,39 +934,54 @@ fn draw_navigation(
     );
     renderer.draw_rounded_card(dock_rect, 10.5, tokens.nav_dock_bg, Some(tokens.nav_dock_rim))?;
 
-    let visible_tabs = state.visible_tabs();
     let inner_pad = 3.0;
     let nav_y = dock_rect.y + 2.5;
     let nav_h = dock_h - 5.0;
     let available_w = (dock_rect.w - inner_pad * 2.0).max(120.0);
     let gap = 3.0;
-    let ideal_widths: Vec<f32> = visible_tabs
+    let lyrics_progress = state.lyrics_tab_progress();
+    // Make room for the label before it fades in.
+    let lyrics_opacity = crate::render::smooth(0.55, 0.95, lyrics_progress);
+    let tabs = TabId::ALL.map(|tab| {
+        let ideal_w = (tab.label().len() as f32 * 6.3 + 20.0).max(46.0);
+        let presence = if tab == TabId::Lyrics {
+            lyrics_progress
+        } else {
+            1.0
+        };
+        (tab, ideal_w, presence)
+    });
+    let total_ideal = tabs
         .iter()
-        .map(|t| (t.label().len() as f32 * 6.3 + 20.0).max(46.0))
-        .collect();
-    let total_ideal: f32 =
-        ideal_widths.iter().sum::<f32>() + gap * (visible_tabs.len().saturating_sub(1) as f32);
-    let scale = if total_ideal > available_w && total_ideal > 0.0 {
-        (available_w - gap * (visible_tabs.len().saturating_sub(1) as f32))
-            / ideal_widths.iter().sum::<f32>()
-    } else {
-        1.0
-    };
+        .map(|&(_, width, presence)| width * presence)
+        .sum::<f32>();
+    let total_gap = gap * (tabs.iter().map(|&(_, _, presence)| presence).sum::<f32>() - 1.0);
+    let scale = ((available_w - total_gap) / total_ideal).min(1.0);
 
-    let mut tab_rects = Vec::with_capacity(visible_tabs.len());
+    let mut tab_rects = Vec::with_capacity(tabs.len());
     let mut cur_x = dock_rect.x + inner_pad;
-    for (idx, tab) in visible_tabs.iter().enumerate() {
-        let tab_w = (ideal_widths[idx] * scale).max(40.0);
+    for (tab, ideal_w, presence) in tabs {
+        if presence == 0.0 {
+            continue;
+        }
+        let tab_w = (ideal_w * scale).max(40.0) * presence;
         let tab_rect = RectF::new(cur_x, nav_y, tab_w, nav_h);
-        tab_rects.push(tab_rect);
-        cur_x += tab_w + gap;
+        let opacity = if tab == TabId::Lyrics {
+            lyrics_opacity
+        } else {
+            1.0
+        };
+        tab_rects.push((tab, tab_rect, opacity));
+        cur_x += tab_w + gap * presence;
 
-        state.hit_regions.push(HitRegion {
-            rect: tab_rect,
-            action: HitAction::SelectTab(*tab),
-        });
+        if tab != TabId::Lyrics || (state.lyrics_tab_visible() && opacity > 0.15) {
+            state.hit_regions.push(HitRegion {
+                rect: tab_rect,
+                action: HitAction::SelectTab(tab),
+            });
+        }
 
-        if *tab == state.active_tab {
+        if tab == state.active_tab {
             let rel_x = tab_rect.x - body.x;
             state.tab_pill_target = Some((rel_x, tab_rect.w));
             if !state.tab_pill_init {
@@ -975,11 +990,11 @@ fn draw_navigation(
             }
         }
 
-        let is_active = !state.settings_open && state.active_tab == *tab;
-        let hover_t = state.hover_t(HitAction::SelectTab(*tab));
+        let is_active = !state.settings_open && state.active_tab == tab;
+        let hover_t = state.hover_t(HitAction::SelectTab(tab));
         if !is_active && hover_t > 0.01 {
             let mut hc = tokens.nav_pill_hover;
-            hc.a *= hover_t;
+            hc.a *= hover_t * opacity;
             renderer.draw_rounded_card(tab_rect, 8.0, hc, None)?;
         }
     }
@@ -999,15 +1014,18 @@ fn draw_navigation(
     }
 
     // Tab labels
-    for (idx, tab) in visible_tabs.iter().enumerate() {
-        let tab_rect = tab_rects[idx];
-        let is_active = !state.settings_open && state.active_tab == *tab;
-        let hover_t = state.hover_t(HitAction::SelectTab(*tab));
-        let text_color = if is_active {
+    for (tab, tab_rect, opacity) in tab_rects {
+        if opacity == 0.0 {
+            continue;
+        }
+        let is_active = !state.settings_open && state.active_tab == tab;
+        let hover_t = state.hover_t(HitAction::SelectTab(tab));
+        let mut text_color = if is_active {
             tokens.text_primary
         } else {
             lerp_color(tokens.text_muted, tokens.text_secondary, hover_t)
         };
+        text_color.a *= opacity;
         renderer.draw_text(
             tab.label(),
             &renderer.font_small,

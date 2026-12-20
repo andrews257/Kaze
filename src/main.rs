@@ -771,10 +771,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETCURSOR => {
             let show_hand = RUNTIME.with(|cell| {
-                let borrow = cell.borrow();
-                borrow
-                    .as_ref()
-                    .map(|rt| rt.state.hover_action.is_some() || rt.state.active_drag.is_some())
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        b.as_ref()
+                            .map(|rt| rt.state.hover_action.is_some() || rt.state.active_drag.is_some())
+                    })
                     .unwrap_or(false)
             });
             if show_hand {
@@ -1325,7 +1327,10 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         ensure_anim_timer(rt);
     }
     sync_live_power(rt);
-    if rt.state.refresh_idle_clock() && !rt.state.expanded && !rt.state.live.media.active {
+    if rt.state.refresh_idle_clock()
+        && ((!rt.state.expanded && !rt.state.live.media.active)
+            || (rt.state.expanded && rt.state.active_tab == TabId::Today))
+    {
         rt.state.dirty = true;
     }
 
@@ -2320,6 +2325,7 @@ unsafe fn toggle_launch_on_startup(rt: &mut Runtime) {
 }
 
 unsafe fn handle_tray_command(cmd: u32) {
+    let mut quit_hwnd: Option<HWND> = None;
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(rt) = borrow.as_mut() else {
@@ -2357,11 +2363,14 @@ unsafe fn handle_tray_command(cmd: u32) {
                 toggle_launch_on_startup(rt);
             }
             CMD_QUIT => {
-                let _ = DestroyWindow(rt.hwnd);
+                quit_hwnd = Some(rt.hwnd);
             }
             _ => {}
         }
     });
+    if let Some(hwnd) = quit_hwnd {
+        let _ = DestroyWindow(hwnd);
+    }
 }
 
 #[cfg(test)]

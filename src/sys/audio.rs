@@ -201,6 +201,7 @@ impl AudioPoller {
     }
 }
 
+#[allow(dead_code)]
 pub fn read_audio_state(include_device_lists: bool) -> AudioState {
     unsafe {
         let Ok(enumerator) = create_enumerator() else {

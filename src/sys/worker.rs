@@ -2,8 +2,8 @@ use crate::config::RgbColor;
 use crate::render::extract_average_accent;
 use crate::sys::apps::{AppItem, AppsCatalog};
 use crate::sys::audio::{
-    read_audio_state, set_default_audio_device, set_master_volume, set_mic_volume, toggle_mic_mute,
-    toggle_mute, AudioPoller, AudioState,
+    set_default_audio_device, set_master_volume, set_mic_volume, toggle_mic_mute, toggle_mute,
+    AudioPoller, AudioState,
 };
 use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
 use crate::sys::controls::{
@@ -343,7 +343,12 @@ impl SystemWorker {
                     Ok(cmd) => {
                         if matches!(cmd, SystemCommand::MediaWake) {
                             media_wake = true;
-                        } else {
+                        } else if !matches!(
+                            cmd,
+                            SystemCommand::SetVolume(_)
+                                | SystemCommand::SetMicVolume(_)
+                                | SystemCommand::SetBrightness(_)
+                        ) {
                             force_refresh = true;
                         }
                         Self::handle_cmd(
@@ -880,7 +885,9 @@ impl SystemWorker {
                 set_master_volume(v);
                 if let Ok(mut g) = snap.lock() {
                     g.audio.volume = v.clamp(0.0, 1.0);
-                    g.audio.muted = false;
+                    if v > 0.01 {
+                        g.audio.muted = false;
+                    }
                 }
             }
             SystemCommand::ToggleMute => {
@@ -894,7 +901,9 @@ impl SystemWorker {
                 set_mic_volume(v);
                 if let Ok(mut g) = snap.lock() {
                     g.audio.mic_volume = v.clamp(0.0, 1.0);
-                    g.audio.mic_muted = false;
+                    if v > 0.01 {
+                        g.audio.mic_muted = false;
+                    }
                 }
             }
             SystemCommand::ToggleMicMute => {
@@ -905,25 +914,15 @@ impl SystemWorker {
                 }
             }
             SystemCommand::RefreshAudioDevices => {
-                let audio = read_audio_state(true);
                 if let Ok(mut g) = snap.lock() {
-                    g.audio = audio;
                     g.picker_scanning = false;
                 }
             }
             SystemCommand::SetDefaultAudioOutput(id) => {
                 let _ = set_default_audio_device(&id);
-                let audio = read_audio_state(true);
-                if let Ok(mut g) = snap.lock() {
-                    g.audio = audio;
-                }
             }
             SystemCommand::SetDefaultAudioInput(id) => {
                 let _ = set_default_audio_device(&id);
-                let audio = read_audio_state(true);
-                if let Ok(mut g) = snap.lock() {
-                    g.audio = audio;
-                }
             }
             SystemCommand::OpenSoundSettings => unsafe {
                 let _ = ShellExecuteW(
@@ -1371,11 +1370,13 @@ impl SystemWorker {
             SystemCommand::PickWallpaperFolder => {
                 let tx_c = self_tx.clone();
                 thread::spawn(move || unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                     if let Some(folder) = pick_folder_dialog() {
                         let _ = tx_c.send(SystemCommand::SetWallpaperFolder(folder));
                     }
-                    CoUninitialize();
+                    if initialized {
+                        CoUninitialize();
+                    }
                 });
             }
             SystemCommand::SetWallpaperFolder(folder) => {
@@ -1408,12 +1409,14 @@ impl SystemWorker {
             SystemCommand::PickShelfFiles => {
                 let tx_c = self_tx.clone();
                 thread::spawn(move || unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                     let files = pick_shelf_files_dialog();
                     if !files.is_empty() {
                         let _ = tx_c.send(SystemCommand::AddShelfPaths(files));
                     }
-                    CoUninitialize();
+                    if initialized {
+                        CoUninitialize();
+                    }
                 });
             }
             SystemCommand::RefreshNow | SystemCommand::MediaWake => {}
@@ -1494,8 +1497,8 @@ fn spawn_weather_fetch(
             if let Ok(mut guard) = slot_c.lock() {
                 *guard = Some((gen, res));
             }
+            inflight_c.store(false, Ordering::SeqCst);
         }
-        inflight_c.store(false, Ordering::SeqCst);
     });
 }
 

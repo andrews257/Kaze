@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use windows::Win32::Foundation::{
     BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-    E_NOTIMPL, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, S_FALSE, S_OK,
-    WPARAM,
+    E_NOTIMPL, GlobalFree, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL,
+    S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -26,7 +26,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, ReleaseStgMedium,
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{
@@ -58,6 +58,14 @@ pub struct ShelfStore {
     next_id: u64,
 }
 
+fn normalize_shelf_key(path: &str) -> String {
+    let mut s = path.trim().replace('/', "\\").to_ascii_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
 impl ShelfStore {
     pub fn load() -> Self {
         let paths: Vec<String> = shelf_path()
@@ -69,7 +77,9 @@ impl ShelfStore {
             items: Vec::new(),
             next_id: 1,
         };
-        store.add_paths(paths, false);
+        // Saved JSON is already in display order ([newest..oldest]); insert in reverse
+        // so `add_paths` preserves the exact order across restarts.
+        store.add_paths(paths.into_iter().rev().collect(), false);
         store
     }
 
@@ -84,11 +94,11 @@ impl ShelfStore {
             if !p.exists() {
                 continue;
             }
-            let lower = trimmed.to_ascii_lowercase();
+            let key = normalize_shelf_key(&trimmed);
             if self
                 .items
                 .iter()
-                .any(|item| item.path.to_ascii_lowercase() == lower)
+                .any(|item| normalize_shelf_key(&item.path) == key)
             {
                 continue;
             }
@@ -445,6 +455,7 @@ fn build_hdrop_global(paths: &[String]) -> Option<HGLOBAL> {
         let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes).ok()?;
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return None;
         }
         let df = DROPFILES {
@@ -480,14 +491,9 @@ pub fn start_ole_drag_out(paths: &[String], dragging_out: &Arc<AtomicBool>) -> b
     let mut effect = DROPEFFECT_NONE;
 
     dragging_out.store(true, Ordering::Relaxed);
-    let hr = unsafe {
-        DoDragDrop(
-            &data_obj,
-            &drop_src,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
-            &mut effect,
-        )
-    };
+    // Path-only shelf: advertise copy so same-drive Explorer drops never move
+    // the file away and leave a dead card behind.
+    let hr = unsafe { DoDragDrop(&data_obj, &drop_src, DROPEFFECT_COPY, &mut effect) };
     dragging_out.store(false, Ordering::Relaxed);
     hr == DRAGDROP_S_DROP || hr == S_FALSE || hr == S_OK
 }
@@ -573,5 +579,19 @@ fn extract_shell_icon(path: &str, size: u32) -> Option<DecodedThumb> {
 
         let _ = DestroyIcon(shfi.hIcon);
         thumb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_shelf_key;
+
+    #[test]
+    fn normalize_shelf_key_deduplicates_slashes_and_case() {
+        assert_eq!(
+            normalize_shelf_key("  C:/Users/Demo/Folder/  "),
+            normalize_shelf_key(r"c:\users\demo\folder")
+        );
+        assert_eq!(normalize_shelf_key(r"C:\"), r"c:\");
     }
 }

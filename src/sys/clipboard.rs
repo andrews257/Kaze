@@ -14,6 +14,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::core::PCWSTR;
 
@@ -509,7 +510,7 @@ fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     };
     if bi_size == 40 && compression == 3 {
         // BI_BITFIELDS appends 3 DWORD color masks after a 40-byte BITMAPINFOHEADER
-        palette_bytes += 12;
+        palette_bytes = palette_bytes.saturating_add(12);
     }
 
     let off_bits = 14u32.saturating_add(bi_size).saturating_add(palette_bytes);
@@ -677,26 +678,45 @@ fn fit_thumb_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     }
 }
 
+fn open_clipboard_retry() -> bool {
+    for attempt in 0..4 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
+}
+
 fn write_unicode_text_to_clipboard(text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let bytes_len = wide.len() * 2;
+    let Some(bytes_len) = wide.len().checked_mul(2) else {
+        return false;
+    };
     unsafe {
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) else {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
 
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_retry() {
+            let _ = GlobalFree(hmem);
             return false;
         }
         let _ = EmptyClipboard();
         let ok = SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0)).is_ok();
         let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         ok
     }
 }
@@ -747,14 +767,21 @@ fn write_png_as_dib_to_clipboard(path: &Path) -> bool {
             return false;
         }
 
-        let stride = w * 4;
-        let px_bytes = (stride * h) as usize;
-        let total = 40 + px_bytes;
+        let Some(stride) = w.checked_mul(4) else {
+            return false;
+        };
+        let Some(px_bytes) = (stride as usize).checked_mul(h as usize) else {
+            return false;
+        };
+        let Some(total) = 40usize.checked_add(px_bytes) else {
+            return false;
+        };
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) else {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return false;
         }
 
@@ -773,12 +800,16 @@ fn write_png_as_dib_to_clipboard(path: &Path) -> bool {
             .is_ok();
         let _ = GlobalUnlock(hmem);
 
-        if !copied || OpenClipboard(None).is_err() {
+        if !copied || !open_clipboard_retry() {
+            let _ = GlobalFree(hmem);
             return false;
         }
         let _ = EmptyClipboard();
         let ok = SetClipboardData(CF_DIB, windows::Win32::Foundation::HANDLE(hmem.0)).is_ok();
         let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         ok
     }
 }

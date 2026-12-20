@@ -35,6 +35,7 @@ pub struct WallpaperItem {
 pub struct WallpaperCatalog {
     pub items: Vec<WallpaperItem>,
     pub custom_folder: Option<String>,
+    next_id: u64,
 }
 
 impl WallpaperCatalog {
@@ -43,6 +44,7 @@ impl WallpaperCatalog {
         Self {
             items: Vec::new(),
             custom_folder,
+            next_id: 1,
         }
     }
 
@@ -87,17 +89,20 @@ impl WallpaperCatalog {
             }
         }
 
-        let mut prev_cache: HashMap<String, (DecodedThumb, u32, u32)> = HashMap::new();
+        // Preserve stable IDs and already-decoded thumbnails by path so Direct2D
+        // bitmaps keyed by `WP_BITMAP_TAG | id` never serve stale previews across scans.
+        let mut prev_cache: HashMap<String, (u64, Option<DecodedThumb>, bool, u32, u32)> =
+            HashMap::new();
         for item in self.items.drain(..) {
-            if let Some(t) = item.thumb {
-                prev_cache.insert(item.path, (t, item.orig_w, item.orig_h));
-            }
+            prev_cache.insert(
+                item.path,
+                (item.id, item.thumb, item.thumb_tried, item.orig_w, item.orig_h),
+            );
         }
 
         self.items = found
             .into_iter()
-            .enumerate()
-            .map(|(i, path)| {
+            .map(|path| {
                 let name = Path::new(&path)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -107,20 +112,22 @@ impl WallpaperCatalog {
                     .as_deref()
                     .map(|c| c == path.to_ascii_lowercase())
                     .unwrap_or(false);
-                if let Some((thumb, orig_w, orig_h)) = prev_cache.remove(&path) {
+                if let Some((id, thumb, thumb_tried, orig_w, orig_h)) = prev_cache.remove(&path) {
                     WallpaperItem {
-                        id: (i as u64) + 1,
+                        id,
                         name,
                         path,
                         is_active,
-                        thumb_tried: true,
-                        thumb: Some(thumb),
+                        thumb_tried,
+                        thumb,
                         orig_w,
                         orig_h,
                     }
                 } else {
+                    let id = self.next_id;
+                    self.next_id += 1;
                     WallpaperItem {
-                        id: (i as u64) + 1,
+                        id,
                         name,
                         path,
                         is_active,

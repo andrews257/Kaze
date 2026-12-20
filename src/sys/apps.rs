@@ -24,11 +24,15 @@ pub struct AppItem {
 
 pub struct AppsCatalog {
     pub items: Vec<AppItem>,
+    next_id: u64,
 }
 
 impl AppsCatalog {
     pub fn new() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+        }
     }
 
     pub fn scan_start_menu(&mut self) {
@@ -63,23 +67,27 @@ impl AppsCatalog {
 
         raw_entries.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
 
-        // Preserve any already-extracted icons by path when rescanning
-        let mut prev_icons: std::collections::HashMap<String, DecodedThumb> =
+        // Preserve stable IDs and already-extracted icons by path when rescanning
+        // so cached Direct2D icon bitmaps keyed by `APP_BITMAP_TAG | id` never go stale.
+        let mut prev_entries: std::collections::HashMap<String, (u64, Option<DecodedThumb>, bool)> =
             std::collections::HashMap::new();
         for item in self.items.drain(..) {
-            if let Some(ic) = item.icon {
-                prev_icons.insert(item.path, ic);
-            }
+            prev_entries.insert(item.path, (item.id, item.icon, item.icon_tried));
         }
 
         self.items = raw_entries
             .into_iter()
-            .enumerate()
-            .map(|(i, (name, path))| {
-                let icon = prev_icons.remove(&path);
-                let icon_tried = icon.is_some();
+            .map(|(name, path)| {
+                let (id, icon, icon_tried) = match prev_entries.remove(&path) {
+                    Some((id, ic, tried)) => (id, ic, tried),
+                    None => {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        (id, None, false)
+                    }
+                };
                 AppItem {
-                    id: (i as u64) + 1,
+                    id,
                     name_lower: name.to_ascii_lowercase(),
                     name,
                     path,

@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::{HANDLE, LUID};
+use windows::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -165,6 +165,7 @@ unsafe fn enable_shutdown_privilege() -> bool {
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).is_ok()
+            && GetLastError() != ERROR_NOT_ALL_ASSIGNED
     } else {
         false
     };
