@@ -3021,4 +3021,16 @@ mod tests {
         let diff = (ha - hb).abs().min(360.0 - (ha - hb).abs());
         assert!(diff > 50.0, "expected distinct hues, got {ha} and {hb}");
     }
+
+    #[test]
+    fn standalone_love_ranges_keep_utf16_offsets_across_multilingual_text() {
+        let s = "愛💖 love café lovesick beloved love's LOVE!";
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let spans = super::find_standalone_love_ranges(s);
+        assert_eq!(spans.len(), 2);
+        let first = String::from_utf16(&wide[spans[0].0 as usize..(spans[0].0 + spans[0].1) as usize]).unwrap();
+        let second = String::from_utf16(&wide[spans[1].0 as usize..(spans[1].0 + spans[1].1) as usize]).unwrap();
+        assert_eq!(first, "love");
+        assert_eq!(second, "LOVE");
+    }
 }

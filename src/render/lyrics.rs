@@ -465,12 +465,48 @@ fn draw_stacked_scrolling_lyrics(
 
     let lo = (scroll - 1.6).max(0.0) as usize;
     let hi = ((scroll + 4.6) as usize).min(lines.len());
-    for (i, line) in lines.iter().enumerate().take(hi).skip(lo) {
+    let count = hi.saturating_sub(lo).min(10);
+    let mut extra_h = [0.0f32; 10];
+    let mut raw_heights = [32.0f32; 10];
+    for idx in 0..count {
+        let i = lo + idx;
+        let rel = i as f32 - scroll;
+        let focus = (1.0 - rel.abs()).clamp(0.0, 1.0);
+        let focus_ease = focus * focus * (3.0 - 2.0 * focus);
+        let scale = 0.79 + 0.21 * focus_ease;
+        let raw_h = if lines[i].text.is_empty() {
+            28.0
+        } else {
+            renderer
+                .measure_lyric_wrapped_height(&lines[i].text, &renderer.font_lyric_active, text_w)
+                .max(28.0)
+        };
+        raw_heights[idx] = raw_h;
+        extra_h[idx] = (raw_h - 32.0).max(0.0) * scale;
+    }
+    let wrap_shift = |idx: usize| {
+        let fi = (lo + idx) as f32;
+        let mut shift = 0.0f32;
+        for (k, &eh) in extra_h.iter().take(count).enumerate() {
+            if eh <= 0.5 {
+                continue;
+            }
+            let fk = (lo + k) as f32;
+            let sep = (fi - fk).clamp(-1.0, 1.0) * 0.5 * eh;
+            let anchor_sep = (fk - scroll).clamp(-1.0, 1.0) * 0.5 * eh;
+            shift += sep - anchor_sep;
+        }
+        shift
+    };
+
+    for idx in 0..count {
+        let i = lo + idx;
+        let line = &lines[i];
         let rel = i as f32 - scroll;
         if !(-1.60..=3.60).contains(&rel) {
             continue;
         }
-        let y = lyric_row_y(active_cy, rel);
+        let y = lyric_row_y(active_cy, rel) + wrap_shift(idx);
         let focus = (1.0 - rel.abs()).clamp(0.0, 1.0);
         let focus_ease = focus * focus * (3.0 - 2.0 * focus);
         let row_alpha = lyric_row_alpha(rel, focus_ease) * row_edge_fade(y, clip_rect) * view_alpha;
@@ -488,7 +524,8 @@ fn draw_stacked_scrolling_lyrics(
             let mut color = lerp_color(base_text, ambient, focus_ease * 0.05);
             color.a = row_alpha.clamp(0.0, 1.0);
 
-            let line_rect = RectF::new(stage_cx - text_w * 0.5, y - 32.0, text_w, 64.0);
+            let rect_h = (raw_heights[idx] + 12.0).max(64.0);
+            let line_rect = RectF::new(stage_cx - text_w * 0.5, y - rect_h * 0.5, text_w, rect_h);
             let prev = renderer.push_scale_at(scale, stage_cx, y);
             let result = renderer.draw_lyric_text(
                 &line.text,
@@ -1051,15 +1088,6 @@ fn draw_bottom_bar(
     tokens: &ThemeTokens,
     bar: RectF,
 ) -> Result<()> {
-    renderer.draw_glass_card(
-        bar,
-        16.0,
-        tokens.card_top,
-        tokens.card_bottom,
-        tokens.card_rim_top,
-        tokens.card_rim_bottom,
-    )?;
-
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
     let content_cy = bar.y + (bar.h - 6.0) * 0.5;
 

@@ -1299,4 +1299,14 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn parse_lrc_preserves_multilingual_lines_and_heart_tokens() {
+        let raw = "[00:10.00]I <00:10.50><3 love 君と\n[00:15.20]Люблю тебя всегда\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "I <3 love 君と");
+        assert_eq!(lines[1].text, "Люблю тебя всегда");
+        assert_eq!(normalize_match_text("君の Love!"), "君の love");
+    }
 }
