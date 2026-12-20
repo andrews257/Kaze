@@ -14,11 +14,20 @@ pub fn draw_shelf_tab(
     content: RectF,
 ) -> Result<()> {
     let items = &state.live.shelf;
+    // Prune any stale selections if items were removed outside the UI click path.
+    state
+        .shelf_selected
+        .retain(|id| items.iter().any(|item| item.id == *id));
+    let selected_count = state.shelf_selected.len();
     let bar_h = 32.0;
 
     let clear_w = 58.0;
     let add_w = 66.0;
-    let drag_all_w = if items.len() > 1 { 84.0 } else { 0.0 };
+    let drag_all_w = if selected_count > 0 || items.len() > 1 {
+        84.0
+    } else {
+        0.0
+    };
 
     let clear_rect = RectF::new(content.x + content.w - clear_w, content.y, clear_w, bar_h);
     let add_rect = RectF::new(clear_rect.x - add_w - 6.0, content.y, add_w, bar_h);
@@ -67,11 +76,16 @@ pub fn draw_shelf_tab(
             tokens.accent_stroke,
             tokens.card_rim_bottom,
         )?;
+        let drag_label = if selected_count > 0 {
+            format!("Drag ({})", selected_count)
+        } else {
+            "Drag All".to_string()
+        };
         renderer.draw_text(
-            "Drag All",
+            &drag_label,
             &renderer.font_small,
             drag_all_rect,
-            lerp_color(tokens.accent, tokens.accent_text_on, hover),
+            lerp_color(tokens.accent_text, tokens.accent_text_on, hover),
             TextAlign::Center,
         )?;
     }
@@ -221,14 +235,23 @@ pub fn draw_shelf_tab(
             let tx = zone_rect.x + c as f32 * (tile_w + gap);
             let tile = RectF::new(tx, ty, tile_w, tile_h);
 
-            let rm_rect = RectF::new(tile.x + tile.w - 24.0, tile.y + 4.0, 20.0, 20.0);
+            let rm_rect = RectF::new(tile.x + 4.0, tile.y + 4.0, 18.0, 18.0);
+            let check_rect = RectF::new(tile.x + tile.w - 22.0, tile.y + 4.0, 18.0, 18.0);
             let drag_action = HitAction::ShelfItemDrag(*id);
+            let check_action = HitAction::ToggleSelectShelfItem(*id);
             let rm_action = HitAction::RemoveShelfItem(*id);
+            let is_selected = state.shelf_selected.contains(id);
 
             if let Some(vis) = tile.intersect(zone_rect) {
                 state.hit_regions.push(HitRegion {
                     rect: vis,
                     action: drag_action,
+                });
+            }
+            if let Some(vis) = check_rect.intersect(zone_rect) {
+                state.hit_regions.push(HitRegion {
+                    rect: vis,
+                    action: check_action,
                 });
             }
             if let Some(vis) = rm_rect.intersect(zone_rect) {
@@ -239,8 +262,9 @@ pub fn draw_shelf_tab(
             }
 
             let hovered = state.hover_action == Some(drag_action);
+            let check_hover = state.hover_action == Some(check_action);
             let rm_hover = state.hover_action == Some(rm_action);
-            renderer.draw_interactive_card(state, tile, 12.0, false, drag_action, tokens)?;
+            renderer.draw_interactive_card(state, tile, 12.0, is_selected, drag_action, tokens)?;
 
             let icon_rect = RectF::new(tile.x + (tile.w - 34.0) * 0.5, tile.y + 10.0, 34.0, 34.0);
             let drawn = state.live.shelf[idx]
@@ -270,7 +294,9 @@ pub fn draw_shelf_tab(
                 tokens.text_primary,
                 TextAlign::Center,
             )?;
-            let sub = if hovered {
+            let sub = if hovered && is_selected && selected_count > 1 {
+                format!("Drag {} out", selected_count)
+            } else if hovered {
                 "Drag out".to_string()
             } else {
                 format_size(*size_bytes, *is_dir)
@@ -279,15 +305,42 @@ pub fn draw_shelf_tab(
                 &sub,
                 &renderer.font_small,
                 RectF::new(tile.x + 8.0, tile.y + 65.0, tile.w - 16.0, 14.0),
-                if hovered {
-                    tokens.accent
+                if hovered || is_selected {
+                    tokens.accent_text
                 } else {
                     tokens.text_muted
                 },
                 TextAlign::Center,
             )?;
 
-            if hovered || rm_hover {
+            // Top-right selection checkmark circle
+            let check_bg = if is_selected {
+                tokens.accent
+            } else if check_hover {
+                tokens.nav_pill_hover
+            } else {
+                tokens.surface_sunken
+            };
+            let check_rim = if is_selected {
+                None
+            } else if check_hover {
+                Some(tokens.text_secondary)
+            } else {
+                Some(tokens.surface_sunken_rim)
+            };
+            renderer.draw_rounded_card(check_rect, 9.0, check_bg, check_rim)?;
+            if is_selected {
+                icons::draw_check(
+                    renderer,
+                    check_rect.x + check_rect.w * 0.5,
+                    check_rect.y + check_rect.h * 0.5,
+                    0.72,
+                    tokens.accent_text_on,
+                )?;
+            }
+
+            // Top-left hover remove button (kept separate from the top-right checkmark)
+            if hovered || rm_hover || check_hover {
                 if rm_hover {
                     renderer.draw_rounded_card(rm_rect, 6.0, rgba(242, 95, 92, 0.22), None)?;
                 }

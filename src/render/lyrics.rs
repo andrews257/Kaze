@@ -1375,7 +1375,7 @@ fn draw_sync_nudge_controls(
         if ghost_style {
             tokens.text_primary
         } else {
-            tokens.accent
+            tokens.accent_text
         }
     } else if ghost_style {
         let mut c = tokens.text_secondary;
@@ -1384,13 +1384,42 @@ fn draw_sync_nudge_controls(
     } else {
         tokens.text_muted
     };
-    renderer.draw_text(
-        &offset_label,
-        &renderer.font_micro,
-        offset_rect,
-        offset_col,
-        TextAlign::Center,
-    )?;
+    let nt = state.spring_lyric_nudge.value.clamp(0.0, 1.0);
+    if nt < 0.999 {
+        let ease = nt * nt * (3.0 - 2.0 * nt);
+        let dir = state.lyric_nudge_dir;
+        let prev_label = state.lyric_nudge_prev.clone();
+        renderer.with_clip(offset_rect, || {
+            if let Some(old) = prev_label.as_deref() {
+                let mut old_col = offset_col;
+                old_col.a *= 1.0 - ease;
+                renderer.draw_text(
+                    old,
+                    &renderer.font_micro,
+                    offset_rect.offset(-dir * 10.0 * ease, 0.0),
+                    old_col,
+                    TextAlign::Center,
+                )?;
+            }
+            let mut in_col = offset_col;
+            in_col.a *= ease;
+            renderer.draw_text(
+                &offset_label,
+                &renderer.font_micro,
+                offset_rect.offset(dir * 10.0 * (1.0 - ease), 0.0),
+                in_col,
+                TextAlign::Center,
+            )
+        })?;
+    } else {
+        renderer.draw_text(
+            &offset_label,
+            &renderer.font_micro,
+            offset_rect,
+            offset_col,
+            TextAlign::Center,
+        )?;
+    }
     Ok(())
 }
 

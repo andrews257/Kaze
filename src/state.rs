@@ -8,7 +8,7 @@ use crate::sys::today::read_compact_time;
 use crate::sys::updater::UpdateStatus;
 use crate::sys::worker::LiveSnapshot;
 use crate::theme::metrics;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -448,6 +448,7 @@ pub enum HitAction {
     ScrollWallpapers(i32),
 
     // Section 9: Shelf (Dropshelf)
+    ToggleSelectShelfItem(u64),
     ShelfItemDrag(u64),
     DragAllShelf,
     RemoveShelfItem(u64),
@@ -614,6 +615,7 @@ pub struct AppState {
 
     // Section 9: Shelf (Dropshelf)
     pub shelf_drag_hover: bool,
+    pub shelf_selected: HashSet<u64>,
     pub shelf_scroll_target: f32,
     pub shelf_scroll_anim: f32,
     pub shelf_max_scroll: f32,
@@ -638,6 +640,9 @@ pub struct AppState {
     pub lyric_display_width: f32,
     pub previous_lyric: Option<usize>,
     pub lyric_offset_secs: f64,
+    pub lyric_nudge_prev: Option<String>,
+    pub lyric_nudge_dir: f32,
+    pub spring_lyric_nudge: Spring,
     pub lyric_nudged_for_track: bool,
     pub lyric_offsets: LyricOffsetStore,
 
@@ -787,6 +792,7 @@ impl AppState {
             wp_scroll_anim: 0.0,
             wp_max_scroll: 0.0,
             shelf_drag_hover: false,
+            shelf_selected: HashSet::new(),
             shelf_scroll_target: 0.0,
             shelf_scroll_anim: 0.0,
             shelf_max_scroll: 0.0,
@@ -807,6 +813,9 @@ impl AppState {
             lyric_display_width: 168.0,
             previous_lyric: None,
             lyric_offset_secs: 0.0,
+            lyric_nudge_prev: None,
+            lyric_nudge_dir: 1.0,
+            spring_lyric_nudge: Spring::new(1.0),
             lyric_nudged_for_track: false,
             lyric_offsets: LyricOffsetStore::in_memory(),
             last_tick: Instant::now(),
@@ -1117,8 +1126,18 @@ impl AppState {
     }
 
     pub fn nudge_lyric_offset(&mut self, dir: i8) {
+        let prev_label = if self.lyric_offset_secs.abs() > 0.05 {
+            format!("{:+.1}s", self.lyric_offset_secs)
+        } else {
+            "Sync".to_string()
+        };
         let next = ((self.lyric_offset_secs + dir as f64 * 0.5).clamp(-10.0, 10.0) * 2.0).round()
             / 2.0;
+        if (next - self.lyric_offset_secs).abs() > 0.001 {
+            self.lyric_nudge_prev = Some(prev_label);
+            self.lyric_nudge_dir = if dir >= 0 { 1.0 } else { -1.0 };
+            self.spring_lyric_nudge.set(0.0);
+        }
         self.lyric_offset_secs = next;
         self.lyric_nudged_for_track = true;
         if self.live.media.active {
@@ -1575,6 +1594,7 @@ impl AppState {
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
             || self.spring_lyric.is_moving(1.0, 0.004)
+            || self.spring_lyric_nudge.is_moving(1.0, 0.004)
             || self.spring_picker_detail.is_moving(1.0, 0.004)
             || self.media_clock_slew.abs() > 0.004
             || self.artwork_mix < 1.0
@@ -1694,6 +1714,11 @@ impl AppState {
             .step(target_media, dt, 300.0, 33.0, 0.004);
         any_moved |= self.spring_tab.step(1.0, dt, 560.0, 46.0, 0.004);
         any_moved |= self.spring_lyric.step(1.0, dt, 500.0, 42.0, 0.004);
+        if self.spring_lyric_nudge.step(1.0, dt, 520.0, 42.0, 0.004) {
+            any_moved = true;
+        } else {
+            self.lyric_nudge_prev = None;
+        }
         any_moved |= self
             .spring_picker_detail
             .step(1.0, dt, 520.0, 44.0, 0.004);

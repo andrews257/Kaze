@@ -2254,17 +2254,37 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 ensure_anim_timer(rt);
             }
         }
+        HitAction::ToggleSelectShelfItem(id) => {
+            if !rt.state.shelf_selected.remove(&id) {
+                rt.state.shelf_selected.insert(id);
+            }
+            rt.state.dirty = true;
+        }
         HitAction::ShelfItemDrag(id) => {
-            if let Some(item) = rt.state.live.shelf.iter().find(|i| i.id == id) {
+            if rt.state.shelf_selected.contains(&id) && !rt.state.shelf_selected.is_empty() {
+                let paths: Vec<String> = rt
+                    .state
+                    .live
+                    .shelf
+                    .iter()
+                    .filter(|i| rt.state.shelf_selected.contains(&i.id))
+                    .map(|i| i.path.clone())
+                    .collect();
+                if !paths.is_empty() {
+                    rt.shelf_drag_pending = Some((paths, (dip_x, dip_y)));
+                }
+            } else if let Some(item) = rt.state.live.shelf.iter().find(|i| i.id == id) {
                 rt.shelf_drag_pending = Some((vec![item.path.clone()], (dip_x, dip_y)));
             }
         }
         HitAction::DragAllShelf => {
+            let has_selection = !rt.state.shelf_selected.is_empty();
             let paths: Vec<String> = rt
                 .state
                 .live
                 .shelf
                 .iter()
+                .filter(|i| !has_selection || rt.state.shelf_selected.contains(&i.id))
                 .map(|i| i.path.clone())
                 .collect();
             if !paths.is_empty() {
@@ -2273,6 +2293,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::RemoveShelfItem(id) => {
             rt.shelf_drag_pending = None;
+            rt.state.shelf_selected.remove(&id);
             let _ = rt.worker.tx.send(SystemCommand::RemoveShelfItem(id));
         }
         HitAction::AddShelfFiles => {
@@ -2280,6 +2301,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::ClearShelf => {
             rt.shelf_drag_pending = None;
+            rt.state.shelf_selected.clear();
             rt.state.shelf_scroll_target = 0.0;
             rt.state.shelf_scroll_anim = 0.0;
             let _ = rt.worker.tx.send(SystemCommand::ClearShelf);
