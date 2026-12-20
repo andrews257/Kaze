@@ -111,11 +111,7 @@ fn draw_main_controls(
     draw_connectivity_pod(renderer, state, tokens, conn_rect, interactive)?;
 
     // 2. Vertical iOS Liquid Pill Sliders (Volume & Brightness)
-    let vol_val = if state.live.audio.muted {
-        0.0
-    } else {
-        state.live.audio.volume
-    };
+    let vol_val = state.volume_anim.clamp(0.0, 1.0);
     draw_vertical_ios_slider(
         renderer,
         state,
@@ -133,7 +129,10 @@ fn draw_main_controls(
     }
 
     let (bri_val, bri_label, bri_enabled) = match state.live.controls.brightness {
-        Some(b) => (b as f32 / 100.0, format!("{}%", b), true),
+        Some(_) => {
+            let v = state.brightness_anim.clamp(0.0, 1.0);
+            (v, format!("{}%", (v * 100.0).round() as i32), true)
+        }
         None => (0.0, "N/A".to_string(), false),
     };
     draw_vertical_ios_slider(
@@ -315,9 +314,10 @@ fn draw_connectivity_pod(
             0.0
         };
 
-        if node.active {
+        let t_on = state.toggle_t(node.circle_action, node.active);
+        if t_on > 0.005 {
             let mut inner = tokens.accent;
-            inner.a = 0.22 + c_hover * 0.14;
+            inner.a = (0.22 + c_hover * 0.14) * t_on;
             let mut outer = tokens.accent;
             outer.a = 0.0;
             renderer.draw_radial_glow(
@@ -338,25 +338,29 @@ fn draw_connectivity_pod(
             circle_sz - inset * 2.0,
         );
         let radius = draw_c.w * 0.5;
-        if node.active {
-            let fill = lerp_color(tokens.accent, tokens.text_primary, c_hover * 0.22);
-            renderer.draw_rounded_card(draw_c, radius, fill, Some(tokens.card_rim_top))?;
-        } else {
-            renderer.draw_glass_card(
-                draw_c,
-                radius,
-                lerp_color(tokens.nav_pill_active_top, tokens.card_hover_top, c_hover),
-                lerp_color(tokens.nav_pill_active_bottom, tokens.card_hover_bottom, c_hover),
-                lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35),
-                tokens.card_rim_bottom,
-            )?;
-        }
+        let active_fill = lerp_color(tokens.accent, tokens.text_primary, c_hover * 0.18);
+        let inactive_top = lerp_color(tokens.nav_pill_active_top, tokens.card_hover_top, c_hover);
+        let inactive_bot = lerp_color(
+            tokens.nav_pill_active_bottom,
+            tokens.card_hover_bottom,
+            c_hover,
+        );
+        let rim_top = lerp_color(
+            lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35),
+            tokens.card_rim_top,
+            t_on,
+        );
+        let rim_bot = lerp_color(tokens.card_rim_bottom, tokens.card_rim_top, t_on * 0.35);
+        renderer.draw_glass_card(
+            draw_c,
+            radius,
+            lerp_color(inactive_top, active_fill, t_on),
+            lerp_color(inactive_bot, active_fill, t_on),
+            rim_top,
+            rim_bot,
+        )?;
 
-        let icon_color = if node.active {
-            tokens.accent_text_on
-        } else {
-            tokens.text_primary
-        };
+        let icon_color = lerp_color(tokens.text_primary, tokens.accent_text_on, t_on);
         let icx = circle_rect.x + circle_sz * 0.5;
         let icy = circle_rect.y + circle_sz * 0.5;
         match node.icon {
@@ -389,11 +393,7 @@ fn draw_connectivity_pod(
             &node.sub,
             &renderer.font_small,
             RectF::new(label_rect.x + 2.0, label_rect.y + 17.0, label_rect.w - 4.0, 15.0),
-            if node.active {
-                tokens.accent_text
-            } else {
-                tokens.text_muted
-            },
+            lerp_color(tokens.text_muted, tokens.accent_text, t_on),
             TextAlign::Center,
         )?;
     }
@@ -516,23 +516,22 @@ fn draw_display_squircle(
         )?;
     }
 
+    let t_on = state.toggle_t(action, active);
     let badge = RectF::new(card.x + (card.w - 38.0) * 0.5, card.y + 15.0, 38.0, 38.0);
+    let mut badge_rim = tokens.card_rim_top;
+    badge_rim.a *= 1.0 - t_on;
     renderer.draw_rounded_card(
         badge,
         19.0,
-        if active {
-            tokens.accent
+        lerp_color(tokens.nav_pill_hover, tokens.accent, t_on),
+        if badge_rim.a > 0.01 {
+            Some(badge_rim)
         } else {
-            tokens.nav_pill_hover
+            None
         },
-        if active { None } else { Some(tokens.card_rim_top) },
     )?;
 
-    let icon_color = if active {
-        tokens.accent_text_on
-    } else {
-        tokens.text_primary
-    };
+    let icon_color = lerp_color(tokens.text_primary, tokens.accent_text_on, t_on);
     let icx = badge.x + badge.w * 0.5;
     let icy = badge.y + badge.h * 0.5;
     match icon {
@@ -552,11 +551,7 @@ fn draw_display_squircle(
         sub,
         &renderer.font_small,
         RectF::new(card.x + 6.0, card.y + 78.0, card.w - 12.0, 16.0),
-        if active {
-            tokens.accent_text
-        } else {
-            tokens.text_muted
-        },
+        lerp_color(tokens.text_muted, tokens.accent_text, t_on),
         TextAlign::Center,
     )?;
 
@@ -896,14 +891,15 @@ fn draw_now_playing_square(
         0.0
     };
     let mut g_in = tokens.accent;
-    g_in.a = 0.24 + play_hover * 0.16;
+    g_in.a = 0.24 + play_hover * 0.30;
     let mut g_out = tokens.accent;
     g_out.a = 0.0;
+    let glow_r = 34.0 + play_hover * 8.0;
     renderer.draw_radial_glow(
         play_rect.x + play_rect.w * 0.5,
         play_rect.y + play_rect.h * 0.5,
-        34.0,
-        34.0,
+        glow_r,
+        glow_r,
         g_in,
         g_out,
     )?;
@@ -915,11 +911,18 @@ fn draw_now_playing_square(
         play_rect.w - p_inset * 2.0,
         play_rect.h - p_inset * 2.0,
     );
+    let hover_rim = if play_hover > 0.01 {
+        let mut r = tokens.card_catchlight;
+        r.a *= play_hover * 0.9;
+        Some(r)
+    } else {
+        None
+    };
     renderer.draw_rounded_card(
         play_draw,
         play_draw.w * 0.5,
-        lerp_color(tokens.accent, tokens.text_primary, play_hover),
-        None,
+        lerp_color(tokens.accent, tokens.text_primary, play_hover * 0.16),
+        hover_rim,
     )?;
     if state.live.media.playing {
         icons::draw_pause(
@@ -1818,11 +1821,7 @@ fn draw_audio_picker(
     let slider_h = 50.0;
 
     let vol_card = RectF::new(content.x, sliders_y, slider_w, slider_h);
-    let vol_val = if state.live.audio.muted {
-        0.0
-    } else {
-        state.live.audio.volume
-    };
+    let vol_val = state.volume_anim.clamp(0.0, 1.0);
     let vol_label = if state.live.audio.muted {
         "Muted".to_string()
     } else {
@@ -1848,11 +1847,7 @@ fn draw_audio_picker(
 
     let mic_card = RectF::new(content.x + slider_w + gap, sliders_y, slider_w, slider_h);
     let mic_enabled = state.live.audio.mic_available;
-    let mic_val = if !mic_enabled || state.live.audio.mic_muted {
-        0.0
-    } else {
-        state.live.audio.mic_volume
-    };
+    let mic_val = state.mic_volume_anim.clamp(0.0, 1.0);
     let mic_label = if !mic_enabled {
         "N/A".to_string()
     } else if state.live.audio.mic_muted {

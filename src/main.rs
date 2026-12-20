@@ -1387,36 +1387,36 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
             if let Some(t) = AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y) {
                 rt.state.live.audio.volume = t;
                 rt.state.live.audio.muted = false;
+                rt.state.volume_anim = t;
                 rt.state.dirty = true;
                 if (t - rt.last_volume_sent).abs() >= 0.015 {
                     rt.last_volume_sent = t;
                     let _ = rt.worker.tx.send(SystemCommand::SetVolume(t));
                 }
-                rt.state.dirty = true;
             }
         }
         ActiveDrag::MicVolume => {
             if let Some(t) = AppState::slider_ratio(rt.state.mic_volume_slider_rect, dip_x) {
                 rt.state.live.audio.mic_volume = t;
                 rt.state.live.audio.mic_muted = false;
+                rt.state.mic_volume_anim = t;
                 rt.state.dirty = true;
                 if (t - rt.last_mic_volume_sent).abs() >= 0.015 {
                     rt.last_mic_volume_sent = t;
                     let _ = rt.worker.tx.send(SystemCommand::SetMicVolume(t));
                 }
-                rt.state.dirty = true;
             }
         }
         ActiveDrag::Brightness => {
             if let Some(t) = AppState::vertical_slider_ratio(rt.state.brightness_slider_rect, dip_y) {
                 let pct = (t * 100.0).round() as u8;
                 rt.state.live.controls.brightness = Some(pct);
+                rt.state.brightness_anim = t;
                 rt.state.dirty = true;
                 if rt.last_brightness_sent != Some(pct) {
                     rt.last_brightness_sent = Some(pct);
                     let _ = rt.worker.tx.send(SystemCommand::SetBrightness(pct));
                 }
-                rt.state.dirty = true;
             }
         }
     }
@@ -1513,15 +1513,38 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::VolumeSlider => {
             rt.state.active_drag = Some(ActiveDrag::Volume);
-            handle_drag_move(rt, ActiveDrag::Volume, dip_x, dip_y);
+            // Set target without snapping volume_anim so clicking empty track animates smoothly;
+            // dragging snaps 1:1 in handle_drag_move.
+            if let Some(t) = AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y) {
+                rt.state.live.audio.volume = t;
+                rt.state.live.audio.muted = false;
+                rt.last_volume_sent = t;
+                let _ = rt.worker.tx.send(SystemCommand::SetVolume(t));
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::MicVolumeSlider => {
             rt.state.active_drag = Some(ActiveDrag::MicVolume);
-            handle_drag_move(rt, ActiveDrag::MicVolume, dip_x, dip_y);
+            if let Some(t) = AppState::slider_ratio(rt.state.mic_volume_slider_rect, dip_x) {
+                rt.state.live.audio.mic_volume = t;
+                rt.state.live.audio.mic_muted = false;
+                rt.last_mic_volume_sent = t;
+                let _ = rt.worker.tx.send(SystemCommand::SetMicVolume(t));
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::BrightnessSlider => {
             rt.state.active_drag = Some(ActiveDrag::Brightness);
-            handle_drag_move(rt, ActiveDrag::Brightness, dip_x, dip_y);
+            if let Some(t) = AppState::vertical_slider_ratio(rt.state.brightness_slider_rect, dip_y) {
+                let pct = (t * 100.0).round() as u8;
+                rt.state.live.controls.brightness = Some(pct);
+                rt.last_brightness_sent = Some(pct);
+                let _ = rt.worker.tx.send(SystemCommand::SetBrightness(pct));
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::SelectAccent(color) => {
             rt.state.config.accent = color;
@@ -1893,9 +1916,16 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::ToggleMute => {
+            // Optimistically flip mute so the volume bar starts gliding smoothly on frame 0.
+            rt.state.live.audio.muted = !rt.state.live.audio.muted;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
             let _ = rt.worker.tx.send(SystemCommand::ToggleMute);
         }
         HitAction::ToggleMicMute => {
+            rt.state.live.audio.mic_muted = !rt.state.live.audio.mic_muted;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
             let _ = rt.worker.tx.send(SystemCommand::ToggleMicMute);
         }
         HitAction::ToggleNightLight => {

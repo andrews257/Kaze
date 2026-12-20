@@ -549,6 +549,9 @@ pub struct AppState {
     pub toggle_targets: HashMap<u64, bool>,
     pub press_anim: Option<(u64, f32)>,
     pub frost_anim: f32,
+    pub volume_anim: f32,
+    pub brightness_anim: f32,
+    pub mic_volume_anim: f32,
     pub wp_carousel_rect: Option<RectF>,
 
     pub mouse_pos: Option<(f32, f32)>,
@@ -730,6 +733,9 @@ impl AppState {
             toggle_targets: HashMap::with_capacity(16),
             press_anim: None,
             frost_anim: init_frost,
+            volume_anim: 0.5,
+            brightness_anim: 0.5,
+            mic_volume_anim: 0.8,
             wp_carousel_rect: None,
             mouse_pos: None,
             hover_action: None,
@@ -1468,6 +1474,28 @@ impl AppState {
             (v - target).abs() > 0.004
         });
         let frost_moving = (self.frost_anim - self.config.glass_frost.clamp(0.0, 1.0)).abs() > 0.002;
+        let controls_visible =
+            self.expanded && !self.settings_open && self.active_tab == TabId::Controls;
+        let vol_target = if self.live.audio.muted {
+            0.0
+        } else {
+            self.live.audio.volume.clamp(0.0, 1.0)
+        };
+        let bri_target = self
+            .live
+            .controls
+            .brightness
+            .map(|b| b as f32 / 100.0)
+            .unwrap_or(0.0);
+        let mic_target = if !self.live.audio.mic_available || self.live.audio.mic_muted {
+            0.0
+        } else {
+            self.live.audio.mic_volume.clamp(0.0, 1.0)
+        };
+        let sliders_moving = controls_visible
+            && ((self.volume_anim - vol_target).abs() > 0.002
+                || (self.brightness_anim - bri_target).abs() > 0.002
+                || (self.mic_volume_anim - mic_target).abs() > 0.002);
 
         let target_acc = self.target_accent_rgb();
         let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
@@ -1501,6 +1529,7 @@ impl AppState {
             || settings_choice_moving
             || toggle_moving
             || frost_moving
+            || sliders_moving
             || hover_moving
             || self.press_anim.is_some()
             || accent_moving
@@ -1691,6 +1720,36 @@ impl AppState {
         } else {
             self.frost_anim += frost_diff * (1.0 - (-18.0 * dt).exp());
             any_moved = true;
+        }
+        let k_slider = 1.0 - (-18.0 * dt).exp();
+        let vol_target = if self.live.audio.muted {
+            0.0
+        } else {
+            self.live.audio.volume.clamp(0.0, 1.0)
+        };
+        let bri_target = self
+            .live
+            .controls
+            .brightness
+            .map(|b| b as f32 / 100.0)
+            .unwrap_or(0.0);
+        let mic_target = if !self.live.audio.mic_available || self.live.audio.mic_muted {
+            0.0
+        } else {
+            self.live.audio.mic_volume.clamp(0.0, 1.0)
+        };
+        for (anim, target) in [
+            (&mut self.volume_anim, vol_target),
+            (&mut self.brightness_anim, bri_target),
+            (&mut self.mic_volume_anim, mic_target),
+        ] {
+            let diff = target - *anim;
+            if diff.abs() <= 0.002 {
+                *anim = target;
+            } else {
+                *anim += diff * k_slider;
+                any_moved = true;
+            }
         }
 
         if !self.spring_tab.is_moving(1.0, 0.004) {
