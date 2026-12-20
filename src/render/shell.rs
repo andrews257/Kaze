@@ -1,5 +1,5 @@
 use crate::render::{
-    apps, clipboard, controls, draw_chevron_up, draw_gear_icon, icons, lerp_color, lyrics, power,
+    apps, clipboard, controls, draw_chevron_up, icons, lerp_color, lyrics, power,
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
 use crate::state::{AppState, PanelView, BatteryBannerKind, HitAction, HitRegion, RectF, TabId};
@@ -843,11 +843,11 @@ fn draw_navigation(
     let util_rect = RectF::new(body.x + body.w - left_pad - util_w, dock_y, util_w, dock_h);
     renderer.draw_rounded_card(util_rect, 10.5, tokens.nav_dock_bg, Some(tokens.nav_dock_rim))?;
 
-    let gear_rect = RectF::new(util_rect.x + 2.5, dock_y + 2.5, 26.0, dock_h - 5.0);
+    let settings_rect = RectF::new(util_rect.x + 2.5, dock_y + 2.5, 26.0, dock_h - 5.0);
     let collapse_rect = RectF::new(util_rect.x + 31.5, dock_y + 2.5, 26.0, dock_h - 5.0);
 
     state.hit_regions.push(HitRegion {
-        rect: gear_rect,
+        rect: settings_rect,
         action: HitAction::ToggleSettings,
     });
     state.hit_regions.push(HitRegion {
@@ -856,21 +856,21 @@ fn draw_navigation(
     });
 
     let settings_t = state.spring_settings.value.clamp(0.0, 1.0);
-    let gear_hover = state.hover_t(HitAction::ToggleSettings);
-    let gear_press = state.press_t(HitAction::ToggleSettings);
-    if settings_t > 0.01 || gear_hover > 0.01 {
-        let inset = gear_press * 1.0;
-        let gr = RectF::new(
-            gear_rect.x + inset,
-            gear_rect.y + inset,
-            gear_rect.w - inset * 2.0,
-            gear_rect.h - inset * 2.0,
+    let settings_hover = state.hover_t(HitAction::ToggleSettings);
+    let settings_press = state.press_t(HitAction::ToggleSettings);
+    if settings_t > 0.01 || settings_hover > 0.01 {
+        let inset = settings_press;
+        let pressed_rect = RectF::new(
+            settings_rect.x + inset,
+            settings_rect.y + inset,
+            settings_rect.w - inset * 2.0,
+            settings_rect.h - inset * 2.0,
         );
         let ft = lerp_color(
             lerp_color(
                 D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
                 tokens.card_hover_top,
-                gear_hover,
+                settings_hover,
             ),
             tokens.accent_soft_top,
             settings_t,
@@ -879,21 +879,20 @@ fn draw_navigation(
             lerp_color(
                 D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
                 tokens.card_hover_bottom,
-                gear_hover,
+                settings_hover,
             ),
             tokens.accent_soft_bottom,
             settings_t,
         );
         let rt = lerp_color(tokens.card_rim_top, tokens.accent_stroke, settings_t);
-        renderer.draw_glass_card(gr, 8.0, ft, fb, rt, tokens.card_rim_bottom)?;
+        renderer.draw_glass_card(pressed_rect, 8.0, ft, fb, rt, tokens.card_rim_bottom)?;
     }
-    draw_gear_icon(
+    icons::draw_kaze_logo(
         renderer,
-        gear_rect.x + gear_rect.w * 0.5,
-        gear_rect.y + gear_rect.h * 0.5,
-        6.0,
+        settings_rect.x + settings_rect.w * 0.5,
+        settings_rect.y + settings_rect.h * 0.5,
         lerp_color(
-            lerp_color(tokens.text_secondary, tokens.text_primary, gear_hover),
+            lerp_color(tokens.text_secondary, tokens.text_primary, settings_hover),
             tokens.accent,
             settings_t,
         ),

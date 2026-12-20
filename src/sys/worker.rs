@@ -571,15 +571,10 @@ impl SystemWorker {
                             LyricsFetchOutcome::Found(lines) => {
                                 let shared_lines = Arc::new(lines);
                                 if has_dur && !shared_lines.is_empty() {
-                                    if lyrics_cache.len() >= 64 {
-                                        lyrics_cache.clear();
-                                    }
-                                    lyrics_cache.insert(
+                                    insert_lyrics_cache(
+                                        &mut lyrics_cache,
                                         cache_key,
-                                        LyricsCacheEntry {
-                                            lines: Arc::clone(&shared_lines),
-                                            cached_at: Instant::now(),
-                                        },
+                                        Arc::clone(&shared_lines),
                                     );
                                 }
                                 if is_current {
@@ -595,15 +590,10 @@ impl SystemWorker {
                             }
                             LyricsFetchOutcome::NotFound => {
                                 if has_dur {
-                                    if lyrics_cache.len() >= 64 {
-                                        lyrics_cache.clear();
-                                    }
-                                    lyrics_cache.insert(
+                                    insert_lyrics_cache(
+                                        &mut lyrics_cache,
                                         cache_key,
-                                        LyricsCacheEntry {
-                                            lines: Arc::new(Vec::new()),
-                                            cached_at: Instant::now(),
-                                        },
+                                        Arc::new(Vec::new()),
                                     );
                                 }
                                 if is_current {
@@ -679,9 +669,34 @@ impl SystemWorker {
                     }
 
                     let has_dur = media.duration_secs > 5.0;
+                    let cache_key = lyrics_cache_key(
+                        &media.title,
+                        &media.artist,
+                        &media.album,
+                        media.duration_secs,
+                    );
+                    let cache_hit = if has_dur {
+                        lyrics_cache.get(&cache_key).and_then(|entry| {
+                            if !entry.lines.is_empty()
+                                || entry.cached_at.elapsed() < Duration::from_secs(90)
+                            {
+                                Some(Arc::clone(&entry.lines))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
                     let should_fetch = if !lyrics_fetched {
-                        // Wait briefly (wall-clock) if SMTC hasn't populated track duration yet
-                        if !has_dur && lyrics_track_seen_at.elapsed() < Duration::from_millis(1200)
+                        // Serve cached tracks immediately; debounce fresh remote lookups briefly
+                        // so rapid track skips don't spawn HTTP floods or hit LRCLIB rate limits.
+                        if cache_hit.is_some() {
+                            lyrics_fetched = true;
+                            lyrics_fetched_with_duration = has_dur;
+                            true
+                        } else if (!has_dur && lyrics_track_seen_at.elapsed() < Duration::from_millis(1200))
+                            || (has_dur && lyrics_track_seen_at.elapsed() < Duration::from_millis(180))
                         {
                             false
                         } else {
@@ -704,25 +719,6 @@ impl SystemWorker {
 
                     if should_fetch {
                         let gen = lyrics_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                        let cache_key = lyrics_cache_key(
-                            &media.title,
-                            &media.artist,
-                            &media.album,
-                            media.duration_secs,
-                        );
-                        let cache_hit = if has_dur {
-                            lyrics_cache.get(&cache_key).and_then(|entry| {
-                                if !entry.lines.is_empty()
-                                    || entry.cached_at.elapsed() < Duration::from_secs(90)
-                                {
-                                    Some(Arc::clone(&entry.lines))
-                                } else {
-                                    None
-                                }
-                            })
-                        } else {
-                            None
-                        };
 
                         if let Some(cached) = cache_hit {
                             if !cached.is_empty() || current_lyrics.lines.is_empty() {
@@ -1503,6 +1499,29 @@ fn spawn_weather_fetch(
     });
 }
 
+fn insert_lyrics_cache(
+    cache: &mut HashMap<String, LyricsCacheEntry>,
+    key: String,
+    lines: Arc<Vec<LyricLine>>,
+) {
+    if cache.len() >= 64 && !cache.contains_key(&key) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.cached_at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(
+        key,
+        LyricsCacheEntry {
+            lines,
+            cached_at: Instant::now(),
+        },
+    );
+}
+
 fn lyrics_cache_key(title: &str, artist: &str, album: &str, duration_secs: f64) -> String {
     let dur_bucket = if duration_secs > 5.0 {
         duration_secs.round() as u64
@@ -1520,7 +1539,10 @@ fn lyrics_cache_key(title: &str, artist: &str, album: &str, duration_secs: f64) 
 
 #[cfg(test)]
 mod tests {
-    use super::lyrics_cache_key;
+    use super::{LyricsCacheEntry, insert_lyrics_cache, lyrics_cache_key};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn lyrics_cache_key_separates_duration_and_album() {
@@ -1533,5 +1555,31 @@ mod tests {
             lyrics_cache_key(" Song ", "Artist", "", 0.0),
             "song|artist||0"
         );
+    }
+
+    #[test]
+    fn insert_lyrics_cache_evicts_only_oldest_entry_when_full() {
+        let base = Instant::now();
+        let mut cache = HashMap::new();
+        for i in 0..64u64 {
+            cache.insert(
+                format!("track-{i}"),
+                LyricsCacheEntry {
+                    lines: Arc::new(Vec::new()),
+                    cached_at: base + Duration::from_millis(i),
+                },
+            );
+        }
+        insert_lyrics_cache(&mut cache, "track-64".to_string(), Arc::new(Vec::new()));
+        assert_eq!(cache.len(), 64);
+        assert!(!cache.contains_key("track-0"));
+        assert!(cache.contains_key("track-1"));
+        assert!(cache.contains_key("track-64"));
+
+        // Updating an existing key at capacity does not evict another entry.
+        insert_lyrics_cache(&mut cache, "track-1".to_string(), Arc::new(Vec::new()));
+        assert_eq!(cache.len(), 64);
+        assert!(cache.contains_key("track-2"));
+        assert!(cache.contains_key("track-64"));
     }
 }

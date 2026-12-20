@@ -688,7 +688,7 @@ fn draw_now_playing_square(
         &renderer.font_small,
         RectF::new(info_x, np_card.y + 50.0, status_w, 15.0),
         if has_lyrics && state.lyrics_mode && state.lyric_offset_secs.abs() > 0.05 {
-            tokens.accent
+            tokens.accent_text
         } else {
             tokens.text_secondary
         },
@@ -738,31 +738,21 @@ fn draw_now_playing_square(
 
     let tl_x = np_card.x + 14.0;
     let tl_w = (np_card.w - 28.0).max(40.0);
-    let tl_track = RectF::new(tl_x, bar_y - 2.0, tl_w, 4.0);
-    renderer.draw_sunken_field(tl_track, 2.0, tokens)?;
-    if ratio > 0.0 {
-        let fill_w = (tl_w * ratio).max(4.0);
-        renderer.draw_rounded_card(
-            RectF::new(tl_x, bar_y - 2.0, fill_w, 4.0),
-            2.0,
-            tokens.accent,
-            None,
-        )?;
-        unsafe {
-            let dot = renderer.solid_brush(tokens.text_primary)?;
-            renderer.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: (tl_x + fill_w).clamp(tl_x, tl_x + tl_w),
-                        y: bar_y,
-                    },
-                    radiusX: 3.8,
-                    radiusY: 3.8,
-                },
-                &dot,
-            );
-        }
-    }
+    let tl_track = RectF::new(tl_x, bar_y - 1.75, tl_w, 3.5);
+    let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
+    let mut track_col = tokens.text_primary;
+    track_col.a *= 0.18;
+    renderer.draw_wavy_progress_bar(
+        tl_track,
+        ratio,
+        state.wave_bars,
+        state.beat_kick,
+        max_amp,
+        tokens.accent,
+        track_col,
+        tokens.text_primary,
+        true,
+    )?;
 
     let pos_str = if dur > 0.5 {
         format_mm_ss(pos)

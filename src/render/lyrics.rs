@@ -908,21 +908,27 @@ fn draw_split_controls_pane(
             TextAlign::LeftCenter,
         )?;
 
-        let mut track_col = tokens.text_primary;
-        track_col.a = 0.18 * view_alpha;
-        renderer.draw_rounded_card(RectF::new(bar_x, bar_y, bar_w, 3.0), 1.5, track_col, None)?;
-
         let ratio = if dur > 0.5 {
             (pos / dur).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        if ratio > 0.0 {
-            let fill_w = (bar_w * ratio).max(3.0);
-            let mut fill_col = tokens.text_primary;
-            fill_col.a = 0.86 * view_alpha;
-            renderer.draw_rounded_card(RectF::new(bar_x, bar_y, fill_w, 3.0), 1.5, fill_col, None)?;
-        }
+        let mut track_col = tokens.text_primary;
+        track_col.a = 0.20 * view_alpha;
+        let mut fill_col = tokens.text_primary;
+        fill_col.a = 0.90 * view_alpha;
+        let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
+        renderer.draw_wavy_progress_bar(
+            RectF::new(bar_x, bar_y - 0.25, bar_w, 3.5),
+            ratio,
+            state.wave_bars,
+            state.beat_kick,
+            max_amp,
+            fill_col,
+            track_col,
+            fill_col,
+            true,
+        )?;
 
         // Minimal clean transport glyphs centered beneath scrubber
         let btn_cy = row_y + 34.0;
@@ -1164,26 +1170,29 @@ fn draw_bottom_bar(
         )?;
     }
 
-    // 4. Sleek integrated timeline progress hairline along the bottom edge of the bar
+    // 4. Trial wavy progress line along the bottom edge of the bar
     let tl_x = bar.x + 12.0;
     let tl_w = (bar.w - 24.0).max(40.0);
-    let tl_y = bar.y + bar.h - 5.5;
-    let tl_track = RectF::new(tl_x, tl_y, tl_w, 2.5);
-    renderer.draw_sunken_field(tl_track, 1.25, tokens)?;
+    let tl_y = bar.y + bar.h - 6.0;
     let ratio = if dur > 0.5 {
         (pos / dur).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    if ratio > 0.0 {
-        let fill_w = (tl_w * ratio).max(3.0);
-        renderer.draw_rounded_card(
-            RectF::new(tl_x, tl_y, fill_w, 2.5),
-            1.25,
-            tokens.accent,
-            None,
-        )?;
-    }
+    let max_amp = if state.live.media.playing { 2.0 } else { 0.0 };
+    let mut track_col = tokens.text_primary;
+    track_col.a *= 0.16;
+    renderer.draw_wavy_progress_bar(
+        RectF::new(tl_x, tl_y, tl_w, 3.0),
+        ratio,
+        state.wave_bars,
+        state.beat_kick,
+        max_amp,
+        tokens.accent,
+        track_col,
+        tokens.text_primary,
+        false,
+    )?;
 
     Ok(())
 }

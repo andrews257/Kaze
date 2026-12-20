@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_PARAMETERS, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1HwndRenderTarget,
@@ -2064,6 +2064,136 @@ impl GlassRenderer {
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+        Ok(())
+    }
+
+    /// Trial beat-reactive music progress bar: standing harmonic wave along the
+    /// played segment driven by the live 5-band audio spectrum + bass kick
+    /// (zero looping seam, flat pill when quiet or paused), paired with a
+    /// vertical pill scrubber handle & beat-pulsing glow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_wavy_progress_bar(
+        &self,
+        rect: RectF,
+        ratio: f32,
+        bands: [f32; 5],
+        beat_kick: f32,
+        max_amp: f32,
+        fill_color: D2D1_COLOR_F,
+        track_color: D2D1_COLOR_F,
+        thumb_color: D2D1_COLOR_F,
+        show_thumb: bool,
+    ) -> Result<()> {
+        let cy = rect.y + rect.h * 0.5;
+        let track_h = rect.h.max(2.5);
+        let r = track_h * 0.5;
+        let clamped = ratio.clamp(0.0, 1.0);
+        let thumb_w = 3.5;
+        let thumb_h = (track_h * 3.4).clamp(10.0, 13.0);
+        let head_x = (rect.x + rect.w * clamped).clamp(rect.x, rect.x + rect.w);
+
+        // Inactive portion (or full track when ratio == 0): recessed pill ahead of the scrubber.
+        let unplayed_x = if show_thumb && clamped > 0.0 {
+            (head_x + 4.0).min(rect.x + rect.w)
+        } else {
+            head_x
+        };
+        let unplayed_w = (rect.x + rect.w - unplayed_x).max(0.0);
+        if unplayed_w > 1.0 {
+            self.draw_rounded_card(
+                RectF::new(unplayed_x, cy - r, unplayed_w, track_h),
+                r,
+                track_color,
+                None,
+            )?;
+        }
+
+        // Subtract the quiet floor so silence/pauses settle cleanly to a flat pill.
+        let norm_band = |v: f32| ((v - 0.13) / 0.87).clamp(0.0, 1.0);
+        let peak_band = bands
+            .iter()
+            .copied()
+            .map(norm_band)
+            .fold(0.0f32, f32::max);
+        let kick = beat_kick.clamp(0.0, 1.0);
+        let peak_amp = max_amp.max(0.0) * (peak_band * 0.88 + kick * 0.58).clamp(0.0, 1.12);
+
+        // Active portion: standing wave anchored to rect.x that beats directly to the music.
+        let wave_end = if show_thumb {
+            (head_x - 3.5).max(rect.x)
+        } else {
+            head_x
+        };
+        let active_w = (wave_end - rect.x).max(0.0);
+        if active_w > 1.0 {
+            if active_w <= 12.0 || peak_amp <= 0.14 {
+                self.draw_rounded_card(
+                    RectF::new(rect.x, cy - r, active_w.max(track_h), track_h),
+                    r,
+                    fill_color,
+                    None,
+                )?;
+            } else {
+                unsafe {
+                    let geom = self.d2d_factory.CreatePathGeometry()?;
+                    let sink = geom.Open()?;
+                    let step = 2.5f32;
+                    let count = ((active_w / step).ceil() as usize).clamp(6, 160);
+                    let freq = 0.28f32;
+                    let taper_len = 8.0f32.min(active_w * 0.25);
+                    for i in 0..=count {
+                        let u = i as f32 / count as f32;
+                        let dx = u * active_w;
+                        let taper_l = (dx / taper_len).clamp(0.0, 1.0);
+                        let taper_r = ((active_w - dx) / taper_len).clamp(0.0, 1.0);
+                        let env = taper_l.min(taper_r);
+                        let env = env * env * (3.0 - 2.0 * env);
+
+                        // Smoothly interpolate 5 frequency bands across the played segment
+                        // (bass -> mid -> treble) plus a cohesive bass-kick lift.
+                        let pos_f = u * 4.0;
+                        let idx = (pos_f.floor() as usize).min(3);
+                        let frac = pos_f - idx as f32;
+                        let frac = frac * frac * (3.0 - 2.0 * frac);
+                        let band_e =
+                            norm_band(bands[idx]) + (norm_band(bands[idx + 1]) - norm_band(bands[idx])) * frac;
+                        let kick_w = kick * (1.0 - 0.35 * u);
+                        let local_amp = max_amp * (band_e * 0.88 + kick_w * 0.58).clamp(0.0, 1.12);
+
+                        let y = cy + (dx * freq).sin() * local_amp * env;
+                        let pt = D2D_POINT_2F { x: rect.x + dx, y };
+                        if i == 0 {
+                            sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+                        } else {
+                            sink.AddLine(pt);
+                        }
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    let brush = self.solid_brush(fill_color)?;
+                    self.rt
+                        .DrawGeometry(&geom, &brush, track_h, Some(&self.round_stroke));
+                }
+            }
+        }
+
+        // Tactile vertical pill handle + subtle beat-pulsing glow at the leading edge
+        if show_thumb && clamped > 0.0 {
+            if peak_amp > 0.14 {
+                let mut g_in = fill_color;
+                g_in.a *= 0.24 + kick * 0.28;
+                let mut g_out = fill_color;
+                g_out.a = 0.0;
+                let gr = 10.0 + kick * 5.0;
+                self.draw_radial_glow(head_x, cy, gr, gr * 0.85, g_in, g_out)?;
+            }
+            self.draw_rounded_card(
+                RectF::new(head_x - thumb_w * 0.5, cy - thumb_h * 0.5, thumb_w, thumb_h),
+                thumb_w * 0.5,
+                thumb_color,
+                None,
+            )?;
         }
         Ok(())
     }

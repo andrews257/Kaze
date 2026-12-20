@@ -1,12 +1,71 @@
 use crate::render::GlassRenderer;
+use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_SIZE_F,
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_FILL_MODE_ALTERNATE, D2D_POINT_2F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
-use windows::core::Result;
+
+pub fn draw_kaze_logo(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    // Trace the mark in assets/kaze.png in source-image coordinates.
+    const OUTLINE: &[[(f32, f32); 3]] = &[
+        [(737.0, 249.0), (794.0, 330.0), (890.0, 375.0)],
+        [(969.0, 413.0), (1049.0, 403.0), (1069.0, 457.0)],
+        [(1090.0, 509.0), (1021.0, 552.0), (1008.0, 614.0)],
+        [(996.0, 668.0), (1017.0, 716.0), (988.0, 739.0)],
+        [(969.0, 755.0), (937.0, 752.0), (912.0, 735.0)],
+        [(856.0, 698.0), (833.0, 632.0), (782.0, 615.0)],
+        [(683.0, 579.0), (617.0, 699.0), (522.0, 729.0)],
+        [(486.0, 741.0), (459.0, 739.0), (459.0, 710.0)],
+        [(459.0, 651.0), (555.0, 591.0), (589.0, 528.0)],
+        [(626.0, 460.0), (579.0, 399.0), (574.0, 332.0)],
+        [(570.0, 280.0), (600.0, 249.0), (646.0, 249.0)],
+    ];
+    const CUTOUT: &[[(f32, f32); 3]] = &[
+        [(801.0, 351.0), (824.0, 407.0), (892.0, 441.0)],
+        [(931.0, 461.0), (977.0, 473.0), (972.0, 495.0)],
+        [(967.0, 519.0), (909.0, 518.0), (850.0, 527.0)],
+        [(708.0, 547.0), (636.0, 637.0), (572.0, 666.0)],
+        [(544.0, 678.0), (533.0, 666.0), (544.0, 639.0)],
+        [(559.0, 600.0), (613.0, 552.0), (647.0, 501.0)],
+        [(679.0, 452.0), (678.0, 412.0), (695.0, 383.0)],
+        [(707.0, 362.0), (725.0, 351.0), (746.0, 351.0)],
+    ];
+    let scale = 20.0 / 614.0;
+    let point = |(x, y): (f32, f32)| D2D_POINT_2F {
+        x: cx + (x - 766.0) * scale,
+        y: cy + (y - 499.0) * scale,
+    };
+    unsafe {
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+        for (start, curves) in [((646.0, 249.0), OUTLINE), ((746.0, 351.0), CUTOUT)] {
+            sink.BeginFigure(point(start), D2D1_FIGURE_BEGIN_FILLED);
+            for &[control1, control2, end] in curves {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: point(control1),
+                    point2: point(control2),
+                    point3: point(end),
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        sink.Close()?;
+        renderer
+            .rt
+            .FillGeometry(&geom, &renderer.solid_brush(color)?, None);
+    }
+    Ok(())
+}
 
 pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {

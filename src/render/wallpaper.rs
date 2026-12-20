@@ -85,7 +85,7 @@ pub fn draw_wallpaper_tab(
         renderer.draw_rounded_card(
             apply_rect,
             9.0,
-            lerp_color(tokens.accent, tokens.text_primary, apply_hover),
+            lerp_color(tokens.accent, tokens.text_primary, apply_hover * 0.16),
             None,
         )?;
         renderer.draw_text(
@@ -173,106 +173,104 @@ pub fn draw_wallpaper_tab(
     state.wp_scroll_anim = state.wp_scroll_anim.clamp(0.0, max_scroll);
     let scroll = state.wp_scroll_anim;
 
-    renderer.push_clip(car_rect);
-
     let snapshot: Vec<(u64, String, bool, u32, u32)> = items
         .iter()
         .map(|w| (w.id, w.name.clone(), w.is_active, w.orig_w, w.orig_h))
         .collect();
 
-    for (idx, (id, name, is_active, ow, oh)) in snapshot.iter().enumerate() {
-        let cx = car_rect.x + idx as f32 * (card_w + gap) - scroll;
-        if cx + card_w < car_rect.x - 2.0 || cx > car_rect.x + car_rect.w + 2.0 {
-            continue;
-        }
-        let card = RectF::new(cx, car_rect.y, card_w, card_h);
-        let action = HitAction::SelectWallpaper(*id);
-        let is_selected = selected_id == Some(*id);
+    renderer.with_clip(car_rect, || {
+        for (idx, (id, name, is_active, ow, oh)) in snapshot.iter().enumerate() {
+            let cx = car_rect.x + idx as f32 * (card_w + gap) - scroll;
+            if cx + card_w < car_rect.x - 2.0 || cx > car_rect.x + car_rect.w + 2.0 {
+                continue;
+            }
+            let card = RectF::new(cx, car_rect.y, card_w, card_h);
+            let action = HitAction::SelectWallpaper(*id);
+            let is_selected = selected_id == Some(*id);
 
-        if let Some(vis) = card.intersect(car_rect) {
-            state.hit_regions.push(HitRegion { rect: vis, action });
-        }
+            if let Some(vis) = card.intersect(car_rect) {
+                state.hit_regions.push(HitRegion { rect: vis, action });
+            }
 
-        renderer.draw_interactive_card(state, card, 12.0, *is_active || is_selected, action, tokens)?;
+            renderer.draw_interactive_card(state, card, 12.0, *is_active || is_selected, action, tokens)?;
 
-        let thumb_rect = RectF::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, card_h - 46.0);
-        let drawn = state.live.wallpapers[idx]
-            .thumb
-            .as_ref()
-            .and_then(|t| renderer.draw_decoded_thumb(WP_BITMAP_TAG | *id, t, thumb_rect, 8.0).ok())
-            .unwrap_or(false);
-        if !drawn {
-            renderer.draw_rounded_card(thumb_rect, 8.0, tokens.nav_pill_hover, None)?;
+            let thumb_rect = RectF::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, card_h - 46.0);
+            let drawn = state.live.wallpapers[idx]
+                .thumb
+                .as_ref()
+                .and_then(|t| renderer.draw_decoded_thumb(WP_BITMAP_TAG | *id, t, thumb_rect, 8.0).ok())
+                .unwrap_or(false);
+            if !drawn {
+                renderer.draw_rounded_card(thumb_rect, 8.0, tokens.nav_pill_hover, None)?;
+                renderer.draw_text(
+                    "Loading...",
+                    &renderer.font_small,
+                    thumb_rect,
+                    tokens.text_muted,
+                    TextAlign::Center,
+                )?;
+            }
+
+            let meta_y = thumb_rect.y + thumb_rect.h + 4.0;
             renderer.draw_text(
-                "Loading...",
+                name,
                 &renderer.font_small,
-                thumb_rect,
+                RectF::new(card.x + 8.0, meta_y, card.w - 64.0, 16.0),
+                tokens.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+
+            let badge_text = if *is_active {
+                "Active".to_string()
+            } else if is_selected {
+                "Selected".to_string()
+            } else if *ow > 0 && *oh > 0 {
+                format!("{}p", oh)
+            } else {
+                String::new()
+            };
+            if !badge_text.is_empty() {
+                renderer.draw_text(
+                    &badge_text,
+                    &renderer.font_small,
+                    RectF::new(card.x + card.w - 58.0, meta_y, 50.0, 16.0),
+                    if *is_active || is_selected {
+                        tokens.accent_text
+                    } else {
+                        tokens.text_muted
+                    },
+                    TextAlign::RightCenter,
+                )?;
+            }
+
+            let hint = if *is_active {
+                "Current wallpaper"
+            } else if is_selected {
+                "Click again or Apply"
+            } else {
+                "Click to preview"
+            };
+            renderer.draw_text(
+                hint,
+                &renderer.font_small,
+                RectF::new(card.x + 8.0, meta_y + 16.0, card.w - 16.0, 14.0),
                 tokens.text_muted,
-                TextAlign::Center,
+                TextAlign::LeftCenter,
             )?;
         }
 
-        let meta_y = thumb_rect.y + thumb_rect.h + 4.0;
-        renderer.draw_text(
-            name,
-            &renderer.font_small,
-            RectF::new(card.x + 8.0, meta_y, card.w - 64.0, 16.0),
-            tokens.text_primary,
-            TextAlign::LeftCenter,
-        )?;
-
-        let badge_text = if *is_active {
-            "Active".to_string()
-        } else if is_selected {
-            "Selected".to_string()
-        } else if *ow > 0 && *oh > 0 {
-            format!("{}p", oh)
-        } else {
-            String::new()
-        };
-        if !badge_text.is_empty() {
-            renderer.draw_text(
-                &badge_text,
-                &renderer.font_small,
-                RectF::new(card.x + card.w - 58.0, meta_y, 50.0, 16.0),
-                if *is_active || is_selected {
-                    tokens.accent
-                } else {
-                    tokens.text_muted
-                },
-                TextAlign::RightCenter,
+        if max_scroll > 0.5 {
+            let track_y = car_rect.y + car_rect.h - 4.0;
+            let thumb_w = ((car_rect.w / total_w) * car_rect.w).clamp(32.0, car_rect.w * 0.8);
+            let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_x = car_rect.x + ratio * (car_rect.w - thumb_w);
+            renderer.draw_rounded_card(
+                RectF::new(thumb_x, track_y, thumb_w, 3.5),
+                1.75,
+                tokens.text_muted,
+                None,
             )?;
         }
-
-        let hint = if *is_active {
-            "Current wallpaper"
-        } else if is_selected {
-            "Click again or Apply"
-        } else {
-            "Click to preview"
-        };
-        renderer.draw_text(
-            hint,
-            &renderer.font_small,
-            RectF::new(card.x + 8.0, meta_y + 16.0, card.w - 16.0, 14.0),
-            tokens.text_muted,
-            TextAlign::LeftCenter,
-        )?;
-    }
-
-    if max_scroll > 0.5 {
-        let track_y = car_rect.y + car_rect.h - 4.0;
-        let thumb_w = ((car_rect.w / total_w) * car_rect.w).clamp(32.0, car_rect.w * 0.8);
-        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-        let thumb_x = car_rect.x + ratio * (car_rect.w - thumb_w);
-        renderer.draw_rounded_card(
-            RectF::new(thumb_x, track_y, thumb_w, 3.5),
-            1.75,
-            tokens.text_muted,
-            None,
-        )?;
-    }
-
-    renderer.pop_clip();
-    Ok(())
+        Ok(())
+    })
 }
