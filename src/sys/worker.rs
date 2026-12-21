@@ -109,6 +109,7 @@ fn command_forces_refresh(cmd: &SystemCommand) -> bool {
     !matches!(
         cmd,
         SystemCommand::MediaWake
+            | SystemCommand::MediaSeek(_)
             | SystemCommand::SetVolume(_)
             | SystemCommand::SetMicVolume(_)
             | SystemCommand::SetBrightness(_)
@@ -159,6 +160,7 @@ pub enum SystemCommand {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
+    MediaSeek(f64),
     SetVolume(f32),
     ToggleMute,
     SetMicVolume(f32),
@@ -411,7 +413,7 @@ impl SystemWorker {
                 let mut media_wake = false;
                 match rx.recv_timeout(timeout) {
                     Ok(cmd) => {
-                        if matches!(cmd, SystemCommand::MediaWake) {
+                        if matches!(cmd, SystemCommand::MediaWake | SystemCommand::MediaSeek(_)) {
                             media_wake = true;
                         } else if command_forces_refresh(&cmd) {
                             force_refresh = true;
@@ -448,7 +450,7 @@ impl SystemWorker {
                             hwnd_raw,
                         );
                         while let Ok(extra) = rx.try_recv() {
-                            if matches!(extra, SystemCommand::MediaWake) {
+                            if matches!(extra, SystemCommand::MediaWake | SystemCommand::MediaSeek(_)) {
                                 media_wake = true;
                             } else if command_forces_refresh(&extra) {
                                 force_refresh = true;
@@ -969,6 +971,9 @@ impl SystemWorker {
             SystemCommand::MediaPlayPause => media.toggle_play_pause(),
             SystemCommand::MediaNext => media.next_track(),
             SystemCommand::MediaPrev => media.previous_track(),
+            SystemCommand::MediaSeek(secs) => {
+                let _ = media.seek_to(secs);
+            }
             SystemCommand::SetVolume(v) => {
                 set_master_volume(v);
                 if let Ok(mut g) = snap.lock() {

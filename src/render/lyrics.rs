@@ -32,7 +32,7 @@ fn draw_stacked_lyrics_tab(
     content: RectF,
 ) -> Result<()> {
     let gap = 10.0;
-    let bar_h = 58.0;
+    let bar_h = 68.0;
     let stage = RectF::new(
         content.x,
         content.y,
@@ -359,7 +359,7 @@ fn draw_fullbleed_lyrics_mesh(
 
 fn draw_stacked_scrolling_lyrics(
     renderer: &GlassRenderer,
-    state: &AppState,
+    state: &mut AppState,
     tokens: &ThemeTokens,
     clip_rect: RectF,
     view_alpha: f32,
@@ -520,12 +520,38 @@ fn draw_stacked_scrolling_lyrics(
             )?;
         } else {
             let scale = 0.79 + 0.21 * focus_ease;
-            let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, focus_ease);
-            let mut color = lerp_color(base_text, ambient, focus_ease * 0.05);
-            color.a = row_alpha.clamp(0.0, 1.0);
-
+            let action = HitAction::SeekLyricLine(i);
+            let can_seek = state.can_seek_media();
+            let hov = if can_seek { state.hover_t(action) } else { 0.0 };
             let rect_h = (raw_heights[idx] + 12.0).max(64.0);
             let line_rect = RectF::new(stage_cx - text_w * 0.5, y - rect_h * 0.5, text_w, rect_h);
+
+            if can_seek {
+                let hit_h = (raw_heights[idx] * scale + 14.0).clamp(28.0, rect_h);
+                let top = (y - hit_h * 0.5).max(clip_rect.y);
+                let bot = (y + hit_h * 0.5).min(clip_rect.y + clip_rect.h);
+                if bot - top > 10.0 {
+                    state.hit_regions.push(HitRegion {
+                        rect: RectF::new(line_rect.x, top, line_rect.w, bot - top),
+                        action,
+                    });
+                }
+                if hov > 0.01 {
+                    let mut pill = tokens.text_primary;
+                    pill.a = 0.065 * hov * view_alpha;
+                    renderer.draw_rounded_card(
+                        RectF::new(line_rect.x - 10.0, top, line_rect.w + 20.0, bot - top),
+                        10.0,
+                        pill,
+                        None,
+                    )?;
+                }
+            }
+
+            let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, (focus_ease + hov * 0.45).clamp(0.0, 1.0));
+            let mut color = lerp_color(base_text, ambient, focus_ease * 0.05);
+            color.a = (row_alpha + hov * 0.28 * view_alpha).clamp(0.0, 1.0);
+
             let prev = renderer.push_scale_at(scale, stage_cx, y);
             let result = renderer.draw_lyric_text(
                 &line.text,
@@ -545,7 +571,7 @@ fn draw_stacked_scrolling_lyrics(
 
 fn draw_split_scrolling_lyrics(
     renderer: &GlassRenderer,
-    state: &AppState,
+    state: &mut AppState,
     tokens: &ThemeTokens,
     clip_rect: RectF,
     view_alpha: f32,
@@ -745,15 +771,43 @@ fn draw_split_scrolling_lyrics(
                 renderer, state, tokens, ambient, wave_cx, y, wave_w, row_alpha,
             )?;
         } else {
+            let line_idx = lo + idx;
             let scale = scales[idx];
             let focus_ease = focus_eases[idx];
-            let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, focus_ease);
-            let mut color = lerp_color(base_text, ambient, focus_ease * 0.03);
-            color.a = row_alpha.clamp(0.0, 1.0);
+            let action = HitAction::SeekLyricLine(line_idx);
+            let can_seek = state.can_seek_media();
+            let hov = if can_seek { state.hover_t(action) } else { 0.0 };
 
             // Box is unscaled height (`h / scale + 24`), scaled from `(text_x, y)`
             let box_h = (h / scale) + 24.0;
             let line_rect = RectF::new(text_x, y - box_h * 0.5, text_w, box_h);
+
+            if can_seek {
+                let hit_h = (h + 12.0).max(26.0);
+                let top = (y - hit_h * 0.5).max(clip_rect.y);
+                let bot = (y + hit_h * 0.5).min(clip_rect.y + clip_rect.h);
+                if bot - top > 10.0 {
+                    state.hit_regions.push(HitRegion {
+                        rect: RectF::new(text_x, top, text_w, bot - top),
+                        action,
+                    });
+                }
+                if hov > 0.01 {
+                    let mut pill = tokens.text_primary;
+                    pill.a = 0.065 * hov * view_alpha;
+                    renderer.draw_rounded_card(
+                        RectF::new(text_x - 8.0, top, text_w + 16.0, bot - top),
+                        10.0,
+                        pill,
+                        None,
+                    )?;
+                }
+            }
+
+            let base_text = lerp_color(tokens.text_secondary, tokens.text_primary, (focus_ease + hov * 0.45).clamp(0.0, 1.0));
+            let mut color = lerp_color(base_text, ambient, focus_ease * 0.03);
+            color.a = (row_alpha + hov * 0.28 * view_alpha).clamp(0.0, 1.0);
+
             let prev = renderer.push_scale_at(scale, text_x, y);
             let result = renderer.draw_lyric_text(
                 &line.text,
@@ -955,16 +1009,19 @@ fn draw_split_controls_pane(
         let mut fill_col = tokens.text_primary;
         fill_col.a = 0.90 * view_alpha;
         let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
-        renderer.draw_wavy_progress_bar(
+        renderer.draw_seekable_progress_bar(
+            state,
+            tokens,
             RectF::new(bar_x, bar_y - 0.25, bar_w, 3.5),
             ratio,
-            state.wave_bars,
-            state.beat_kick,
+            pos,
             max_amp,
             fill_col,
             track_col,
             fill_col,
             true,
+            8.0,
+            18.0,
         )?;
 
         // Minimal clean transport glyphs centered beneath scrubber
@@ -1089,7 +1146,7 @@ fn draw_bottom_bar(
     bar: RectF,
 ) -> Result<()> {
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
-    let content_cy = bar.y + (bar.h - 6.0) * 0.5;
+    let content_cy = bar.y + (bar.h - 14.0) * 0.5;
 
     // 1. Left: Album Art + Track Title / Artist
     let art_size = 36.0;
@@ -1201,7 +1258,7 @@ fn draw_bottom_bar(
     // 4. Trial wavy progress line along the bottom edge of the bar
     let tl_x = bar.x + 12.0;
     let tl_w = (bar.w - 24.0).max(40.0);
-    let tl_y = bar.y + bar.h - 6.0;
+    let tl_y = bar.y + bar.h - 13.0;
     let ratio = if dur > 0.5 {
         (pos / dur).clamp(0.0, 1.0) as f32
     } else {
@@ -1210,16 +1267,19 @@ fn draw_bottom_bar(
     let max_amp = if state.live.media.playing { 2.0 } else { 0.0 };
     let mut track_col = tokens.text_primary;
     track_col.a *= 0.16;
-    renderer.draw_wavy_progress_bar(
+    renderer.draw_seekable_progress_bar(
+        state,
+        tokens,
         RectF::new(tl_x, tl_y, tl_w, 3.0),
         ratio,
-        state.wave_bars,
-        state.beat_kick,
+        pos,
         max_amp,
         tokens.accent,
         track_col,
         tokens.text_primary,
         false,
+        6.0,
+        11.5,
     )?;
 
     Ok(())

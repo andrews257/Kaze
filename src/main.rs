@@ -486,6 +486,9 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.live.media.art_key != prev_art_key {
                     rt.state.active_lyric_idx = None;
                     rt.state.lyric_scroll_pos = -1.0;
+                    rt.state.lyric_scroll_vel = 0.0;
+                    rt.state.lyric_returning = false;
+                    rt.state.lyric_manual_scroll = None;
                     rt.state.previous_lyric = None;
                     rt.state.spring_lyric.set(0.0);
                     if rt.state.lyrics_mode
@@ -773,6 +776,24 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.0, rt.state.shelf_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Lyrics
+                    && rt.state.has_synced_lyrics()
+                {
+                    let max_idx = rt.state.live.lyrics.lines.len().saturating_sub(1) as f32;
+                    let base = rt
+                        .state
+                        .lyric_manual_scroll
+                        .map(|(p, _)| p)
+                        .unwrap_or(rt.state.lyric_scroll_pos);
+                    let next_pos = (base + notches * 1.15).clamp(0.0, max_idx);
+                    rt.state.lyric_manual_scroll = Some((
+                        next_pos,
+                        std::time::Instant::now() + std::time::Duration::from_millis(4000),
+                    ));
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
                 }
             });
             LRESULT(0)
@@ -1019,6 +1040,19 @@ unsafe extern "system" fn wnd_proc(
                         ActiveDrag::Brightness => {
                             if let Some(b) = rt.state.live.controls.brightness {
                                 let _ = rt.worker.tx.send(SystemCommand::SetBrightness(b));
+                            }
+                        }
+                        ActiveDrag::MediaSeek => {
+                            let dur = rt.state.live.media.duration_secs;
+                            if let Some(ratio) = rt.state.media_seek_preview_ratio.take() {
+                                if rt.state.can_seek_media() && dur > 0.5 {
+                                    let target_secs = (ratio.clamp(0.0, 1.0) as f64) * dur;
+                                    rt.state.begin_media_seek(target_secs);
+                                    let _ = rt
+                                        .worker
+                                        .tx
+                                        .send(SystemCommand::MediaSeek(target_secs));
+                                }
                             }
                         }
                     }
@@ -1854,6 +1888,12 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
                 }
             }
         }
+        ActiveDrag::MediaSeek => {
+            if let Some(t) = AppState::slider_ratio(rt.state.media_seek_rect, dip_x) {
+                rt.state.media_seek_preview_ratio = Some(t);
+                rt.state.dirty = true;
+            }
+        }
     }
 }
 
@@ -2526,6 +2566,30 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.arm_lyrics_hold();
             }
             let _ = rt.worker.tx.send(SystemCommand::MediaPrev);
+        }
+        HitAction::MediaSeekBar => {
+            if rt.state.can_seek_media() {
+                if let Some(t) = AppState::slider_ratio(rt.state.media_seek_rect, dip_x) {
+                    rt.state.active_drag = Some(ActiveDrag::MediaSeek);
+                    rt.state.media_seek_preview_ratio = Some(t);
+                    rt.state.dirty = true;
+                }
+            }
+        }
+        HitAction::SeekLyricLine(idx) => {
+            if rt.state.can_seek_media() {
+                if let Some(line) = rt.state.live.lyrics.lines.get(idx) {
+                    let target_secs = (line.time_secs - rt.state.lyric_offset_secs)
+                        .clamp(0.0, rt.state.live.media.duration_secs);
+                    rt.state.lyric_manual_scroll = None;
+                    rt.state.lyric_returning = true;
+                    rt.state.begin_media_seek(target_secs);
+                    let _ = rt
+                        .worker
+                        .tx
+                        .send(SystemCommand::MediaSeek(target_secs));
+                }
+            }
         }
         HitAction::ToggleLyrics => {
             rt.state.lyrics_mode = !rt.state.lyrics_mode;

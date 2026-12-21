@@ -889,6 +889,7 @@ impl GlassRenderer {
         state.volume_slider_rect = None;
         state.mic_volume_slider_rect = None;
         state.brightness_slider_rect = None;
+        state.media_seek_rect = None;
 
         unsafe {
             self.rt.BeginDraw();
@@ -2101,7 +2102,98 @@ impl GlassRenderer {
     /// (zero looping seam, flat pill when quiet or paused), paired with a
     /// vertical pill scrubber handle & beat-pulsing glow.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_wavy_progress_bar(
+    pub fn draw_seekable_progress_bar(
+        &self,
+        state: &mut AppState,
+        tokens: &ThemeTokens,
+        rect: RectF,
+        ratio: f32,
+        pos: f64,
+        max_amp: f32,
+        fill_color: D2D1_COLOR_F,
+        track_color: D2D1_COLOR_F,
+        thumb_color: D2D1_COLOR_F,
+        show_thumb: bool,
+        hit_pad_y: f32,
+        max_glow_ry: f32,
+    ) -> Result<()> {
+        let can_seek = state.can_seek_media();
+        let is_dragging =
+            state.active_drag == Some(crate::state::ActiveDrag::MediaSeek) && can_seek;
+        if can_seek {
+            let hit_rect = RectF::new(
+                rect.x,
+                rect.y - hit_pad_y,
+                rect.w,
+                rect.h + hit_pad_y * 2.0,
+            );
+            state.hit_regions.push(crate::state::HitRegion {
+                rect: hit_rect,
+                action: HitAction::MediaSeekBar,
+            });
+            state.media_seek_rect = Some(rect);
+        }
+        let scrub_t = if is_dragging {
+            1.0
+        } else if can_seek {
+            state.hover_t(HitAction::MediaSeekBar).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cy = rect.y + rect.h * 0.5;
+        let dyn_h = rect.h + scrub_t * 1.1;
+        let dyn_rect = RectF::new(rect.x, cy - dyn_h * 0.5, rect.w, dyn_h);
+        let eff_amp = max_amp * (1.0 - scrub_t * 0.65);
+        let thumb_alpha = if show_thumb { 1.0 } else { scrub_t };
+        self.draw_wavy_progress_bar_inner(
+            dyn_rect,
+            ratio,
+            state.wave_bars,
+            state.beat_kick,
+            eff_amp,
+            fill_color,
+            track_color,
+            thumb_color,
+            thumb_alpha,
+            scrub_t,
+            max_glow_ry,
+        )?;
+        if is_dragging {
+            let total = pos.max(0.0).floor() as u64;
+            let label = format!("{}:{:02}", total / 60, total % 60);
+            let pill_w = 40.0;
+            let pill_h = 18.0;
+            let head_x = (rect.x + rect.w * ratio.clamp(0.0, 1.0)).clamp(rect.x, rect.x + rect.w);
+            let pill_x = (head_x - pill_w * 0.5)
+                .clamp(rect.x, (rect.x + rect.w - pill_w).max(rect.x));
+            let pill_y = cy - pill_h - 10.0;
+            let bg = D2D1_COLOR_F {
+                r: 0.04 + (1.0 - tokens.oled_t) * 0.03,
+                g: 0.04 + (1.0 - tokens.oled_t) * 0.04,
+                b: 0.05 + (1.0 - tokens.oled_t) * 0.06,
+                a: 0.94,
+            };
+            let mut border = tokens.text_primary;
+            border.a = 0.18;
+            self.draw_rounded_card(
+                RectF::new(pill_x, pill_y, pill_w, pill_h),
+                pill_h * 0.5,
+                bg,
+                Some(border),
+            )?;
+            self.draw_text(
+                &label,
+                &self.font_micro,
+                RectF::new(pill_x, pill_y, pill_w, pill_h),
+                tokens.text_primary,
+                TextAlign::Center,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wavy_progress_bar_inner(
         &self,
         rect: RectF,
         ratio: f32,
@@ -2111,19 +2203,23 @@ impl GlassRenderer {
         fill_color: D2D1_COLOR_F,
         track_color: D2D1_COLOR_F,
         thumb_color: D2D1_COLOR_F,
-        show_thumb: bool,
+        thumb_alpha: f32,
+        scrub_t: f32,
+        max_glow_ry: f32,
     ) -> Result<()> {
         let cy = rect.y + rect.h * 0.5;
         let track_h = rect.h.max(2.5);
         let r = track_h * 0.5;
         let clamped = ratio.clamp(0.0, 1.0);
-        let thumb_w = 3.5;
-        let thumb_h = (track_h * 3.4).clamp(10.0, 13.0);
+        let ta = thumb_alpha.clamp(0.0, 1.0);
+        let thumb_w = 3.5 + scrub_t * 2.2;
+        let base_thumb_h = (track_h * 3.4).clamp(10.0, 13.0) + scrub_t * 1.5;
+        let thumb_h = base_thumb_h * (0.70 + 0.30 * ta);
         let head_x = (rect.x + rect.w * clamped).clamp(rect.x, rect.x + rect.w);
 
         // Inactive portion (or full track when ratio == 0): recessed pill ahead of the scrubber.
-        let unplayed_x = if show_thumb && clamped > 0.0 {
-            (head_x + 4.0).min(rect.x + rect.w)
+        let unplayed_x = if ta > 0.005 && clamped > 0.0 {
+            (head_x + 4.0 * ta).min(rect.x + rect.w)
         } else {
             head_x
         };
@@ -2148,8 +2244,8 @@ impl GlassRenderer {
         let peak_amp = max_amp.max(0.0) * (peak_band * 0.88 + kick * 0.58).clamp(0.0, 1.12);
 
         // Active portion: standing wave anchored to rect.x that beats directly to the music.
-        let wave_end = if show_thumb {
-            (head_x - 3.5).max(rect.x)
+        let wave_end = if ta > 0.005 {
+            (head_x - 3.5 * ta).max(rect.x)
         } else {
             head_x
         };
@@ -2207,19 +2303,22 @@ impl GlassRenderer {
         }
 
         // Tactile vertical pill handle + subtle beat-pulsing glow at the leading edge
-        if show_thumb && clamped > 0.0 {
-            if peak_amp > 0.14 {
+        if ta > 0.005 && (clamped > 0.0 || scrub_t > 0.005) {
+            if peak_amp > 0.14 || scrub_t > 0.005 {
                 let mut g_in = fill_color;
-                g_in.a *= 0.24 + kick * 0.28;
+                g_in.a *= (0.24 + kick * 0.28).max(scrub_t * 0.38) * ta;
                 let mut g_out = fill_color;
                 g_out.a = 0.0;
-                let gr = 10.0 + kick * 5.0;
-                self.draw_radial_glow(head_x, cy, gr, gr * 0.85, g_in, g_out)?;
+                let gr = (10.0 + kick * 5.0).max(11.0 + scrub_t * 4.0);
+                let gr_y = (gr * 0.85).min(max_glow_ry);
+                self.draw_radial_glow(head_x, cy, gr, gr_y, g_in, g_out)?;
             }
+            let mut tc = thumb_color;
+            tc.a *= ta;
             self.draw_rounded_card(
                 RectF::new(head_x - thumb_w * 0.5, cy - thumb_h * 0.5, thumb_w, thumb_h),
                 thumb_w * 0.5,
-                thumb_color,
+                tc,
                 None,
             )?;
         }

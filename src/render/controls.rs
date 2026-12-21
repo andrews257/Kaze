@@ -742,16 +742,19 @@ fn draw_now_playing_square(
     let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
     let mut track_col = tokens.text_primary;
     track_col.a *= 0.18;
-    renderer.draw_wavy_progress_bar(
+    renderer.draw_seekable_progress_bar(
+        state,
+        tokens,
         tl_track,
         ratio,
-        state.wave_bars,
-        state.beat_kick,
+        pos,
         max_amp,
         tokens.accent,
         track_col,
         tokens.text_primary,
         true,
+        7.0,
+        18.0,
     )?;
 
     let pos_str = if dur > 0.5 {

@@ -42,6 +42,7 @@ pub struct MediaState {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub playback_rate: f64,
+    pub can_seek: bool,
     pub sampled_at: Option<Instant>,
     pub timeline_updated_ticks: i64,
 }
@@ -61,6 +62,7 @@ impl Default for MediaState {
             position_secs: 0.0,
             duration_secs: 0.0,
             playback_rate: 1.0,
+            can_seek: false,
             sampled_at: None,
             timeline_updated_ticks: 0,
         }
@@ -379,7 +381,7 @@ impl MediaController {
             .map(|h| simplify_app_name(&h.to_string_lossy()))
             .unwrap_or_default();
 
-        let (playing, playback_rate) = session
+        let (playing, playback_rate, can_seek) = session
             .GetPlaybackInfo()
             .map(|info| {
                 let is_playing = info
@@ -392,9 +394,13 @@ impl MediaController {
                     .and_then(|r| r.GetDouble().ok())
                     .filter(|r| r.is_finite() && *r > 0.05 && *r <= 8.0)
                     .unwrap_or(1.0);
-                (is_playing, rate)
+                let seekable = info
+                    .Controls()
+                    .and_then(|c| c.IsPlaybackPositionEnabled())
+                    .unwrap_or(false);
+                (is_playing, rate, seekable)
             })
-            .unwrap_or((false, 1.0));
+            .unwrap_or((false, 1.0, false));
 
         let (position_secs, duration_secs, sampled_at, timeline_updated_ticks) = session
             .GetTimelineProperties()
@@ -486,6 +492,7 @@ impl MediaController {
             position_secs,
             duration_secs,
             playback_rate,
+            can_seek,
             sampled_at,
             timeline_updated_ticks,
         }
@@ -525,6 +532,47 @@ impl MediaController {
             }
         }
     }
+
+    pub fn seek_to(&mut self, secs: f64) -> bool {
+        if !secs.is_finite() {
+            return false;
+        }
+        let Some(mgr) = self.ensure_manager() else {
+            return false;
+        };
+        let Ok(session) = mgr.GetCurrentSession() else {
+            return false;
+        };
+        let (start_ticks, end_ticks) = session
+            .GetTimelineProperties()
+            .map(|tl| {
+                let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+                (start, end)
+            })
+            .unwrap_or((0, 0));
+        let Some(target_ticks) = secs_to_smtc_ticks(secs, start_ticks, end_ticks) else {
+            return false;
+        };
+        session
+            .TryChangePlaybackPositionAsync(target_ticks)
+            .ok()
+            .and_then(|op| op.get().ok())
+            .unwrap_or(false)
+    }
+}
+
+fn secs_to_smtc_ticks(secs: f64, start_ticks: i64, end_ticks: i64) -> Option<i64> {
+    if !secs.is_finite() {
+        return None;
+    }
+    let clamped_secs = secs.max(0.0);
+    let offset = (clamped_secs * 10_000_000.0).round() as i64;
+    let mut target = start_ticks.saturating_add(offset);
+    if end_ticks > start_ticks {
+        target = target.clamp(start_ticks, end_ticks);
+    }
+    Some(target)
 }
 
 fn simplify_app_name(raw: &str) -> String {
@@ -741,5 +789,21 @@ mod tests {
         assert!(cache.on_track("Song3|Artist|Apple Music", "Album B", t4));
         cache.apply_bytes(Some(b"final-cover-2"), t4, fake_decode);
         assert_eq!(cache.cached_art.as_ref().unwrap().bgra[0], b'f');
+    }
+
+    #[test]
+    fn secs_to_smtc_ticks_clamps_and_applies_start_offset() {
+        use super::secs_to_smtc_ticks;
+        assert_eq!(secs_to_smtc_ticks(f64::NAN, 0, 100), None);
+        assert_eq!(secs_to_smtc_ticks(-5.0, 10_000_000, 1_000_000_000), Some(10_000_000));
+        assert_eq!(secs_to_smtc_ticks(12.5, 0, 1_000_000_000), Some(125_000_000));
+        assert_eq!(
+            secs_to_smtc_ticks(10.0, 50_000_000, 200_000_000),
+            Some(150_000_000)
+        );
+        assert_eq!(
+            secs_to_smtc_ticks(999.0, 50_000_000, 200_000_000),
+            Some(200_000_000)
+        );
     }
 }

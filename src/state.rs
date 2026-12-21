@@ -468,6 +468,8 @@ pub enum HitAction {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
+    MediaSeekBar,
+    SeekLyricLine(usize),
     ToggleLyrics,
     ToggleLyricsLayout,
     NudgeLyrics(i8),
@@ -544,6 +546,7 @@ pub enum ActiveDrag {
     Volume,
     MicVolume,
     Brightness,
+    MediaSeek,
 }
 
 pub struct AppState {
@@ -731,9 +734,15 @@ pub struct AppState {
     pub media_pos_time: Instant,
     pub media_playback_rate: f64,
     pub media_clock_slew: f64,
+    pub media_seek_rect: Option<RectF>,
+    pub media_seek_preview_ratio: Option<f32>,
+    pub pending_seek: Option<(f64, Instant)>,
+    pub lyric_manual_scroll: Option<(f32, Instant)>,
     pub active_lyric_idx: Option<usize>,
     pub spring_lyric: Spring,
     pub lyric_scroll_pos: f32,
+    pub lyric_scroll_vel: f32,
+    pub lyric_returning: bool,
     pub lyric_display_width: f32,
     pub previous_lyric: Option<usize>,
     pub lyric_offset_secs: f64,
@@ -938,9 +947,15 @@ impl AppState {
             media_pos_time: Instant::now(),
             media_playback_rate: 1.0,
             media_clock_slew: 0.0,
+            media_seek_rect: None,
+            media_seek_preview_ratio: None,
+            pending_seek: None,
+            lyric_manual_scroll: None,
             active_lyric_idx: None,
             spring_lyric: Spring::new(1.0),
             lyric_scroll_pos: -1.0,
+            lyric_scroll_vel: 0.0,
+            lyric_returning: false,
             lyric_display_width: 168.0,
             previous_lyric: None,
             lyric_offset_secs: 0.0,
@@ -1209,8 +1224,35 @@ impl AppState {
     }
 
     fn lyric_target(&self) -> f32 {
-        self.active_lyric_idx.filter(|&i| i < self.live.lyrics.lines.len())
+        if let Some((manual_pos, _)) = self.lyric_manual_scroll {
+            let max_idx = self.live.lyrics.lines.len().saturating_sub(1) as f32;
+            return manual_pos.clamp(-1.0, max_idx);
+        }
+        self.active_lyric_idx
+            .filter(|&i| i < self.live.lyrics.lines.len())
             .map_or(-1.0, |i| i as f32)
+    }
+
+    pub fn can_seek_media(&self) -> bool {
+        self.live.media.active
+            && self.live.media.can_seek
+            && self.live.media.duration_secs > 0.5
+    }
+
+    pub fn begin_media_seek(&mut self, target_secs: f64) {
+        let now = Instant::now();
+        let dur = self.live.media.duration_secs;
+        let clamped = if dur > 0.5 {
+            target_secs.clamp(0.0, dur)
+        } else {
+            target_secs.max(0.0)
+        };
+        self.media_pos_anchor = clamped;
+        self.media_pos_time = now;
+        self.media_clock_slew = 0.0;
+        self.media_seek_preview_ratio = None;
+        self.pending_seek = Some((clamped, now + Duration::from_millis(2000)));
+        self.dirty = true;
     }
 
     pub fn current_playback_pos(&self) -> f64 {
@@ -1218,6 +1260,11 @@ impl AppState {
     }
 
     pub fn current_playback_pos_at(&self, now: Instant) -> f64 {
+        if let Some(ratio) = self.media_seek_preview_ratio {
+            if self.live.media.duration_secs > 0.5 {
+                return (ratio.clamp(0.0, 1.0) as f64) * self.live.media.duration_secs;
+            }
+        }
         let mut pos = self.media_pos_anchor;
         if self.live.media.playing {
             let elapsed = now
@@ -1263,6 +1310,26 @@ impl AppState {
 
         let track_changed = self.live.media.art_key != prev_art_key;
         let play_toggled = self.live.media.playing != prev_media_playing;
+
+        if let Some((seek_target, deadline)) = self.pending_seek {
+            if track_changed || now >= deadline {
+                self.pending_seek = None;
+            } else if (target_pos - seek_target).abs() <= 2.5 {
+                // Player echoed our seek; release the hold and follow SMTC normally.
+                self.pending_seek = None;
+            } else {
+                // Stale echo or brief buffering flicker before player confirms seek;
+                // hold the optimistic position so the bar never snaps back.
+                if (self.media_playback_rate - rate).abs() > 0.001 {
+                    let cur_pos = self.current_playback_pos_at(now);
+                    self.media_pos_anchor = cur_pos;
+                    self.media_pos_time = now;
+                    self.media_playback_rate = rate;
+                }
+                return;
+            }
+        }
+
         let cur_pos = self.current_playback_pos_at(now);
         let err = target_pos - cur_pos;
 
@@ -1838,7 +1905,9 @@ impl AppState {
         let posture_moving = self.spring_posture.is_moving(target_posture, 0.002);
 
         let lyric_scrolling = self.lyrics_mode && self.has_synced_lyrics()
-            && (self.lyric_scroll_pos - self.lyric_target()).abs() > 0.004;
+            && ((self.lyric_scroll_pos - self.lyric_target()).abs() > 0.004
+                || self.lyric_scroll_vel.abs() > 0.01
+                || self.lyric_returning);
 
         let weather_loading = self.expanded
             && !self.settings_open
@@ -2062,6 +2131,13 @@ impl AppState {
         }
 
         if self.lyrics_mode && self.has_synced_lyrics() {
+            if let Some((_, until)) = self.lyric_manual_scroll {
+                if now >= until {
+                    self.lyric_manual_scroll = None;
+                    self.lyric_returning = true;
+                    any_moved = true;
+                }
+            }
             let (next_idx, _) = self.active_lyric_text();
             if next_idx != self.active_lyric_idx {
                 self.previous_lyric = self.active_lyric_idx;
@@ -2071,20 +2147,38 @@ impl AppState {
             }
             let target_scroll = self.lyric_target();
             let diff = target_scroll - self.lyric_scroll_pos;
-            if diff.abs() > 4.5 {
+            if self.lyric_manual_scroll.is_none() && !self.lyric_returning && diff.abs() > 4.5 {
                 self.lyric_scroll_pos = target_scroll;
-            }
-            let k_lyr = 1.0 - (-10.5 * dt).exp();
-            let next_scroll =
-                self.lyric_scroll_pos + (target_scroll - self.lyric_scroll_pos) * k_lyr;
-            if (target_scroll - next_scroll).abs() <= 0.003 {
-                self.lyric_scroll_pos = target_scroll;
+                self.lyric_scroll_vel = 0.0;
             } else {
-                self.lyric_scroll_pos = next_scroll;
-                any_moved = true;
+                // Smooth damped spring so manual scrolls and auto-returns feel organic (Apple Music style).
+                let stiffness = if self.lyric_manual_scroll.is_some() {
+                    240.0
+                } else {
+                    165.0
+                };
+                let damping = if self.lyric_manual_scroll.is_some() {
+                    30.0
+                } else {
+                    25.0
+                };
+                let accel = diff * stiffness - self.lyric_scroll_vel * damping;
+                self.lyric_scroll_vel += accel * dt;
+                self.lyric_scroll_pos += self.lyric_scroll_vel * dt;
+                if (target_scroll - self.lyric_scroll_pos).abs() <= 0.004
+                    && self.lyric_scroll_vel.abs() <= 0.01
+                {
+                    self.lyric_scroll_pos = target_scroll;
+                    self.lyric_scroll_vel = 0.0;
+                    self.lyric_returning = false;
+                } else {
+                    any_moved = true;
+                }
             }
         } else {
             if self.active_lyric_idx.is_some() {
+                self.lyric_scroll_vel = 0.0;
+                self.lyric_returning = false;
                 self.active_lyric_idx = None;
             }
             self.previous_lyric = None;
@@ -2684,6 +2778,40 @@ mod tests {
         st.sync_media_clock("track-1", true);
         assert!((st.current_playback_pos() - 55.0).abs() < 0.05);
         assert_eq!(st.media_clock_slew, 0.0);
+    }
+
+    #[test]
+    fn optimistic_seek_hold_ignores_stale_echo_and_clears_on_confirm() {
+        let mut st = AppState::new(AppConfig::default());
+        st.live.media.active = true;
+        st.live.media.playing = true;
+        st.live.media.can_seek = true;
+        st.live.media.art_key = "track-1".into();
+        st.live.media.duration_secs = 200.0;
+        st.live.media.playback_rate = 1.0;
+
+        // While dragging, preview ratio overrides displayed position
+        st.media_seek_preview_ratio = Some(0.5);
+        assert!((st.current_playback_pos() - 100.0).abs() < 0.05);
+
+        // Releasing starts optimistic hold at 100.0s
+        st.begin_media_seek(100.0);
+        assert!(st.pending_seek.is_some());
+        assert!(st.media_seek_preview_ratio.is_none());
+
+        // Stale SMTC echo from before the seek (12.0s) is ignored
+        st.live.media.position_secs = 12.0;
+        st.live.media.sampled_at = Some(Instant::now());
+        st.sync_media_clock("track-1", true);
+        assert!(st.pending_seek.is_some());
+        assert!((st.current_playback_pos() - 100.0).abs() < 0.5);
+
+        // Matching echo (100.4s) clears hold and follows SMTC normally
+        st.live.media.position_secs = 100.4;
+        st.live.media.sampled_at = Some(Instant::now());
+        st.sync_media_clock("track-1", true);
+        assert!(st.pending_seek.is_none());
+        assert!((st.current_playback_pos() - 100.4).abs() < 0.5);
     }
 
     #[test]
