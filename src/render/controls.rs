@@ -102,7 +102,7 @@ fn draw_main_controls(
     let disp_w = 98.0;
     let np_w = (content.w - conn_w - pill_w * 2.0 - disp_w - gap * 4.0).max(180.0);
 
-    let multi_disp = state.monitors.len() > 1;
+    let multi_disp = state.brightness_monitors().len() > 1;
     let bri_selector_h = 26.0;
     let bri_selector_gap = 6.0;
     let bri_h = if multi_disp {

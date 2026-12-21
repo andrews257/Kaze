@@ -1827,9 +1827,26 @@ impl AppState {
         self.update_confirm_open = false;
     }
 
-    /// Returns the 0-based index in `self.monitors` currently targeted by the brightness slider.
+    /// Connected monitors verified to support brightness control (WMI/LCD or DDC/CI).
+    pub fn brightness_monitors(&self) -> Vec<&MonitorEntry> {
+        if self.live.brightness_monitors.is_empty() {
+            return Vec::new();
+        }
+        self.monitors
+            .iter()
+            .filter(|m| {
+                self.live
+                    .brightness_monitors
+                    .iter()
+                    .any(|dev| dev.eq_ignore_ascii_case(&m.device_name))
+            })
+            .collect()
+    }
+
+    /// Returns the 0-based index in `brightness_monitors()` currently targeted by the brightness slider.
     pub fn brightness_monitor_index(&self) -> usize {
-        if self.monitors.is_empty() {
+        let caps = self.brightness_monitors();
+        if caps.is_empty() {
             return 0;
         }
         let target = self
@@ -1837,10 +1854,9 @@ impl AppState {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(self.active_monitor_device.as_str());
-        self.monitors
-            .iter()
+        caps.iter()
             .position(|m| m.device_name.eq_ignore_ascii_case(target))
-            .or_else(|| self.monitors.iter().position(|m| m.is_primary))
+            .or_else(|| caps.iter().position(|m| m.is_primary))
             .unwrap_or(0)
     }
 

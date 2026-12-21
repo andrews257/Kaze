@@ -7,10 +7,10 @@ use crate::sys::audio::{
 };
 use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
 use crate::sys::controls::{
-    connect_wifi_network, pair_bluetooth_device, read_brightness, read_controls_snapshot,
-    scan_bluetooth_devices, scan_wifi_networks, set_brightness, set_keep_awake,
-    set_target_brightness_monitor, toggle_bluetooth_device, toggle_dark_mode, toggle_night_light,
-    toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
+    connect_wifi_network, monitor_supports_brightness, pair_bluetooth_device, read_brightness,
+    read_controls_snapshot, scan_bluetooth_devices, scan_wifi_networks, set_brightness,
+    set_keep_awake, set_target_brightness_monitor, toggle_bluetooth_device, toggle_dark_mode,
+    toggle_night_light, toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
 };
 use crate::sys::lyrics::{fetch_synced_lyrics_outcome, LyricLine, LyricsFetchOutcome, TrackLyrics};
 use crate::sys::media::{MediaController, MediaState};
@@ -114,6 +114,8 @@ fn command_forces_refresh(cmd: &SystemCommand) -> bool {
             | SystemCommand::SetVolume(_)
             | SystemCommand::SetMicVolume(_)
             | SystemCommand::SetBrightness(_)
+            | SystemCommand::SetTargetMonitor { .. }
+            | SystemCommand::ProbeBrightnessMonitors(_)
     )
 }
 
@@ -176,7 +178,8 @@ pub enum SystemCommand {
     ToggleDarkMode,
     ToggleKeepAwake,
     SetBrightness(u8),
-    SetTargetMonitor(isize),
+    SetTargetMonitor { hmon_raw: isize, is_primary: bool },
+    ProbeBrightnessMonitors(Vec<(String, isize, bool)>),
     ScanWifi(bool),
     ConnectWifi {
         ssid: String,
@@ -249,6 +252,7 @@ pub struct LiveSnapshot {
     pub shelf: Arc<Vec<ShelfItem>>,
     pub wifi_networks: Arc<Vec<WifiNetwork>>,
     pub bt_devices: Arc<Vec<BluetoothDeviceItem>>,
+    pub brightness_monitors: Arc<Vec<String>>,
     pub picker_scanning: bool,
     pub picker_feedback: Option<PickerFeedback>,
     pub notice: Option<UiNotice>,
@@ -1128,11 +1132,34 @@ impl SystemWorker {
                 set_brightness(b);
                 controls.brightness = Some(b.min(100));
             }
-            SystemCommand::SetTargetMonitor(hmon_raw) => {
-                set_target_brightness_monitor(hmon_raw);
-                if let Some(b) = read_brightness() {
-                    controls.brightness = Some(b);
-                }
+            SystemCommand::SetTargetMonitor {
+                hmon_raw,
+                is_primary,
+            } => {
+                set_target_brightness_monitor(hmon_raw, is_primary);
+                controls.brightness = read_brightness();
+            }
+            SystemCommand::ProbeBrightnessMonitors(candidates) => {
+                let snap_c = Arc::clone(snap);
+                spawn_radio_task("kaze-bri-probe", move || {
+                    let supported: Vec<String> = candidates
+                        .into_iter()
+                        .filter_map(|(dev, hmon_raw, is_primary)| {
+                            if monitor_supports_brightness(hmon_raw, is_primary) {
+                                Some(dev)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if let Ok(mut g) = snap_c.lock() {
+                        g.brightness_monitors = Arc::new(supported);
+                    }
+                    let target = HWND(hwnd_raw as *mut _);
+                    unsafe {
+                        let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                    }
+                });
             }
             SystemCommand::ScanWifi(rescan) => {
                 let gen = wifi_scan_gen.fetch_add(1, Ordering::SeqCst) + 1;

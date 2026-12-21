@@ -893,16 +893,29 @@ pub fn set_keep_awake(enable: bool) {
     }
 }
 
-/// Reads display brightness (0..=100) via laptop WMI, LCD IOCTL, or DDC/CI dxva2.
+/// Reads display brightness (0..=100) for the currently targeted monitor.
+/// External (non-primary) displays use DDC/CI directly so laptop WMI/LCD never hijacks them.
 pub fn read_brightness() -> Option<u8> {
+    let raw = TARGET_BRIGHTNESS_HMONITOR.load(Ordering::Relaxed);
+    let is_primary = TARGET_BRIGHTNESS_IS_PRIMARY.load(Ordering::Relaxed);
+    if !is_primary && raw != 0 {
+        return read_ddc_brightness_for_hmon(windows::Win32::Graphics::Gdi::HMONITOR(raw as *mut _));
+    }
     read_wmi_brightness()
         .or_else(read_lcd_brightness)
         .or_else(read_ddc_brightness)
 }
 
-/// Sets display brightness (0..=100) via laptop WMI, LCD IOCTL, or DDC/CI dxva2.
+/// Sets display brightness (0..=100) for the currently targeted monitor.
+/// External (non-primary) displays use DDC/CI directly so laptop WMI/LCD never hijacks them.
 pub fn set_brightness(percent: u8) {
     let pct = percent.min(100);
+    let raw = TARGET_BRIGHTNESS_HMONITOR.load(Ordering::Relaxed);
+    let is_primary = TARGET_BRIGHTNESS_IS_PRIMARY.load(Ordering::Relaxed);
+    if !is_primary && raw != 0 {
+        set_ddc_brightness_for_hmon(windows::Win32::Graphics::Gdi::HMONITOR(raw as *mut _), pct);
+        return;
+    }
     if !set_wmi_brightness(pct) && !set_lcd_brightness(pct) {
         set_ddc_brightness(pct);
     }
@@ -1134,14 +1147,30 @@ fn set_lcd_brightness(percent: u8) -> bool {
     }
 }
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 static TARGET_BRIGHTNESS_HMONITOR: AtomicIsize = AtomicIsize::new(0);
+static TARGET_BRIGHTNESS_IS_PRIMARY: AtomicBool = AtomicBool::new(true);
 
-/// Sets the monitor handle targeted by DDC/CI brightness reads and writes.
-/// Passing a null handle falls back to the primary monitor.
-pub fn set_target_brightness_monitor(hmon_raw: isize) {
+/// Sets the monitor handle targeted by brightness reads and writes.
+/// Passing `is_primary = false` routes directly to DDC/CI for that monitor.
+pub fn set_target_brightness_monitor(hmon_raw: isize, is_primary: bool) {
     TARGET_BRIGHTNESS_HMONITOR.store(hmon_raw, Ordering::Relaxed);
+    TARGET_BRIGHTNESS_IS_PRIMARY.store(is_primary, Ordering::Relaxed);
+}
+
+/// Probes whether a monitor supports software/hardware brightness control.
+pub fn monitor_supports_brightness(hmon_raw: isize, is_primary: bool) -> bool {
+    if is_primary {
+        if read_wmi_brightness().is_some() || read_lcd_brightness().is_some() {
+            return true;
+        }
+    }
+    if hmon_raw == 0 {
+        return false;
+    }
+    read_ddc_brightness_for_hmon(windows::Win32::Graphics::Gdi::HMONITOR(hmon_raw as *mut _))
+        .is_some()
 }
 
 fn target_brightness_hmonitor() -> windows::Win32::Graphics::Gdi::HMONITOR {
@@ -1153,20 +1182,11 @@ fn target_brightness_hmonitor() -> windows::Win32::Graphics::Gdi::HMONITOR {
     }
 }
 
-fn read_ddc_brightness() -> Option<u8> {
+fn read_ddc_brightness_for_hmon(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<u8> {
     unsafe {
-        let mut hmon = target_brightness_hmonitor();
         let mut count = 0u32;
         if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
-            let fallback = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            if fallback == hmon {
-                return None;
-            }
-            hmon = fallback;
-            GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).ok()?;
-            if count == 0 {
-                return None;
-            }
+            return None;
         }
         let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
         GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).ok()?;
@@ -1186,19 +1206,11 @@ fn read_ddc_brightness() -> Option<u8> {
     }
 }
 
-fn set_ddc_brightness(percent: u8) {
+fn set_ddc_brightness_for_hmon(hmon: windows::Win32::Graphics::Gdi::HMONITOR, percent: u8) {
     unsafe {
-        let mut hmon = target_brightness_hmonitor();
         let mut count = 0u32;
         if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
-            let fallback = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            if fallback == hmon {
-                return;
-            }
-            hmon = fallback;
-            if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
-                return;
-            }
+            return;
         }
         let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
         if GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).is_err() {
@@ -1214,5 +1226,30 @@ fn set_ddc_brightness(percent: u8) {
             let _ = SetMonitorBrightness(monitors[0].hPhysicalMonitor, target);
         }
         let _ = DestroyPhysicalMonitors(&monitors);
+    }
+}
+
+fn read_ddc_brightness() -> Option<u8> {
+    let hmon = target_brightness_hmonitor();
+    if let Some(val) = read_ddc_brightness_for_hmon(hmon) {
+        return Some(val);
+    }
+    let fallback = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if fallback == hmon {
+        None
+    } else {
+        read_ddc_brightness_for_hmon(fallback)
+    }
+}
+
+fn set_ddc_brightness(percent: u8) {
+    let hmon = target_brightness_hmonitor();
+    if read_ddc_brightness_for_hmon(hmon).is_some() {
+        set_ddc_brightness_for_hmon(hmon, percent);
+        return;
+    }
+    let fallback = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if fallback != hmon {
+        set_ddc_brightness_for_hmon(fallback, percent);
     }
 }

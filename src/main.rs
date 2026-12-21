@@ -362,9 +362,26 @@ unsafe extern "system" fn wnd_proc(
             let tray = Some(TrayIcon::new(hwnd));
             let taskbar_created_msg = taskbar_created_message();
             let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
+            let init_primary = state
+                .monitors
+                .iter()
+                .find(|m| m.device_name.eq_ignore_ascii_case(&state.active_monitor_device))
+                .is_some_and(|m| m.is_primary);
+            let _ = worker.tx.send(SystemCommand::SetTargetMonitor {
+                hmon_raw: target_hmon.0 as isize,
+                is_primary: init_primary,
+            });
+            let probe_list: Vec<(String, isize, bool)> = state
+                .monitors
+                .iter()
+                .filter_map(|m| {
+                    hmon_for_device(&m.device_name)
+                        .map(|h| (m.device_name.clone(), h.0 as isize, m.is_primary))
+                })
+                .collect();
             let _ = worker
                 .tx
-                .send(SystemCommand::SetTargetMonitor(target_hmon.0 as isize));
+                .send(SystemCommand::ProbeBrightnessMonitors(probe_list));
             let updater = UpdateService::start(hwnd, init_auto_updates);
             let _ = AddClipboardFormatListener(hwnd);
 
@@ -1895,10 +1912,19 @@ unsafe fn commit_target_monitor(
     rt.dpi_scale = dpi_scale;
     rt.state.active_monitor_device = device_name_for_hmon(target_hmon).unwrap_or_default();
     if changed_hmon && rt.state.brightness_monitor_override.is_none() {
-        let _ = rt
-            .worker
-            .tx
-            .send(SystemCommand::SetTargetMonitor(target_hmon.0 as isize));
+        let is_primary = rt
+            .state
+            .monitors
+            .iter()
+            .find(|m| {
+                m.device_name
+                    .eq_ignore_ascii_case(&rt.state.active_monitor_device)
+            })
+            .is_some_and(|m| m.is_primary);
+        let _ = rt.worker.tx.send(SystemCommand::SetTargetMonitor {
+            hmon_raw: target_hmon.0 as isize,
+            is_primary,
+        });
     }
     rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
     rt.renderer.invalidate_surface();
@@ -1935,6 +1961,19 @@ unsafe fn apply_target_monitor(
 unsafe fn refresh_target_monitor(rt: &mut Runtime, refresh_list: bool) {
     if refresh_list {
         rt.state.monitors = list_monitors();
+        let probe_list: Vec<(String, isize, bool)> = rt
+            .state
+            .monitors
+            .iter()
+            .filter_map(|m| {
+                hmon_for_device(&m.device_name)
+                    .map(|h| (m.device_name.clone(), h.0 as isize, m.is_primary))
+            })
+            .collect();
+        let _ = rt
+            .worker
+            .tx
+            .send(SystemCommand::ProbeBrightnessMonitors(probe_list));
     }
     let (target_hmon, mon, dpi_scale) = resolve_initial_monitor(rt.hwnd, &rt.state.config);
     apply_target_monitor(rt, target_hmon, mon, dpi_scale);
@@ -2463,21 +2502,27 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::CycleBrightnessMonitor(dir) => {
-            let count = rt.state.monitors.len();
+            let caps: Vec<(String, bool)> = rt
+                .state
+                .brightness_monitors()
+                .into_iter()
+                .map(|m| (m.device_name.clone(), m.is_primary))
+                .collect();
+            let count = caps.len();
             if count > 1 {
                 let cur = rt.state.brightness_monitor_index();
                 let next = (cur as isize + dir as isize).rem_euclid(count as isize) as usize;
-                let dev = rt.state.monitors[next].device_name.clone();
+                let (dev, is_primary) = caps[next].clone();
                 if dev.eq_ignore_ascii_case(&rt.state.active_monitor_device) {
                     rt.state.brightness_monitor_override = None;
                 } else {
                     rt.state.brightness_monitor_override = Some(dev.clone());
                 }
                 if let Some(hmon) = hmon_for_device(&dev) {
-                    let _ = rt
-                        .worker
-                        .tx
-                        .send(SystemCommand::SetTargetMonitor(hmon.0 as isize));
+                    let _ = rt.worker.tx.send(SystemCommand::SetTargetMonitor {
+                        hmon_raw: hmon.0 as isize,
+                        is_primary,
+                    });
                 }
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
