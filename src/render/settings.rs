@@ -1,4 +1,4 @@
-use crate::config::{AppearanceMode, Posture, VisibilityMode, ACCENT_PRESETS};
+use crate::config::{AppearanceMode, Posture, ToggleHotkey, VisibilityMode, ACCENT_PRESETS};
 use crate::render::{draw_gear_icon, icons, lerp_color, GlassRenderer, SelectionIndicator, TextAlign};
 use crate::state::{
     ActiveDrag, AppState, FeedbackKind, HitAction, HitRegion, RectF, SettingsChoice, SettingsSection,
@@ -428,97 +428,169 @@ impl SettingsView<'_> {
     fn behavior(&self, state: &mut AppState, page: RectF) -> Result<()> {
         let r = self.renderer;
         let t = self.tokens;
-        let visibility = RectF::new(page.x, page.y, page.w, 212.0);
-        self.panel(visibility)?;
         let x = page.x + INSET;
         let w = page.w - 2.0 * INSET;
-        self.label("Visibility", RectF::new(x, page.y + 6.0, w, 22.0))?;
-        let options = [
-            (
-                VisibilityMode::SmartFullscreenHide,
-                "Smart hide",
-                "Hides over fullscreen or maximized apps. Move to the top edge to peek.",
-            ),
-            (
-                VisibilityMode::AlwaysVisible,
-                "Always visible",
-                "Keeps Kaze visible, even over fullscreen apps.",
-            ),
-            (
-                VisibilityMode::AutoHideTopHover,
-                "Auto-hide",
-                "Shows Kaze when you move your cursor to the top edge.",
-            ),
-        ];
-        let slots = self.selection_group(
-            state,
-            SettingsChoice::Visibility,
-            RectF::new(x + 3.0, page.y + 34.0, w - 6.0, 44.0),
-            (0.0, 49.0),
-            options.map(|(mode, _, _)| HitAction::SetVisibility(mode)),
-        )?;
-        for (index, ((_, label, detail), row)) in options.into_iter().zip(slots).enumerate() {
-            r.draw_text(
-                label,
-                &r.font_label,
-                RectF::new(row.x + 12.0, row.y + 2.0, row.w - 24.0, 20.0),
-                self.selection_text(state, SettingsChoice::Visibility, index),
-                TextAlign::LeftCenter,
-            )?;
-            self.detail(
-                detail,
-                RectF::new(row.x + 12.0, row.y + 21.0, row.w - 24.0, 18.0),
-            )?;
-        }
-        self.label(
-            "Fullscreen detector",
-            RectF::new(x, page.y + 182.0, 150.0, 24.0),
-        )?;
-        let detection = if state.fullscreen_active {
-            "Fullscreen or maximized app"
-        } else {
-            "Desktop or windowed app"
-        };
-        r.draw_text(
-            detection,
-            &r.font_small,
-            RectF::new(x + 155.0, page.y + 182.0, w - 155.0, 24.0),
-            t.text_secondary,
-            TextAlign::RightCenter,
-        )?;
+        let vis_h = 212.0;
+        let startup_h = 158.0;
+        let hk_h = 84.0;
+        let total_h = vis_h + GAP + startup_h + GAP + hk_h;
 
-        let startup = RectF::new(page.x, page.y + visibility.h + GAP, page.w, 158.0);
-        self.panel(startup)?;
-        let startup_row = RectF::new(x, startup.y + 6.0, w, 46.0);
-        let enabled = state.config.launch_on_startup;
-        self.toggle(
-            state,
-            startup_row,
-            HitAction::ToggleLaunchOnStartup,
-            "Launch on Windows startup",
-            Some("Opens Kaze when you sign in."),
-            enabled,
-        )?;
-        let lyrics_row = RectF::new(x, startup.y + 56.0, w, 46.0);
-        let lyrics_on = state.config.lyrics_enabled;
-        self.toggle(
-            state,
-            lyrics_row,
-            HitAction::ToggleLyricsEnabled,
-            "Lyric lookups",
-            Some("Fetches synced lyrics from LRCLIB while media plays."),
-            lyrics_on,
-        )?;
-        let timer_sound_row = RectF::new(x, startup.y + 106.0, w, 46.0);
-        let timer_sound_on = state.config.timer_sound_enabled;
-        self.toggle(
-            state,
-            timer_sound_row,
-            HitAction::ToggleTimerSound,
-            "Timer completion sound",
-            Some("Plays a gentle chime when the focus timer ends."),
-            timer_sound_on,
-        )
+        state.behavior_max_scroll = (total_h - page.h).max(0.0);
+        state.behavior_scroll_target = state
+            .behavior_scroll_target
+            .clamp(0.0, state.behavior_max_scroll);
+        let scroll = state
+            .behavior_scroll_anim
+            .clamp(0.0, state.behavior_max_scroll);
+
+        r.push_clip(page);
+        let top_y = page.y - scroll;
+
+        let res = (|| -> Result<()> {
+            let visibility = RectF::new(page.x, top_y, page.w, vis_h);
+            self.panel(visibility)?;
+            self.label("Visibility", RectF::new(x, top_y + 6.0, w, 22.0))?;
+            let options = [
+                (
+                    VisibilityMode::SmartFullscreenHide,
+                    "Smart hide",
+                    "Hides over fullscreen or maximized apps. Move to the top edge to peek.",
+                ),
+                (
+                    VisibilityMode::AlwaysVisible,
+                    "Always visible",
+                    "Keeps Kaze visible, even over fullscreen apps.",
+                ),
+                (
+                    VisibilityMode::AutoHideTopHover,
+                    "Auto-hide",
+                    "Shows Kaze when you move your cursor to the top edge.",
+                ),
+            ];
+            let slots = self.selection_group(
+                state,
+                SettingsChoice::Visibility,
+                RectF::new(x + 3.0, top_y + 34.0, w - 6.0, 44.0),
+                (0.0, 49.0),
+                options.map(|(mode, _, _)| HitAction::SetVisibility(mode)),
+            )?;
+            for (index, ((_, label, detail), row)) in options.into_iter().zip(slots).enumerate() {
+                r.draw_text(
+                    label,
+                    &r.font_label,
+                    RectF::new(row.x + 12.0, row.y + 2.0, row.w - 24.0, 20.0),
+                    self.selection_text(state, SettingsChoice::Visibility, index),
+                    TextAlign::LeftCenter,
+                )?;
+                self.detail(
+                    detail,
+                    RectF::new(row.x + 12.0, row.y + 21.0, row.w - 24.0, 18.0),
+                )?;
+            }
+            self.label(
+                "Fullscreen detector",
+                RectF::new(x, top_y + 182.0, 150.0, 24.0),
+            )?;
+            let detection = if state.fullscreen_active {
+                "Fullscreen or maximized app"
+            } else {
+                "Desktop or windowed app"
+            };
+            r.draw_text(
+                detection,
+                &r.font_small,
+                RectF::new(x + 155.0, top_y + 182.0, w - 155.0, 24.0),
+                t.text_secondary,
+                TextAlign::RightCenter,
+            )?;
+
+            let startup = RectF::new(page.x, visibility.y + visibility.h + GAP, page.w, startup_h);
+            self.panel(startup)?;
+            let startup_row = RectF::new(x, startup.y + 6.0, w, 46.0);
+            let enabled = state.config.launch_on_startup;
+            self.toggle(
+                state,
+                startup_row,
+                HitAction::ToggleLaunchOnStartup,
+                "Launch on Windows startup",
+                Some("Opens Kaze when you sign in."),
+                enabled,
+            )?;
+            let lyrics_row = RectF::new(x, startup.y + 56.0, w, 46.0);
+            let lyrics_on = state.config.lyrics_enabled;
+            self.toggle(
+                state,
+                lyrics_row,
+                HitAction::ToggleLyricsEnabled,
+                "Lyric lookups",
+                Some("Fetches synced lyrics from LRCLIB while media plays."),
+                lyrics_on,
+            )?;
+            let timer_sound_row = RectF::new(x, startup.y + 106.0, w, 46.0);
+            let timer_sound_on = state.config.timer_sound_enabled;
+            self.toggle(
+                state,
+                timer_sound_row,
+                HitAction::ToggleTimerSound,
+                "Timer completion sound",
+                Some("Plays a gentle chime when the focus timer ends."),
+                timer_sound_on,
+            )?;
+
+            let hk_card = RectF::new(page.x, startup.y + startup.h + GAP, page.w, hk_h);
+            self.panel(hk_card)?;
+            self.label("Toggle shortcut", RectF::new(x, hk_card.y + 8.0, 160.0, 22.0))?;
+            if let Some(err) = state.hotkey_error.as_deref() {
+                r.draw_text(
+                    err,
+                    &r.font_small,
+                    RectF::new(x + 160.0, hk_card.y + 8.0, w - 160.0, 22.0),
+                    t.danger,
+                    TextAlign::RightCenter,
+                )?;
+            } else {
+                self.detail(
+                    "Expand or collapse Kaze from anywhere",
+                    RectF::new(x + 130.0, hk_card.y + 8.0, w - 130.0, 22.0),
+                )?;
+            }
+            let seg_gap = 6.0;
+            let seg_w = (w - 6.0 - seg_gap * 3.0) * 0.25;
+            let hk_slots = self.selection_group(
+                state,
+                SettingsChoice::Hotkey,
+                RectF::new(x + 3.0, hk_card.y + 38.0, seg_w, 34.0),
+                (seg_w + seg_gap, 0.0),
+                ToggleHotkey::ALL.map(HitAction::SetToggleHotkey),
+            )?;
+            for (index, (hk, slot)) in ToggleHotkey::ALL.into_iter().zip(hk_slots).enumerate() {
+                r.draw_text(
+                    hk.label(),
+                    &r.font_small,
+                    slot,
+                    self.selection_text(state, SettingsChoice::Hotkey, index),
+                    TextAlign::Center,
+                )?;
+            }
+            Ok(())
+        })();
+
+        r.pop_clip();
+        // Drop hit regions scrolled completely outside the visible Behavior viewport.
+        let page_bottom = page.y + page.h;
+        state.hit_regions.retain(|hr| {
+            let cy = hr.rect.y + hr.rect.h * 0.5;
+            (cy >= page.y && cy <= page_bottom)
+                || !matches!(
+                    hr.action,
+                    HitAction::SetVisibility(_)
+                        | HitAction::ToggleLaunchOnStartup
+                        | HitAction::ToggleLyricsEnabled
+                        | HitAction::ToggleTimerSound
+                        | HitAction::SetToggleHotkey(_)
+                )
+        });
+        res
     }
 
     fn privacy(&self, state: &mut AppState, page: RectF) -> Result<()> {
@@ -1297,9 +1369,10 @@ impl SettingsView<'_> {
         let pill = selection_rect(first, stride, N, state.settings_choice_span(choice));
         let indicator = match choice {
             SettingsChoice::Visibility => SelectionIndicator::Right,
-            SettingsChoice::Posture | SettingsChoice::Theme | SettingsChoice::FeedbackKind => {
-                SelectionIndicator::Bottom
-            }
+            SettingsChoice::Posture
+            | SettingsChoice::Theme
+            | SettingsChoice::Hotkey
+            | SettingsChoice::FeedbackKind => SelectionIndicator::Bottom,
         };
         r.draw_selection_pill_with_indicator(pill, t, indicator)?;
         Ok(slots)

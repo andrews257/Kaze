@@ -55,8 +55,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RETURN, VK_UP,
+    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE,
+    VK_LBUTTON, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -74,6 +75,8 @@ use windows::core::{w, PCWSTR};
 const TIMER_ANIM: usize = 1;
 const TIMER_MONITOR: usize = 2;
 const TIMER_CARET: usize = 3;
+const HOTKEY_TOGGLE_ID: i32 = 1;
+const WM_HOTKEY: u32 = 0x0312;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -372,6 +375,7 @@ unsafe extern "system" fn wnd_proc(
 
             let _ = SetTimer(hwnd, TIMER_MONITOR, 90, None);
 
+            sync_global_hotkey(hwnd, &mut state);
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(Runtime {
                     hwnd,
@@ -738,6 +742,16 @@ unsafe extern "system" fn wnd_proc(
                     rt.state.feedback_scroll_target = (rt.state.feedback_scroll_target
                         + notches * 48.0)
                         .clamp(0.0, rt.state.feedback_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                } else if rt.state.expanded
+                    && rt.state.settings_open
+                    && rt.state.settings_section == SettingsSection::Behavior
+                    && rt.state.behavior_max_scroll > 0.5
+                {
+                    rt.state.behavior_scroll_target = (rt.state.behavior_scroll_target
+                        + notches * 48.0)
+                        .clamp(0.0, rt.state.behavior_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
@@ -1399,7 +1413,31 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
+                RUNTIME.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else {
+                        return;
+                    };
+                    if rt.state.expanded {
+                        collapse_panel(rt);
+                    } else {
+                        if !rt.window_visible {
+                            rt.state.peeking = true;
+                            let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
+                            rt.window_visible = true;
+                            rt.worker.window_visible.store(true, Ordering::Relaxed);
+                        }
+                        expand_panel(rt, false);
+                    }
+                    ensure_anim_timer(rt);
+                });
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
             RUNTIME.with(|cell| {
                 if let Ok(borrow) = cell.try_borrow() {
                     if let Some(rt) = borrow.as_ref() {
@@ -1807,6 +1845,21 @@ unsafe fn sync_live_power(rt: &mut Runtime) {
     }
 }
 
+unsafe fn sync_global_hotkey(hwnd: HWND, state: &mut AppState) {
+    let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+    if let Some((mods, vk)) = state.config.toggle_hotkey.registration() {
+        match RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, HOT_KEY_MODIFIERS(mods), vk) {
+            Ok(()) => state.hotkey_error = None,
+            Err(_) => {
+                state.hotkey_error =
+                    Some("Already in use by another app".to_string());
+            }
+        }
+    } else {
+        state.hotkey_error = None;
+    }
+}
+
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
     rt.state.begin_expansion(settings);
     ensure_visible(rt);
@@ -2046,6 +2099,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::SetVisibility(mode) => {
             rt.state.config.visibility_mode = mode;
             rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::SetToggleHotkey(hk) => {
+            rt.state.config.toggle_hotkey = hk;
+            rt.state.config.save();
+            sync_global_hotkey(rt.hwnd, &mut rt.state);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }

@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, AppearanceMode, LyricsLayout, Posture, RgbColor, VisibilityMode};
+use crate::config::{
+    AppConfig, AppearanceMode, LyricsLayout, Posture, RgbColor, ToggleHotkey, VisibilityMode,
+};
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::{PowerAction, PowerStatusInfo};
@@ -357,16 +359,23 @@ pub enum SettingsChoice {
     Posture,
     Theme,
     Visibility,
+    Hotkey,
     FeedbackKind,
 }
 
 impl SettingsChoice {
-    const ALL: [Self; 4] = [Self::Posture, Self::Theme, Self::Visibility, Self::FeedbackKind];
+    const ALL: [Self; 5] = [
+        Self::Posture,
+        Self::Theme,
+        Self::Visibility,
+        Self::Hotkey,
+        Self::FeedbackKind,
+    ];
 
     fn section(self) -> SettingsSection {
         match self {
             Self::Posture | Self::Theme => SettingsSection::Appearance,
-            Self::Visibility => SettingsSection::Behavior,
+            Self::Visibility | Self::Hotkey => SettingsSection::Behavior,
             Self::FeedbackKind => SettingsSection::Feedback,
         }
     }
@@ -385,6 +394,12 @@ impl SettingsChoice {
                 VisibilityMode::SmartFullscreenHide => 0.0,
                 VisibilityMode::AlwaysVisible => 1.0,
                 VisibilityMode::AutoHideTopHover => 2.0,
+            },
+            Self::Hotkey => match config.toggle_hotkey {
+                ToggleHotkey::CtrlShiftSpace => 0.0,
+                ToggleHotkey::CtrlShiftK => 1.0,
+                ToggleHotkey::CtrlShiftU => 2.0,
+                ToggleHotkey::Off => 3.0,
             },
             Self::FeedbackKind => feedback_kind as usize as f32,
         }
@@ -416,6 +431,7 @@ pub enum HitAction {
     DismissUpdate,
     Collapse,
     SetVisibility(VisibilityMode),
+    SetToggleHotkey(ToggleHotkey),
     SetPosture(Posture),
     SetAppearanceMode(AppearanceMode),
     ToggleLaunchOnStartup,
@@ -568,11 +584,15 @@ pub struct AppState {
     pub feedback_scroll_target: f32,
     pub feedback_scroll_anim: f32,
     pub feedback_max_scroll: f32,
+    pub behavior_scroll_target: f32,
+    pub behavior_scroll_anim: f32,
+    pub behavior_max_scroll: f32,
     pub dev_msg_banner_started: Option<Instant>,
     pub dev_msg_banner_until: Option<Instant>,
     settings_choice_pills: [StretchyPill; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
     pub update_confirm_open: bool,
+    pub hotkey_error: Option<String>,
     pub toast: Option<UiToast>,
     pub last_notice_id: u64,
 
@@ -814,11 +834,15 @@ impl AppState {
             feedback_scroll_target: 0.0,
             feedback_scroll_anim: 0.0,
             feedback_max_scroll: 0.0,
+            behavior_scroll_target: 0.0,
+            behavior_scroll_anim: 0.0,
+            behavior_max_scroll: 0.0,
             dev_msg_banner_started: None,
             dev_msg_banner_until: None,
             settings_choice_pills,
             update_status: UpdateStatus::Idle,
             update_confirm_open: false,
+            hotkey_error: None,
             toast: None,
             last_notice_id: 0,
             live: LiveSnapshot::default(),
@@ -1953,6 +1977,7 @@ impl AppState {
             || (self.picker_scroll_anim - self.picker_scroll_target).abs() > 0.25
             || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.25
             || (self.feedback_scroll_anim - self.feedback_scroll_target).abs() > 0.25
+            || (self.behavior_scroll_anim - self.behavior_scroll_target).abs() > 0.25
             || (self.todo_scroll_anim - self.todo_scroll_target).abs() > 0.25
             || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.25
             || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.25
@@ -2328,6 +2353,7 @@ impl AppState {
         any_moved |= scroll_step(&mut self.picker_scroll_anim, self.picker_scroll_target);
         any_moved |= scroll_step(&mut self.clip_scroll_anim, self.clip_scroll_target);
         any_moved |= scroll_step(&mut self.feedback_scroll_anim, self.feedback_scroll_target);
+        any_moved |= scroll_step(&mut self.behavior_scroll_anim, self.behavior_scroll_target);
         any_moved |= scroll_step(&mut self.todo_scroll_anim, self.todo_scroll_target);
         any_moved |= scroll_step(&mut self.apps_scroll_anim, self.apps_scroll_target);
         any_moved |= scroll_step(&mut self.wp_scroll_anim, self.wp_scroll_target);

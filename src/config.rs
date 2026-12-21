@@ -91,6 +91,54 @@ impl Default for LyricsLayout {
     }
 }
 
+/// Global shortcut preset to expand or collapse Kaze from anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToggleHotkey {
+    #[serde(alias = "CtrlAltK")]
+    CtrlShiftSpace,
+    CtrlShiftK,
+    #[serde(alias = "AltShiftK")]
+    CtrlShiftU,
+    Off,
+}
+
+impl Default for ToggleHotkey {
+    fn default() -> Self {
+        Self::CtrlShiftSpace
+    }
+}
+
+impl ToggleHotkey {
+    pub const ALL: [Self; 4] = [
+        Self::CtrlShiftSpace,
+        Self::CtrlShiftK,
+        Self::CtrlShiftU,
+        Self::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlShiftSpace => "Ctrl+Shift+Space",
+            Self::CtrlShiftK => "Ctrl+Shift+K",
+            Self::CtrlShiftU => "Ctrl+Shift+U",
+            Self::Off => "Off",
+        }
+    }
+
+    /// Returns `(win32_modifiers, virtual_key)` including `MOD_NOREPEAT`, or `None` when disabled.
+    pub fn registration(self) -> Option<(u32, u32)> {
+        const MOD_CONTROL: u32 = 0x0002;
+        const MOD_SHIFT: u32 = 0x0004;
+        const MOD_NOREPEAT: u32 = 0x4000;
+        match self {
+            Self::CtrlShiftSpace => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x20)),
+            Self::CtrlShiftK => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x4B)),
+            Self::CtrlShiftU => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x55)),
+            Self::Off => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RgbColor {
     pub r: u8,
@@ -167,6 +215,8 @@ pub struct AppConfig {
     pub timer_sound_enabled: bool,
     /// Preferred layout mode for the expanded Lyrics tab.
     pub lyrics_layout: LyricsLayout,
+    /// Global shortcut to expand or collapse Kaze from anywhere.
+    pub toggle_hotkey: ToggleHotkey,
 }
 
 impl Default for AppConfig {
@@ -191,6 +241,7 @@ impl Default for AppConfig {
             auto_update_checks: true,
             timer_sound_enabled: true,
             lyrics_layout: LyricsLayout::Stacked,
+            toggle_hotkey: ToggleHotkey::CtrlShiftSpace,
         }
     }
 }
@@ -286,6 +337,9 @@ mod tests {
         assert!(partial.lyrics_enabled, "lyrics must default on");
         assert!(partial.auto_update_checks, "auto update checks must default on");
         assert!(partial.timer_sound_enabled, "timer sound must default on");
+        assert_eq!(partial.toggle_hotkey, super::ToggleHotkey::CtrlShiftSpace);
+        assert!(super::ToggleHotkey::CtrlShiftSpace.registration().is_some());
+        assert!(super::ToggleHotkey::Off.registration().is_none());
         assert!(partial.accent_from_wallpaper);
         assert_eq!(partial.glass_frost.clamp(0.0, 1.0), 1.0);
 
