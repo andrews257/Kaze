@@ -447,10 +447,9 @@ impl SettingsView<'_> {
             .behavior_scroll_anim
             .clamp(0.0, state.behavior_max_scroll);
 
-        r.push_clip(page);
         let top_y = page.y - scroll;
 
-        let res = (|| -> Result<()> {
+        let res = r.scroll_fade_v(page, scroll, state.behavior_max_scroll, || -> Result<()> {
             let visibility = RectF::new(page.x, top_y, page.w, vis_h);
             self.panel(visibility)?;
             self.label("Visibility", RectF::new(x, top_y + 6.0, w, 22.0))?;
@@ -675,9 +674,8 @@ impl SettingsView<'_> {
                 )?;
             }
             Ok(())
-        })();
+        });
 
-        r.pop_clip();
         // Drop hit regions scrolled completely outside the visible Behavior viewport.
         let page_bottom = page.y + page.h;
         state.hit_regions.retain(|hr| {
@@ -1232,10 +1230,9 @@ impl SettingsView<'_> {
             .feedback_scroll_anim
             .clamp(0.0, state.feedback_max_scroll);
 
-        r.push_clip(page);
         let mut cur_y = page.y - scroll;
 
-        let res = (|| -> Result<()> {
+        let res = r.scroll_fade_v(page, scroll, state.feedback_max_scroll, || -> Result<()> {
             // 1. Prominent unread Developer reply card at the TOP (only when an unread reply exists).
             if let Some(report) = &unread {
                 let card = RectF::new(page.x, cur_y, page.w, unread_card_h);
@@ -1420,9 +1417,8 @@ impl SettingsView<'_> {
             }
 
             Ok(())
-        })();
+        });
 
-        r.pop_clip();
         // Drop any hit regions scrolled completely outside the visible page viewport.
         state.hit_regions.retain(|hr| {
             let cy = hr.rect.y + hr.rect.h * 0.5;

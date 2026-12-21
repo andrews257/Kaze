@@ -178,7 +178,7 @@ pub fn draw_wallpaper_tab(
         .map(|w| (w.id, w.name.clone(), w.is_active, w.orig_w, w.orig_h))
         .collect();
 
-    renderer.with_clip(car_rect, || {
+    renderer.scroll_fade_h(car_rect, scroll, max_scroll, || {
         for (idx, (id, name, is_active, ow, oh)) in snapshot.iter().enumerate() {
             let cx = car_rect.x + idx as f32 * (card_w + gap) - scroll;
             if cx + card_w < car_rect.x - 2.0 || cx > car_rect.x + car_rect.w + 2.0 {

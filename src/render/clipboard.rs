@@ -101,7 +101,7 @@ pub fn draw_clipboard_tab(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    renderer.with_clip(list_rect, || {
+    renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
         for (vis_idx, &entry_idx) in filtered.iter().enumerate() {
             let row_idx = vis_idx / 2;
             let col_idx = vis_idx % 2;

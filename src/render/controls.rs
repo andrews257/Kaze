@@ -1097,7 +1097,7 @@ fn draw_wifi_picker(
     let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
-    renderer.with_clip(list_rect, || {
+    renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
         for (idx, net) in state.live.wifi_networks.iter().enumerate() {
             let ry = list_y + idx as f32 * (row_h + gap) - scroll;
             if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
@@ -1548,7 +1548,7 @@ fn draw_bt_picker(
     let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
-    renderer.with_clip(list_rect, || {
+    renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
         for (idx, dev) in state.live.bt_devices.iter().enumerate() {
             let ry = list_y + idx as f32 * (row_h + gap) - scroll;
             if ry + row_h < list_rect.y - 2.0 || ry > list_rect.y + list_rect.h + 2.0 {
@@ -1921,7 +1921,7 @@ fn draw_audio_picker(
     let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
-    renderer.with_clip(list_rect, || {
+    renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
         let mut cur_y = list_y - scroll;
 
         // Output Devices section

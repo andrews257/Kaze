@@ -172,7 +172,7 @@ pub fn draw_apps_tab(
     let usable_w = grid_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
     let tile_w = (usable_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
-    renderer.with_clip(grid_rect, || {
+    renderer.scroll_fade_v(grid_rect, scroll, max_scroll, || {
         for (vis_idx, &app_idx) in filtered.iter().enumerate() {
             let r = vis_idx / cols;
             let c = vis_idx % cols;

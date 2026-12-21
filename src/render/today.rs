@@ -733,10 +733,10 @@ pub fn draw_today_tab(
     let scroll = state.todo_scroll_anim;
     let row_w = list_rect.w - if max_scroll > 0.5 { 8.0 } else { 0.0 };
 
-    renderer.push_clip(list_rect);
-
     let items_snapshot: Vec<(u64, String, bool)> =
         todos.iter().map(|t| (t.id, t.text.clone(), t.done)).collect();
+
+    renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
 
     for (idx, (id, text, done)) in items_snapshot.iter().enumerate() {
         let ry = list_y + idx as f32 * (row_h + gap) - scroll;
@@ -852,6 +852,6 @@ pub fn draw_today_tab(
         )?;
     }
 
-    renderer.pop_clip();
-    Ok(())
+        Ok(())
+    })
 }

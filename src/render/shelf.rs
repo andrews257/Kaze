@@ -224,7 +224,7 @@ pub fn draw_shelf_tab(
         .map(|i| (i.id, i.name.clone(), i.is_dir, i.size_bytes))
         .collect();
 
-    renderer.with_clip(zone_rect, || {
+    renderer.scroll_fade_v(zone_rect, scroll, max_scroll, || {
         for (idx, (id, name, is_dir, size_bytes)) in snap.iter().enumerate() {
             let r = idx / cols;
             let c = idx % cols;

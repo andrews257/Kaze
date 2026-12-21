@@ -24,7 +24,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_LAYER_PARAMETERS, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_LAYER_PARAMETERS, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Brush,
+    ID2D1Factory, ID2D1HwndRenderTarget,
     ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RoundedRectangleGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -964,6 +965,109 @@ impl GlassRenderer {
         }
         let result = draw();
         unsafe { self.rt.PopLayer(); }
+        result
+    }
+
+    /// Clips `draw` to `rect` and softly fades top/bottom edges to transparent
+    /// whenever content is scrolled past them. Uses a real D2D alpha mask layer
+    /// so it blends seamlessly over both Liquid Glass and OLED Black.
+    pub fn scroll_fade_v(
+        &self,
+        rect: RectF,
+        scroll: f32,
+        max_scroll: f32,
+        draw: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.scroll_fade_axis(rect, false, scroll, max_scroll, draw)
+    }
+
+    /// Horizontal counterpart of `scroll_fade_v` for carousels like Wallpaper.
+    pub fn scroll_fade_h(
+        &self,
+        rect: RectF,
+        scroll: f32,
+        max_scroll: f32,
+        draw: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.scroll_fade_axis(rect, true, scroll, max_scroll, draw)
+    }
+
+    fn scroll_fade_axis(
+        &self,
+        rect: RectF,
+        horizontal: bool,
+        scroll: f32,
+        max_scroll: f32,
+        draw: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        const FADE_SPAN: f32 = 24.0;
+        let len = if horizontal { rect.w } else { rect.h };
+        let start_fade = (scroll / FADE_SPAN).clamp(0.0, 1.0) * FADE_SPAN.min(len * 0.35);
+        let end_fade = ((max_scroll - scroll) / FADE_SPAN).clamp(0.0, 1.0) * FADE_SPAN.min(len * 0.35);
+        if (start_fade <= 0.5 && end_fade <= 0.5) || len <= 2.0 {
+            return self.with_clip(rect, draw);
+        }
+        let s_pos = (start_fade / len).clamp(0.0, 0.45);
+        let e_pos = (1.0 - end_fade / len).clamp(0.55, 1.0);
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: if start_fade > 0.5 { 0.0 } else { 1.0 } },
+            },
+            D2D1_GRADIENT_STOP {
+                position: s_pos,
+                color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            },
+            D2D1_GRADIENT_STOP {
+                position: e_pos,
+                color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: if end_fade > 0.5 { 0.0 } else { 1.0 } },
+            },
+        ];
+        let (p0, p1) = if horizontal {
+            (
+                D2D_POINT_2F { x: rect.x, y: rect.y },
+                D2D_POINT_2F { x: rect.x + rect.w, y: rect.y },
+            )
+        } else {
+            (
+                D2D_POINT_2F { x: rect.x, y: rect.y },
+                D2D_POINT_2F { x: rect.x, y: rect.y + rect.h },
+            )
+        };
+        let mask_brush: Option<ID2D1Brush> = unsafe {
+            self.rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP)
+                .ok()
+                .and_then(|col| {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: p0,
+                        endPoint: p1,
+                    };
+                    self.rt.CreateLinearGradientBrush(&props, None, &col).ok()
+                })
+                .map(Into::into)
+        };
+        let Some(brush) = mask_brush else {
+            return self.with_clip(rect, draw);
+        };
+        let mut params = D2D1_LAYER_PARAMETERS {
+            contentBounds: to_d2d_rect(rect),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(Some(brush)),
+            ..Default::default()
+        };
+        unsafe {
+            self.rt.PushLayer(&params, None);
+        }
+        let result = self.with_clip(rect, draw);
+        unsafe {
+            self.rt.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+        }
         result
     }
 
