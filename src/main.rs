@@ -13,7 +13,7 @@ use crate::config::{AppConfig, LyricsLayout, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
 use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId, FEEDBACK_LIMIT};
 use crate::sys::fullscreen::{
-    is_cursor_in_top_trigger, is_fullscreen_app_active, primary_monitor_rect,
+    is_cursor_in_top_trigger, is_fullscreen_app_active, list_monitors, resolve_target_monitor,
 };
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::read_power_status;
@@ -340,8 +340,11 @@ unsafe extern "system" fn wnd_proc(
             state.anim_h = init_ch;
             state.spring_w.set(init_cw);
             state.spring_h.set(init_ch);
-            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-            let dpi_scale = dpi / 96.0;
+            let (target_hmon, mon, dpi_scale) =
+                resolve_target_monitor(state.config.preferred_monitor.as_deref());
+            state.monitors = list_monitors();
+            let monitor_slot = state.preferred_monitor_slot();
+            state.monitor_pill.set(monitor_slot, monitor_slot + 1.0);
 
             let (init_w, init_h) = GlassRenderer::surface_size(dpi_scale);
             let Ok(mut renderer) = GlassRenderer::new(hwnd, init_w, init_h) else {
@@ -360,8 +363,7 @@ unsafe extern "system" fn wnd_proc(
                     .into();
             let _ = RegisterDragDrop(hwnd, &drop_target);
 
-            let mon = primary_monitor_rect();
-            state.fullscreen_active = is_fullscreen_app_active(hwnd);
+            state.fullscreen_active = is_fullscreen_app_active(hwnd, target_hmon);
             let mut window_visible = true;
             if state.should_hide() {
                 state.hide_progress = 1.0;
@@ -901,11 +903,12 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
-                        let mon = primary_monitor_rect();
+                        let (target_hmon, mon, dpi_scale) =
+                            resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
                         rt.monitor_rect = mon;
-                        let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
-                        rt.dpi_scale = dpi / 96.0;
-                        rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd);
+                        rt.dpi_scale = dpi_scale;
+                        rt.state.monitors = list_monitors();
+                        rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
                         rt.renderer.invalidate_surface();
                         rt.render_retry_after = None;
                         rt.state.dirty = true;
@@ -1391,9 +1394,12 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(rt) = borrow.as_mut() {
-                    let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
-                    rt.dpi_scale = dpi / 96.0;
-                    rt.monitor_rect = primary_monitor_rect();
+                    let (target_hmon, mon, dpi_scale) =
+                        resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
+                    rt.dpi_scale = dpi_scale;
+                    rt.monitor_rect = mon;
+                    rt.state.monitors = list_monitors();
+                    rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
                     rt.renderer.invalidate_surface();
                     rt.render_retry_after = None;
                     rt.state.dirty = true;
@@ -1651,10 +1657,10 @@ fn maybe_check_feedback_replies(rt: &mut Runtime, force: bool) {
 }
 
 unsafe fn tick_monitor(rt: &mut Runtime) {
-    let mon = primary_monitor_rect();
+    let (target_hmon, mon, dpi_scale) =
+        resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
     rt.monitor_rect = mon;
-    let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
-    rt.dpi_scale = dpi / 96.0;
+    rt.dpi_scale = dpi_scale;
 
     if rt.state.settings_open && rt.state.settings_section == SettingsSection::Feedback {
         let rem = feedback::cooldown_remaining(rt.state.feedback_cooldown_until, Instant::now());
@@ -1673,7 +1679,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     maybe_check_feedback_replies(rt, false);
 
     // 1. Update fullscreen state
-    let fs = is_fullscreen_app_active(rt.hwnd);
+    let fs = is_fullscreen_app_active(rt.hwnd, target_hmon);
     if fs != rt.state.fullscreen_active {
         rt.state.fullscreen_active = fs;
         rt.state.dirty = true;
@@ -2107,6 +2113,28 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.save();
             sync_global_hotkey(rt.hwnd, &mut rt.state);
             rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::SetPreferredMonitor(idx) => {
+            rt.state.monitors = list_monitors();
+            rt.state.config.preferred_monitor = if idx == 0 {
+                None
+            } else {
+                rt.state
+                    .monitors
+                    .get(idx - 1)
+                    .map(|m| m.device_name.clone())
+            };
+            rt.state.config.save();
+            let (target_hmon, mon, dpi_scale) =
+                resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
+            rt.monitor_rect = mon;
+            rt.dpi_scale = dpi_scale;
+            rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
+            rt.renderer.invalidate_surface();
+            rt.render_retry_after = None;
+            rt.state.dirty = true;
+            sync_window_visibility(rt);
             ensure_anim_timer(rt);
         }
         HitAction::SetPosture(posture) => {

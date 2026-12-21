@@ -433,7 +433,11 @@ impl SettingsView<'_> {
         let vis_h = 212.0;
         let startup_h = 158.0;
         let hk_h = 84.0;
-        let total_h = vis_h + GAP + startup_h + GAP + hk_h;
+        let mon_rows = 1 + state.monitors.len();
+        let mon_row_h = 40.0;
+        let mon_stride = 45.0;
+        let mon_h = 40.0 + (mon_rows as f32) * mon_stride;
+        let total_h = vis_h + GAP + startup_h + GAP + hk_h + GAP + mon_h;
 
         state.behavior_max_scroll = (total_h - page.h).max(0.0);
         state.behavior_scroll_target = state
@@ -572,6 +576,104 @@ impl SettingsView<'_> {
                     TextAlign::Center,
                 )?;
             }
+
+            let mon_card = RectF::new(page.x, hk_card.y + hk_card.h + GAP, page.w, mon_h);
+            self.panel(mon_card)?;
+            self.label(
+                "Preferred monitor",
+                RectF::new(x, mon_card.y + 8.0, 160.0, 22.0),
+            )?;
+            let pref_unplugged = state
+                .config
+                .preferred_monitor
+                .as_deref()
+                .is_some_and(|pref| {
+                    !state
+                        .monitors
+                        .iter()
+                        .any(|m| m.device_name.eq_ignore_ascii_case(pref))
+                });
+            if pref_unplugged {
+                r.draw_text(
+                    "Saved display unplugged · using Primary",
+                    &r.font_small,
+                    RectF::new(x + 150.0, mon_card.y + 8.0, w - 150.0, 22.0),
+                    t.danger,
+                    TextAlign::RightCenter,
+                )?;
+            } else {
+                let count_note = if state.monitors.len() <= 1 {
+                    "1 display detected"
+                } else {
+                    "Choose where Kaze appears"
+                };
+                self.detail(
+                    count_note,
+                    RectF::new(x + 150.0, mon_card.y + 8.0, w - 150.0, 22.0),
+                )?;
+            }
+
+            let mon_first = RectF::new(x + 3.0, mon_card.y + 34.0, w - 6.0, mon_row_h);
+            let field_h = (mon_rows as f32) * mon_stride - (mon_stride - mon_row_h) + 6.0;
+            let field = RectF::new(
+                mon_first.x - 3.0,
+                mon_first.y - 3.0,
+                mon_first.w + 6.0,
+                field_h,
+            );
+            r.draw_sunken_field(field, 11.0, t)?;
+
+            let selected_idx = state.preferred_monitor_slot().round() as usize;
+            let pill_rect = selection_rect(
+                mon_first,
+                (0.0, mon_stride),
+                mon_rows,
+                state.monitor_pill.span(),
+            );
+            let mon_pos = state.monitor_pill.center_slot() - 0.5;
+            for i in 0..mon_rows {
+                let row = mon_first.offset(0.0, i as f32 * mon_stride);
+                let action = HitAction::SetPreferredMonitor(i);
+                state.hit_regions.push(HitRegion { rect: row, action });
+                let hover = state.hover_t(action).max(state.press_t(action));
+                if i != selected_idx && hover > 0.01 {
+                    let mut fill = t.nav_pill_hover;
+                    fill.a *= hover;
+                    r.draw_rounded_card(row, 8.0, fill, None)?;
+                }
+            }
+            r.draw_selection_pill_with_indicator(pill_rect, t, SelectionIndicator::Right)?;
+
+            for i in 0..mon_rows {
+                let row = mon_first.offset(0.0, i as f32 * mon_stride);
+                let proximity = (1.0 - (mon_pos - i as f32).abs()).clamp(0.0, 1.0);
+                let text_col = lerp_color(t.text_secondary, t.text_primary, proximity);
+                let (title, detail) = if i == 0 {
+                    (
+                        "Primary display".to_string(),
+                        "Follows your Windows primary monitor.".to_string(),
+                    )
+                } else {
+                    let m = &state.monitors[i - 1];
+                    let detail = if m.is_primary {
+                        "Pinned to this monitor (currently Primary)."
+                    } else {
+                        "Pinned to this monitor."
+                    };
+                    (m.label.clone(), detail.to_string())
+                };
+                r.draw_text(
+                    &title,
+                    &r.font_label,
+                    RectF::new(row.x + 12.0, row.y + 2.0, row.w - 24.0, 19.0),
+                    text_col,
+                    TextAlign::LeftCenter,
+                )?;
+                self.detail(
+                    &detail,
+                    RectF::new(row.x + 12.0, row.y + 20.0, row.w - 24.0, 17.0),
+                )?;
+            }
             Ok(())
         })();
 
@@ -588,6 +690,7 @@ impl SettingsView<'_> {
                         | HitAction::ToggleLyricsEnabled
                         | HitAction::ToggleTimerSound
                         | HitAction::SetToggleHotkey(_)
+                        | HitAction::SetPreferredMonitor(_)
                 )
         });
         res

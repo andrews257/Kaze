@@ -2,6 +2,7 @@ use crate::config::{
     AppConfig, AppearanceMode, LyricsLayout, Posture, RgbColor, ToggleHotkey, VisibilityMode,
 };
 use crate::sys::clipboard::ClipboardFilter;
+use crate::sys::fullscreen::{resolve_monitor_index, MonitorEntry};
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::{PowerAction, PowerStatusInfo};
 use crate::sys::spectrum::AudioSpectrum;
@@ -432,6 +433,7 @@ pub enum HitAction {
     Collapse,
     SetVisibility(VisibilityMode),
     SetToggleHotkey(ToggleHotkey),
+    SetPreferredMonitor(usize),
     SetPosture(Posture),
     SetAppearanceMode(AppearanceMode),
     ToggleLaunchOnStartup,
@@ -593,6 +595,8 @@ pub struct AppState {
     pub update_status: UpdateStatus,
     pub update_confirm_open: bool,
     pub hotkey_error: Option<String>,
+    pub monitors: Vec<MonitorEntry>,
+    pub monitor_pill: StretchyPill,
     pub toast: Option<UiToast>,
     pub last_notice_id: u64,
 
@@ -843,6 +847,8 @@ impl AppState {
             update_status: UpdateStatus::Idle,
             update_confirm_open: false,
             hotkey_error: None,
+            monitors: Vec::new(),
+            monitor_pill: StretchyPill::new(0.0, 1.0),
             toast: None,
             last_notice_id: 0,
             live: LiveSnapshot::default(),
@@ -1596,6 +1602,16 @@ impl AppState {
         self.update_confirm_open = false;
     }
 
+    pub fn preferred_monitor_slot(&self) -> f32 {
+        match self.config.preferred_monitor.as_deref() {
+            None => 0.0,
+            Some(pref) => resolve_monitor_index(&self.monitors, Some(pref))
+                .filter(|&idx| self.monitors[idx].device_name.eq_ignore_ascii_case(pref))
+                .map(|idx| (idx + 1) as f32)
+                .unwrap_or(0.0),
+        }
+    }
+
     pub fn panel_view(&self) -> PanelView {
         if self.settings_open {
             PanelView::Settings(self.settings_section)
@@ -1860,6 +1876,14 @@ impl AppState {
             section_slot + 1.0,
             SETTINGS_SELECTION_EPSILON,
         );
+        let monitor_slot = self.preferred_monitor_slot();
+        let monitor_pill_moving = self.settings_open
+            && self.settings_section == SettingsSection::Behavior
+            && self.monitor_pill.is_moving(
+                monitor_slot,
+                monitor_slot + 1.0,
+                SETTINGS_SELECTION_EPSILON,
+            );
         let toggle_moving = self.toggle_anim.iter().any(|(&k, &v)| {
             let target = if *self.toggle_targets.get(&k).unwrap_or(&false) {
                 1.0
@@ -1959,6 +1983,7 @@ impl AppState {
             || self.spring_power_confirm.is_moving(target_power, 0.004)
             || pill_moving
             || settings_section_moving
+            || monitor_pill_moving
             || settings_choice_moving
             || toggle_moving
             || frost_moving
@@ -2230,6 +2255,24 @@ impl AppState {
             } else {
                 pill.set(target, target + 1.0);
             }
+        }
+        let monitor_slot = self.preferred_monitor_slot();
+        if self.settings_open
+            && self.settings_section == SettingsSection::Behavior
+            && self.monitor_pill.is_moving(
+                monitor_slot,
+                monitor_slot + 1.0,
+                SETTINGS_SELECTION_EPSILON,
+            )
+        {
+            any_moved |= self.monitor_pill.step(
+                monitor_slot,
+                monitor_slot + 1.0,
+                dt,
+                SETTINGS_SELECTION_EPSILON,
+            );
+        } else {
+            self.monitor_pill.set(monitor_slot, monitor_slot + 1.0);
         }
         let k_toggle = 1.0 - (-16.0 * dt).exp();
         for (&k, v) in self.toggle_anim.iter_mut() {

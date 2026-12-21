@@ -1,9 +1,10 @@
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -11,6 +12,149 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
     IsZoomed,
 };
+
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+/// Metadata for a connected Windows display monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorEntry {
+    pub device_name: String,
+    pub label: String,
+    pub rect: RECT,
+    pub is_primary: bool,
+}
+
+#[derive(Clone)]
+struct RawMonitor {
+    hmon: HMONITOR,
+    device_name: String,
+    rect: RECT,
+    is_primary: bool,
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let list = &mut *(data.0 as *mut Vec<RawMonitor>);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, (&mut info.monitorInfo as *mut MONITORINFO).cast()).as_bool() {
+        let len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..len]);
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+        list.push(RawMonitor {
+            hmon,
+            device_name,
+            rect: info.monitorInfo.rcMonitor,
+            is_primary,
+        });
+    }
+    BOOL(1)
+}
+
+fn enumerate_raw_monitors() -> Vec<RawMonitor> {
+    let mut raw: Vec<RawMonitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_monitor_proc),
+            LPARAM((&mut raw as *mut Vec<RawMonitor>) as isize),
+        );
+    }
+    raw.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.rect.left.cmp(&b.rect.left))
+            .then_with(|| a.rect.top.cmp(&b.rect.top))
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+    raw
+}
+
+/// Lists connected monitors ordered with Primary first, then left-to-right.
+pub fn list_monitors() -> Vec<MonitorEntry> {
+    enumerate_raw_monitors()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let w = m.rect.right - m.rect.left;
+            let h = m.rect.bottom - m.rect.top;
+            let label = if m.is_primary {
+                format!("Display {} (Primary · {}×{})", idx + 1, w, h)
+            } else {
+                format!("Display {} ({}×{})", idx + 1, w, h)
+            };
+            MonitorEntry {
+                device_name: m.device_name,
+                label,
+                rect: m.rect,
+                is_primary: m.is_primary,
+            }
+        })
+        .collect()
+}
+
+/// Resolves the index of the preferred monitor by device name, falling back to Primary.
+pub fn resolve_monitor_index(monitors: &[MonitorEntry], preferred: Option<&str>) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(idx) = monitors
+            .iter()
+            .position(|m| m.device_name.eq_ignore_ascii_case(pref))
+        {
+            return Some(idx);
+        }
+    }
+    monitors.iter().position(|m| m.is_primary).or(Some(0))
+}
+
+/// Resolves the target monitor handle, bounds (`rcMonitor`), and effective DPI scale.
+/// Falls back to the primary monitor if `preferred` is `None` or unplugged.
+pub fn resolve_target_monitor(preferred: Option<&str>) -> (HMONITOR, RECT, f32) {
+    let raw = enumerate_raw_monitors();
+    let entries: Vec<MonitorEntry> = raw
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| MonitorEntry {
+            device_name: m.device_name.clone(),
+            label: format!("Display {}", idx + 1),
+            rect: m.rect,
+            is_primary: m.is_primary,
+        })
+        .collect();
+    if let Some(idx) = resolve_monitor_index(&entries, preferred) {
+        let m = &raw[idx];
+        let dpi_scale = monitor_dpi_scale(m.hmon);
+        return (m.hmon, m.rect, dpi_scale);
+    }
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let rect = primary_monitor_rect();
+        (hmon, rect, monitor_dpi_scale(hmon))
+    }
+}
+
+fn monitor_dpi_scale(hmon: HMONITOR) -> f32 {
+    unsafe {
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() {
+            (dpi_x.max(96) as f32) / 96.0
+        } else {
+            1.0
+        }
+    }
+}
 
 /// Returns the primary monitor bounds (rcMonitor).
 pub fn primary_monitor_rect() -> RECT {
@@ -33,9 +177,9 @@ pub fn primary_monitor_rect() -> RECT {
     }
 }
 
-/// Detects whether a fullscreen or maximized application is active on screen.
+/// Detects whether a fullscreen or maximized application is active on `target_hmon`.
 /// Desktop/home screen and floating/snapped windows return false.
-pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
+pub fn is_fullscreen_app_active(self_hwnd: HWND, target_hmon: HMONITOR) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_BUSY
@@ -73,8 +217,10 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             }
         }
 
-        let primary_hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if hmon != target_hmon {
+            return false;
+        }
 
         let mut win_rect = RECT::default();
         if GetWindowRect(fg, &mut win_rect).is_err() {
@@ -106,25 +252,15 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
             && ext_rect.right >= mr.right - 2
             && ext_rect.bottom >= mr.bottom - 2;
 
-        if covers_monitor {
+        if covers_monitor || IsZoomed(fg).as_bool() {
             return true;
         }
 
-        // Also treat maximized / work-area-filling windows on Kaze's monitor as obscured.
-        if hmon == primary_hmon {
-            if IsZoomed(fg).as_bool() {
-                return true;
-            }
-            let covers_work_area = ext_rect.left <= wr.left + 4
-                && ext_rect.top <= wr.top + 4
-                && ext_rect.right >= wr.right - 4
-                && ext_rect.bottom >= wr.bottom - 4;
-            if covers_work_area {
-                return true;
-            }
-        }
-
-        false
+        let covers_work_area = ext_rect.left <= wr.left + 4
+            && ext_rect.top <= wr.top + 4
+            && ext_rect.right >= wr.right - 4
+            && ext_rect.bottom >= wr.bottom - 4;
+        covers_work_area
     }
 }
 
@@ -161,5 +297,53 @@ pub fn is_cursor_in_top_trigger(
                 && pt.y as f32 >= top
                 && pt.y as f32 <= top + (6.0 * dpi_scale).max(4.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_monitor_index, MonitorEntry};
+    use windows::Win32::Foundation::RECT;
+
+    fn entry(device_name: &str, left: i32, is_primary: bool) -> MonitorEntry {
+        MonitorEntry {
+            device_name: device_name.to_string(),
+            label: device_name.to_string(),
+            rect: RECT {
+                left,
+                top: 0,
+                right: left + 1920,
+                bottom: 1080,
+            },
+            is_primary,
+        }
+    }
+
+    #[test]
+    fn resolve_monitor_index_matches_preferred_and_falls_back_to_primary() {
+        let monitors = vec![
+            entry(r"\\.\DISPLAY2", -1920, false),
+            entry(r"\\.\DISPLAY1", 0, true),
+        ];
+        // None -> primary
+        assert_eq!(resolve_monitor_index(&monitors, None), Some(1));
+        // Empty string -> primary
+        assert_eq!(resolve_monitor_index(&monitors, Some("  ")), Some(1));
+        // Exact & case-insensitive match
+        assert_eq!(
+            resolve_monitor_index(&monitors, Some(r"\\.\DISPLAY2")),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_monitor_index(&monitors, Some(r"\\.\display2")),
+            Some(0)
+        );
+        // Unplugged monitor -> fallback to primary
+        assert_eq!(
+            resolve_monitor_index(&monitors, Some(r"\\.\DISPLAY9")),
+            Some(1)
+        );
+        // Empty list -> None
+        assert_eq!(resolve_monitor_index(&[], Some(r"\\.\DISPLAY1")), None);
     }
 }

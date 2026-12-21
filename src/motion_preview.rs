@@ -1,5 +1,6 @@
 //! Opt-in desktop smoke test. Uses the real renderer without startup registration,
 //! a profile, media control, or an audio session.
+use crate::sys::fullscreen::primary_monitor_rect;
 use super::*;
 use crate::sys::{lyrics::LyricLine, media::DecodedThumb};
 

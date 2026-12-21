@@ -217,6 +217,8 @@ pub struct AppConfig {
     pub lyrics_layout: LyricsLayout,
     /// Global shortcut to expand or collapse Kaze from anywhere.
     pub toggle_hotkey: ToggleHotkey,
+    /// Optional Win32 display device name (e.g. `\\.\DISPLAY2`) to pin Kaze to; `None` uses the primary monitor.
+    pub preferred_monitor: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -242,6 +244,7 @@ impl Default for AppConfig {
             timer_sound_enabled: true,
             lyrics_layout: LyricsLayout::Stacked,
             toggle_hotkey: ToggleHotkey::CtrlShiftSpace,
+            preferred_monitor: None,
         }
     }
 }
@@ -338,6 +341,7 @@ mod tests {
         assert!(partial.auto_update_checks, "auto update checks must default on");
         assert!(partial.timer_sound_enabled, "timer sound must default on");
         assert_eq!(partial.toggle_hotkey, super::ToggleHotkey::CtrlShiftSpace);
+        assert!(partial.preferred_monitor.is_none());
         assert!(super::ToggleHotkey::CtrlShiftSpace.registration().is_some());
         assert!(super::ToggleHotkey::Off.registration().is_none());
         assert!(partial.accent_from_wallpaper);
