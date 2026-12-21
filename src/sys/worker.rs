@@ -76,6 +76,55 @@ pub enum PickerFeedbackStatus {
 }
 
 #[derive(Debug, Clone)]
+pub struct UiNotice {
+    pub id: u64,
+    pub message: String,
+    pub is_error: bool,
+}
+
+static NOTICE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn publish_notice(
+    snapshot: &Arc<Mutex<LiveSnapshot>>,
+    hwnd_raw: isize,
+    message: impl Into<String>,
+    is_error: bool,
+) {
+    let notice = UiNotice {
+        id: NOTICE_SEQ.fetch_add(1, Ordering::Relaxed),
+        message: message.into(),
+        is_error,
+    };
+    if let Ok(mut guard) = snapshot.lock() {
+        guard.notice = Some(notice);
+    }
+    unsafe {
+        let target = HWND(hwnd_raw as *mut _);
+        let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn command_forces_refresh(cmd: &SystemCommand) -> bool {
+    !matches!(
+        cmd,
+        SystemCommand::MediaWake
+            | SystemCommand::SetVolume(_)
+            | SystemCommand::SetMicVolume(_)
+            | SystemCommand::SetBrightness(_)
+    )
+}
+
+fn spawn_radio_task(name: &'static str, f: impl FnOnce() + Send + 'static) {
+    let _ = thread::Builder::new().name(name.into()).spawn(move || unsafe {
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        f();
+        if initialized {
+            CoUninitialize();
+        }
+    });
+}
+
+#[derive(Debug, Clone)]
 pub struct PickerFeedback {
     pub target: String,
     pub message: String,
@@ -166,6 +215,7 @@ pub enum SystemCommand {
     PickShelfFiles,
     RefreshNow,
     MediaWake,
+    RadioStateUpdated { is_wifi: bool, on: bool },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,6 +236,7 @@ pub struct LiveSnapshot {
     pub bt_devices: Arc<Vec<BluetoothDeviceItem>>,
     pub picker_scanning: bool,
     pub picker_feedback: Option<PickerFeedback>,
+    pub notice: Option<UiNotice>,
 }
 
 pub struct SystemWorker {
@@ -222,7 +273,7 @@ impl SystemWorker {
         let hwnd_raw = hwnd.0 as isize;
 
         thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
 
             let wake_tx = cmd_tx_for_thread.clone();
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -252,6 +303,10 @@ impl SystemWorker {
             let weather_slot: WeatherSlot = Arc::new(Mutex::new(None));
             let weather_inflight = Arc::new(AtomicBool::new(false));
             let weather_gen = Arc::new(AtomicU64::new(1));
+            let wifi_scan_gen = Arc::new(AtomicU64::new(0));
+            let bt_scan_gen = Arc::new(AtomicU64::new(0));
+            let wifi_op_busy = Arc::new(AtomicBool::new(false));
+            let bt_op_busy = Arc::new(AtomicBool::new(false));
             let lyrics_slot: LyricsSlot = Arc::new(Mutex::new(None));
             let lyrics_gen = Arc::new(AtomicU64::new(0));
             let mut lyrics_cache: HashMap<String, LyricsCacheEntry> = HashMap::new();
@@ -343,12 +398,7 @@ impl SystemWorker {
                     Ok(cmd) => {
                         if matches!(cmd, SystemCommand::MediaWake) {
                             media_wake = true;
-                        } else if !matches!(
-                            cmd,
-                            SystemCommand::SetVolume(_)
-                                | SystemCommand::SetMicVolume(_)
-                                | SystemCommand::SetBrightness(_)
-                        ) {
+                        } else if command_forces_refresh(&cmd) {
                             force_refresh = true;
                         }
                         Self::handle_cmd(
@@ -371,6 +421,10 @@ impl SystemWorker {
                             &weather_slot,
                             &weather_inflight,
                             &weather_gen,
+                            &wifi_scan_gen,
+                            &bt_scan_gen,
+                            &wifi_op_busy,
+                            &bt_op_busy,
                             &mut last_weather_fetch,
                             &mut last_manual_weather_refresh,
                             &snap_clone,
@@ -379,7 +433,7 @@ impl SystemWorker {
                         while let Ok(extra) = rx.try_recv() {
                             if matches!(extra, SystemCommand::MediaWake) {
                                 media_wake = true;
-                            } else {
+                            } else if command_forces_refresh(&extra) {
                                 force_refresh = true;
                             }
                             Self::handle_cmd(
@@ -402,6 +456,10 @@ impl SystemWorker {
                                 &weather_slot,
                                 &weather_inflight,
                                 &weather_gen,
+                                &wifi_scan_gen,
+                                &bt_scan_gen,
+                                &wifi_op_busy,
+                                &bt_op_busy,
                                 &mut last_weather_fetch,
                                 &mut last_manual_weather_refresh,
                                 &snap_clone,
@@ -837,7 +895,9 @@ impl SystemWorker {
             }
 
             set_keep_awake(false);
-            CoUninitialize();
+            if com_initialized {
+                CoUninitialize();
+            }
         });
 
         Self {
@@ -872,6 +932,10 @@ impl SystemWorker {
         weather_slot: &WeatherSlot,
         weather_inflight: &Arc<AtomicBool>,
         weather_gen: &Arc<AtomicU64>,
+        wifi_scan_gen: &Arc<AtomicU64>,
+        bt_scan_gen: &Arc<AtomicU64>,
+        wifi_op_busy: &Arc<AtomicBool>,
+        bt_op_busy: &Arc<AtomicBool>,
         last_weather_fetch: &mut Instant,
         last_manual_weather_refresh: &mut Option<Instant>,
         snap: &Arc<Mutex<LiveSnapshot>>,
@@ -895,6 +959,8 @@ impl SystemWorker {
                     if let Ok(mut g) = snap.lock() {
                         g.audio.muted = m;
                     }
+                } else {
+                    publish_notice(snap, hwnd_raw, "Could not change audio mute state.", true);
                 }
             }
             SystemCommand::SetMicVolume(v) => {
@@ -911,6 +977,8 @@ impl SystemWorker {
                     if let Ok(mut g) = snap.lock() {
                         g.audio.mic_muted = m;
                     }
+                } else {
+                    publish_notice(snap, hwnd_raw, "Could not change microphone mute state.", true);
                 }
             }
             SystemCommand::RefreshAudioDevices => {
@@ -919,10 +987,14 @@ impl SystemWorker {
                 }
             }
             SystemCommand::SetDefaultAudioOutput(id) => {
-                let _ = set_default_audio_device(&id);
+                if !set_default_audio_device(&id) {
+                    publish_notice(snap, hwnd_raw, "Could not switch audio output device.", true);
+                }
             }
             SystemCommand::SetDefaultAudioInput(id) => {
-                let _ = set_default_audio_device(&id);
+                if !set_default_audio_device(&id) {
+                    publish_notice(snap, hwnd_raw, "Could not switch microphone input device.", true);
+                }
             }
             SystemCommand::OpenSoundSettings => unsafe {
                 let _ = ShellExecuteW(
@@ -935,28 +1007,80 @@ impl SystemWorker {
                 );
             },
             SystemCommand::ToggleWifi => {
-                if let Some(on) = toggle_radio(RadioKind::WiFi) {
-                    controls.wifi_on = Some(on);
-                    if let Ok(mut g) = snap.lock() {
-                        g.wifi_networks = Arc::new(if on {
-                            scan_wifi_networks(true)
-                        } else {
-                            Vec::new()
-                        });
-                    }
+                if wifi_op_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
                 }
+                let busy = Arc::clone(wifi_op_busy);
+                let scan_gen = Arc::clone(wifi_scan_gen);
+                let snap_c = Arc::clone(snap);
+                let tx_c = self_tx.clone();
+                spawn_radio_task("kaze-wifi", move || {
+                    match toggle_radio(RadioKind::WiFi) {
+                        Ok(on) => {
+                            let gen = scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            let nets = if on {
+                                scan_wifi_networks(true)
+                            } else {
+                                Vec::new()
+                            };
+                            if let Ok(mut g) = snap_c.lock() {
+                                g.controls.wifi_on = Some(on);
+                                if scan_gen.load(Ordering::SeqCst) == gen {
+                                    g.wifi_networks = Arc::new(nets);
+                                }
+                            }
+                            let _ = tx_c.send(SystemCommand::RadioStateUpdated {
+                                is_wifi: true,
+                                on,
+                            });
+                        }
+                        Err(err) => {
+                            publish_notice(&snap_c, hwnd_raw, err, true);
+                        }
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                });
             }
             SystemCommand::ToggleBluetooth => {
-                if let Some(on) = toggle_radio(RadioKind::Bluetooth) {
-                    controls.bluetooth_on = Some(on);
-                    if let Ok(mut g) = snap.lock() {
-                        g.bt_devices = Arc::new(if on {
-                            scan_bluetooth_devices(false)
-                        } else {
-                            Vec::new()
-                        });
-                    }
+                if bt_op_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
                 }
+                let busy = Arc::clone(bt_op_busy);
+                let scan_gen = Arc::clone(bt_scan_gen);
+                let snap_c = Arc::clone(snap);
+                let tx_c = self_tx.clone();
+                spawn_radio_task("kaze-bt", move || {
+                    match toggle_radio(RadioKind::Bluetooth) {
+                        Ok(on) => {
+                            let gen = scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            let devs = if on {
+                                scan_bluetooth_devices(false)
+                            } else {
+                                Vec::new()
+                            };
+                            if let Ok(mut g) = snap_c.lock() {
+                                g.controls.bluetooth_on = Some(on);
+                                if scan_gen.load(Ordering::SeqCst) == gen {
+                                    g.bt_devices = Arc::new(devs);
+                                }
+                            }
+                            let _ = tx_c.send(SystemCommand::RadioStateUpdated {
+                                is_wifi: false,
+                                on,
+                            });
+                        }
+                        Err(err) => {
+                            publish_notice(&snap_c, hwnd_raw, err, true);
+                        }
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                });
             }
             SystemCommand::ToggleNightLight => {
                 controls.night_light_on = toggle_night_light();
@@ -974,15 +1098,22 @@ impl SystemWorker {
                 controls.brightness = Some(b.min(100));
             }
             SystemCommand::ScanWifi(rescan) => {
-                let nets = scan_wifi_networks(rescan);
-                if let Ok(mut g) = snap.lock() {
-                    g.wifi_networks = Arc::new(nets);
-                    g.picker_scanning = false;
-                }
-                let target = HWND(hwnd_raw as *mut _);
-                unsafe {
-                    let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
-                }
+                let gen = wifi_scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let scan_gen = Arc::clone(wifi_scan_gen);
+                let snap_c = Arc::clone(snap);
+                spawn_radio_task("kaze-wifi", move || {
+                    let nets = scan_wifi_networks(rescan);
+                    if scan_gen.load(Ordering::SeqCst) == gen {
+                        if let Ok(mut g) = snap_c.lock() {
+                            g.wifi_networks = Arc::new(nets);
+                            g.picker_scanning = false;
+                        }
+                        let target = HWND(hwnd_raw as *mut _);
+                        unsafe {
+                            let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
             }
             SystemCommand::ConnectWifi {
                 ssid,
@@ -993,169 +1124,252 @@ impl SystemWorker {
                 password,
             } => {
                 let target_key = format!("wifi:{ssid}");
-                publish_picker_feedback(
-                    snap,
-                    hwnd_raw,
-                    PickerFeedback {
-                        target: target_key.clone(),
-                        message: format!("Connecting to {ssid}..."),
-                        status: PickerFeedbackStatus::Working,
-                        allow_settings_fallback: false,
-                    },
-                );
-                let result = connect_wifi_network(
-                    &ssid,
-                    &profile,
-                    has_profile,
-                    auth_algorithm,
-                    cipher_algorithm,
-                    password.as_str(),
-                );
-                let nets = scan_wifi_networks(false);
-                if let Ok(mut g) = snap.lock() {
-                    g.wifi_networks = Arc::new(nets);
-                    g.picker_scanning = false;
+                if wifi_op_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    publish_picker_feedback(
+                        snap,
+                        hwnd_raw,
+                        PickerFeedback {
+                            target: target_key,
+                            message: "Another Wi-Fi operation is already running.".to_string(),
+                            status: PickerFeedbackStatus::Error,
+                            allow_settings_fallback: false,
+                        },
+                    );
+                    return;
                 }
-                let feedback = match result {
-                    Ok(()) => PickerFeedback {
-                        target: target_key,
-                        message: format!("Connected to {ssid}."),
-                        status: PickerFeedbackStatus::Success,
-                        allow_settings_fallback: false,
-                    },
-                    Err(error) => PickerFeedback {
-                        target: target_key,
-                        message: error,
-                        status: PickerFeedbackStatus::Error,
-                        allow_settings_fallback: true,
-                    },
-                };
-                publish_picker_feedback(snap, hwnd_raw, feedback);
+                let busy = Arc::clone(wifi_op_busy);
+                let scan_gen = Arc::clone(wifi_scan_gen);
+                let snap_c = Arc::clone(snap);
+                spawn_radio_task("kaze-wifi", move || {
+                    publish_picker_feedback(
+                        &snap_c,
+                        hwnd_raw,
+                        PickerFeedback {
+                            target: target_key.clone(),
+                            message: format!("Connecting to {ssid}..."),
+                            status: PickerFeedbackStatus::Working,
+                            allow_settings_fallback: false,
+                        },
+                    );
+                    let result = connect_wifi_network(
+                        &ssid,
+                        &profile,
+                        has_profile,
+                        auth_algorithm,
+                        cipher_algorithm,
+                        password.as_str(),
+                    );
+                    let gen = scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let nets = scan_wifi_networks(false);
+                    if let Ok(mut g) = snap_c.lock() {
+                        if scan_gen.load(Ordering::SeqCst) == gen {
+                            g.wifi_networks = Arc::new(nets);
+                        }
+                        g.picker_scanning = false;
+                    }
+                    let feedback = match result {
+                        Ok(()) => PickerFeedback {
+                            target: target_key,
+                            message: format!("Connected to {ssid}."),
+                            status: PickerFeedbackStatus::Success,
+                            allow_settings_fallback: false,
+                        },
+                        Err(error) => PickerFeedback {
+                            target: target_key,
+                            message: error,
+                            status: PickerFeedbackStatus::Error,
+                            allow_settings_fallback: true,
+                        },
+                    };
+                    publish_picker_feedback(&snap_c, hwnd_raw, feedback);
+                    busy.store(false, Ordering::SeqCst);
+                });
             }
             SystemCommand::ScanBluetooth(inquiry) => {
-                let devs = scan_bluetooth_devices(inquiry);
-                if let Ok(mut g) = snap.lock() {
-                    g.bt_devices = Arc::new(devs);
-                    g.picker_scanning = false;
-                }
-                let target = HWND(hwnd_raw as *mut _);
-                unsafe {
-                    let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
-                }
+                let gen = bt_scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let scan_gen = Arc::clone(bt_scan_gen);
+                let snap_c = Arc::clone(snap);
+                spawn_radio_task("kaze-bt", move || {
+                    let devs = scan_bluetooth_devices(inquiry);
+                    if scan_gen.load(Ordering::SeqCst) == gen {
+                        if let Ok(mut g) = snap_c.lock() {
+                            g.bt_devices = Arc::new(devs);
+                            g.picker_scanning = false;
+                        }
+                        let target = HWND(hwnd_raw as *mut _);
+                        unsafe {
+                            let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
             }
             SystemCommand::PairBluetoothDevice { address } => {
                 let target_key = format!("bluetooth:{address:016X}");
-                publish_picker_feedback(
-                    snap,
-                    hwnd_raw,
-                    PickerFeedback {
-                        target: target_key.clone(),
-                        message: "Pairing device...".to_string(),
-                        status: PickerFeedbackStatus::Working,
-                        allow_settings_fallback: false,
-                    },
-                );
-                let mut result = pair_bluetooth_device(address);
-                if result.is_ok() {
-                    let deadline = Instant::now() + Duration::from_secs(8);
-                    loop {
-                        let devices = scan_bluetooth_devices(false);
-                        if devices
-                            .iter()
-                            .any(|device| device.address == address && device.paired)
-                        {
-                            break;
+                if bt_op_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    publish_picker_feedback(
+                        snap,
+                        hwnd_raw,
+                        PickerFeedback {
+                            target: target_key,
+                            message: "Another Bluetooth operation is already running.".to_string(),
+                            status: PickerFeedbackStatus::Error,
+                            allow_settings_fallback: false,
+                        },
+                    );
+                    return;
+                }
+                let busy = Arc::clone(bt_op_busy);
+                let scan_gen = Arc::clone(bt_scan_gen);
+                let snap_c = Arc::clone(snap);
+                spawn_radio_task("kaze-bt", move || {
+                    publish_picker_feedback(
+                        &snap_c,
+                        hwnd_raw,
+                        PickerFeedback {
+                            target: target_key.clone(),
+                            message: "Pairing device...".to_string(),
+                            status: PickerFeedbackStatus::Working,
+                            allow_settings_fallback: false,
+                        },
+                    );
+                    let mut result = pair_bluetooth_device(address);
+                    if result.is_ok() {
+                        let deadline = Instant::now() + Duration::from_secs(8);
+                        loop {
+                            let devices = scan_bluetooth_devices(false);
+                            if devices
+                                .iter()
+                                .any(|device| device.address == address && device.paired)
+                            {
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                result = Err(
+                                    "Windows completed pairing but has not reported the device yet."
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(300));
                         }
-                        if Instant::now() >= deadline {
-                            result = Err(
-                                "Windows completed pairing but has not reported the device yet."
-                                    .to_string(),
-                            );
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(300));
                     }
-                }
-                let devs = scan_bluetooth_devices(false);
-                if let Ok(mut g) = snap.lock() {
-                    g.bt_devices = Arc::new(devs);
-                }
-                let feedback = match result {
-                    Ok(()) => PickerFeedback {
-                        target: target_key,
-                        message: "Device paired. You can connect now.".to_string(),
-                        status: PickerFeedbackStatus::Success,
-                        allow_settings_fallback: false,
-                    },
-                    Err(error) => PickerFeedback {
-                        target: target_key,
-                        message: error,
-                        status: PickerFeedbackStatus::Error,
-                        allow_settings_fallback: true,
-                    },
-                };
-                publish_picker_feedback(snap, hwnd_raw, feedback);
+                    let gen = scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let devs = scan_bluetooth_devices(false);
+                    if let Ok(mut g) = snap_c.lock() {
+                        if scan_gen.load(Ordering::SeqCst) == gen {
+                            g.bt_devices = Arc::new(devs);
+                        }
+                    }
+                    let feedback = match result {
+                        Ok(()) => PickerFeedback {
+                            target: target_key,
+                            message: "Device paired. You can connect now.".to_string(),
+                            status: PickerFeedbackStatus::Success,
+                            allow_settings_fallback: false,
+                        },
+                        Err(error) => PickerFeedback {
+                            target: target_key,
+                            message: error,
+                            status: PickerFeedbackStatus::Error,
+                            allow_settings_fallback: true,
+                        },
+                    };
+                    publish_picker_feedback(&snap_c, hwnd_raw, feedback);
+                    busy.store(false, Ordering::SeqCst);
+                });
             }
             SystemCommand::ToggleBluetoothDevice { address, connected } => {
                 let target_key = format!("bluetooth:{address:016X}");
-                let action_label = if connected {
-                    "Disconnecting"
-                } else {
-                    "Connecting"
-                };
-                publish_picker_feedback(
-                    snap,
-                    hwnd_raw,
-                    PickerFeedback {
-                        target: target_key.clone(),
-                        message: format!("{action_label} device..."),
-                        status: PickerFeedbackStatus::Working,
-                        allow_settings_fallback: false,
-                    },
-                );
-                let mut result = toggle_bluetooth_device(address, connected);
-                let expected_connected = !connected;
-                let deadline = Instant::now() + Duration::from_secs(8);
-                let mut devs = scan_bluetooth_devices(false);
-                if result.is_ok() {
-                    loop {
-                        if devs.iter().any(|device| {
-                            device.address == address && device.connected == expected_connected
-                        }) {
-                            break;
+                if bt_op_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    publish_picker_feedback(
+                        snap,
+                        hwnd_raw,
+                        PickerFeedback {
+                            target: target_key,
+                            message: "Another Bluetooth operation is already running.".to_string(),
+                            status: PickerFeedbackStatus::Error,
+                            allow_settings_fallback: false,
+                        },
+                    );
+                    return;
+                }
+                let busy = Arc::clone(bt_op_busy);
+                let scan_gen = Arc::clone(bt_scan_gen);
+                let snap_c = Arc::clone(snap);
+                spawn_radio_task("kaze-bt", move || {
+                    let action_label = if connected {
+                        "Disconnecting"
+                    } else {
+                        "Connecting"
+                    };
+                    publish_picker_feedback(
+                        &snap_c,
+                        hwnd_raw,
+                        PickerFeedback {
+                            target: target_key.clone(),
+                            message: format!("{action_label} device..."),
+                            status: PickerFeedbackStatus::Working,
+                            allow_settings_fallback: false,
+                        },
+                    );
+                    let mut result = toggle_bluetooth_device(address, connected);
+                    let expected_connected = !connected;
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    let mut devs = scan_bluetooth_devices(false);
+                    if result.is_ok() {
+                        loop {
+                            if devs.iter().any(|device| {
+                                device.address == address && device.connected == expected_connected
+                            }) {
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                result =
+                                    Err("Windows did not confirm the connection change.".into());
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(300));
+                            devs = scan_bluetooth_devices(false);
                         }
-                        if Instant::now() >= deadline {
-                            result = Err("Windows did not confirm the connection change.".into());
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(300));
-                        devs = scan_bluetooth_devices(false);
                     }
-                }
-                if let Ok(mut g) = snap.lock() {
-                    g.bt_devices = Arc::new(devs);
-                }
-                let feedback = match result {
-                    Ok(()) if expected_connected => PickerFeedback {
-                        target: target_key,
-                        message: "Device connected.".to_string(),
-                        status: PickerFeedbackStatus::Success,
-                        allow_settings_fallback: false,
-                    },
-                    Ok(()) => PickerFeedback {
-                        target: target_key,
-                        message: "Device disconnected.".to_string(),
-                        status: PickerFeedbackStatus::Success,
-                        allow_settings_fallback: false,
-                    },
-                    Err(error) => PickerFeedback {
-                        target: target_key,
-                        message: error,
-                        status: PickerFeedbackStatus::Error,
-                        allow_settings_fallback: true,
-                    },
-                };
-                publish_picker_feedback(snap, hwnd_raw, feedback);
+                    let gen = scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Ok(mut g) = snap_c.lock() {
+                        if scan_gen.load(Ordering::SeqCst) == gen {
+                            g.bt_devices = Arc::new(devs);
+                        }
+                    }
+                    let feedback = match result {
+                        Ok(()) if expected_connected => PickerFeedback {
+                            target: target_key,
+                            message: "Device connected.".to_string(),
+                            status: PickerFeedbackStatus::Success,
+                            allow_settings_fallback: false,
+                        },
+                        Ok(()) => PickerFeedback {
+                            target: target_key,
+                            message: "Device disconnected.".to_string(),
+                            status: PickerFeedbackStatus::Success,
+                            allow_settings_fallback: false,
+                        },
+                        Err(error) => PickerFeedback {
+                            target: target_key,
+                            message: error,
+                            status: PickerFeedbackStatus::Error,
+                            allow_settings_fallback: true,
+                        },
+                    };
+                    publish_picker_feedback(&snap_c, hwnd_raw, feedback);
+                    busy.store(false, Ordering::SeqCst);
+                });
             }
             SystemCommand::OpenWifiSettings => unsafe {
                 let _ = ShellExecuteW(
@@ -1419,6 +1633,13 @@ impl SystemWorker {
                     }
                 });
             }
+            SystemCommand::RadioStateUpdated { is_wifi, on } => {
+                if is_wifi {
+                    controls.wifi_on = Some(on);
+                } else {
+                    controls.bluetooth_on = Some(on);
+                }
+            }
             SystemCommand::RefreshNow | SystemCommand::MediaWake => {}
         }
     }
@@ -1542,10 +1763,23 @@ fn lyrics_cache_key(title: &str, artist: &str, album: &str, duration_secs: f64) 
 
 #[cfg(test)]
 mod tests {
-    use super::{LyricsCacheEntry, insert_lyrics_cache, lyrics_cache_key};
+    use super::{
+        LyricsCacheEntry, SystemCommand, command_forces_refresh, insert_lyrics_cache,
+        lyrics_cache_key,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn slider_and_media_wake_commands_do_not_force_slow_refresh() {
+        assert!(!command_forces_refresh(&SystemCommand::MediaWake));
+        assert!(!command_forces_refresh(&SystemCommand::SetVolume(0.5)));
+        assert!(!command_forces_refresh(&SystemCommand::SetMicVolume(0.5)));
+        assert!(!command_forces_refresh(&SystemCommand::SetBrightness(50)));
+        assert!(command_forces_refresh(&SystemCommand::ToggleMute));
+        assert!(command_forces_refresh(&SystemCommand::RefreshNow));
+    }
 
     #[test]
     fn lyrics_cache_key_separates_duration_and_album() {

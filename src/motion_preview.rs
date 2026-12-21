@@ -218,6 +218,51 @@ pub(super) fn run() {
                 times.last().unwrap()
             );
         }
+        // Verify Floating Pill geometry and backdrop alignment for both appearances.
+        state.config.posture = crate::config::Posture::FloatingPill;
+        for (mode, label) in [
+            (crate::config::AppearanceMode::LiquidGlass, "floating-glass"),
+            (crate::config::AppearanceMode::OledBlack, "floating-oled"),
+        ] {
+            state.config.appearance_mode = mode;
+            state.appearance_oled_anim = if mode == crate::config::AppearanceMode::OledBlack {
+                1.0
+            } else {
+                0.0
+            };
+            let mut times = Vec::with_capacity(12);
+            for _ in 0..12 {
+                let start = Instant::now();
+                state.last_tick = start - Duration::from_secs_f32(1.0 / 60.0);
+                state.step_animations();
+                renderer
+                    .render_and_present(hwnd, &mut state, monitor, scale)
+                    .unwrap();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                let (x, y, w, h) = GlassRenderer::target_screen_bounds(&state, monitor, scale);
+                assert_eq!(
+                    y,
+                    monitor.top + (crate::theme::metrics::FLOATING_TOP_GAP * scale).round() as i32
+                );
+                let glass = renderer.backdrop_window();
+                let visible = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(glass);
+                assert_eq!(visible.as_bool(), mode == crate::config::AppearanceMode::LiquidGlass);
+                if visible.as_bool() {
+                    let mut rect = RECT::default();
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowRect(glass, &mut rect)
+                        .unwrap();
+                    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (x, y, x + w, y + h));
+                }
+                let _ = DwmFlush();
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{label} CPU+present ms median {:.3} p95 {:.3} max {:.3}",
+                times[times.len() / 2],
+                times[times.len() * 95 / 100],
+                times.last().unwrap()
+            );
+        }
         drop(renderer);
         let _ = DestroyWindow(hwnd);
         OleUninitialize();

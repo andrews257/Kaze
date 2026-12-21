@@ -3101,4 +3101,80 @@ mod tests {
         assert_eq!(first, "love");
         assert_eq!(second, "LOVE");
     }
+
+    #[test]
+    fn surface_and_bounds_stay_centered_across_resolutions_dpis_and_postures() {
+        use crate::config::{AppearanceMode, Posture};
+        use crate::render::GlassRenderer;
+        use crate::state::AppState;
+        use crate::theme::metrics;
+        use windows::Win32::Foundation::RECT;
+        let resolutions = [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ];
+        let scales = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+        let postures = [Posture::Notch, Posture::FloatingPill];
+        let appearances = [AppearanceMode::LiquidGlass, AppearanceMode::OledBlack];
+        let sizes = [
+            (metrics::COMPACT_WIDTH, metrics::COMPACT_HEIGHT),
+            (640.0 * metrics::COMPACT_MEDIA_HOVER_SCALE, metrics::COMPACT_MEDIA_HEIGHT * metrics::COMPACT_MEDIA_HOVER_SCALE),
+            metrics::SPLIT_SIZE,
+            metrics::SETTINGS_SIZE,
+        ];
+
+        for (mw, mh) in resolutions {
+            let monitor = RECT {
+                left: 0,
+                top: 0,
+                right: mw,
+                bottom: mh,
+            };
+            for scale in scales {
+                let (surf_w, surf_h) = GlassRenderer::surface_size(scale);
+                assert_eq!(surf_w % 2, 0, "surface width must stay even at {scale}");
+                for posture in postures {
+                    for appearance in appearances {
+                        let mut st = AppState::new(crate::config::AppConfig {
+                            posture,
+                            appearance_mode: appearance,
+                            ..Default::default()
+                        });
+                        for (aw, ah) in sizes {
+                            st.anim_w = aw;
+                            st.anim_h = ah;
+                            for hide in [0.0f32, 0.5, 1.0] {
+                                st.hide_progress = hide;
+                                let (x, y, w, h) =
+                                    GlassRenderer::target_screen_bounds(&st, monitor, scale);
+                                assert!(
+                                    w <= surf_w as i32 && h <= surf_h as i32,
+                                    "shell ({w}x{h}) exceeded surface ({surf_w}x{surf_h}) for ({aw},{ah}) at {scale}x {posture:?}"
+                                );
+                                let mon_cx = (monitor.left + monitor.right) / 2;
+                                assert_eq!(x + w / 2, mon_cx, "horizontal centering mismatch");
+                                if hide == 0.0 && posture == Posture::FloatingPill {
+                                    assert_eq!(
+                                        y,
+                                        monitor.top + (metrics::FLOATING_TOP_GAP * scale).round() as i32
+                                    );
+                                }
+                                if hide == 0.0 && posture == Posture::Notch {
+                                    assert_eq!(
+                                        y,
+                                        monitor.top - (metrics::NOTCH_TOP_BLEED * scale).round() as i32
+                                    );
+                                }
+                                if hide == 1.0 {
+                                    assert!(y + h <= monitor.top, "fully hidden shell must sit above monitor top");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

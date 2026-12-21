@@ -7,11 +7,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+    ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
 
@@ -23,6 +23,10 @@ pub const CMD_VIS_AUTOHIDE: u32 = 1005;
 pub const CMD_TOGGLE_STARTUP: u32 = 1006;
 pub const CMD_QUIT: u32 = 1099;
 
+pub fn taskbar_created_message() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
+
 pub struct TrayIcon {
     hwnd: HWND,
     hicon: HICON,
@@ -32,6 +36,18 @@ pub struct TrayIcon {
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
         let hicon = load_embedded_tray_icon().unwrap_or_else(create_kaze_tray_icon);
+        let nid = Self::build_nid(hwnd, hicon);
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        Self { hwnd, hicon, added }
+    }
+
+    /// Re-registers the tray icon after Explorer restarts and broadcasts `TaskbarCreated`.
+    pub fn re_add(&mut self) {
+        let nid = Self::build_nid(self.hwnd, self.hicon);
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+    }
+
+    fn build_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -45,9 +61,7 @@ impl TrayIcon {
         let tip: Vec<u16> = "Kaze — Glass Control Hub".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-        Self { hwnd, hicon, added }
+        nid
     }
 
     /// Displays the tray context menu for `hwnd` without holding any borrow on app state,

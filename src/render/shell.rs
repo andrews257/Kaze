@@ -791,7 +791,65 @@ pub fn draw_expanded_shell(
         Ok(())
     })();
     renderer.pop_clip();
+    if result.is_ok() {
+        draw_toast_overlay(renderer, state, tokens, body)?;
+    }
     result
+}
+
+fn draw_toast_overlay(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    let Some(toast) = state.active_toast() else {
+        return Ok(());
+    };
+    let text_w = renderer.measure_text_width(&toast.message, &renderer.font_small);
+    let max_w = (body.w - 48.0).max(160.0);
+    let pill_w = (text_w + 38.0).clamp(140.0, max_w);
+    let pill_h = 28.0;
+    let pill = RectF::new(
+        body.x + (body.w - pill_w) * 0.5,
+        body.y + body.h - pill_h - 10.0,
+        pill_w,
+        pill_h,
+    );
+    let rim = if toast.is_error {
+        tokens.danger
+    } else {
+        tokens.accent_stroke
+    };
+    let bg_top = if tokens.oled_t > 0.5 {
+        rgba(18, 18, 22, 0.96)
+    } else {
+        rgba(22, 26, 36, 0.94)
+    };
+    let bg_bot = if tokens.oled_t > 0.5 {
+        rgba(10, 10, 14, 0.98)
+    } else {
+        rgba(12, 15, 22, 0.96)
+    };
+    renderer.draw_glass_card(pill, 14.0, bg_top, bg_bot, rim, tokens.card_rim_bottom)?;
+    let dot_color = if toast.is_error {
+        tokens.danger
+    } else {
+        tokens.accent
+    };
+    renderer.draw_rounded_card(
+        RectF::new(pill.x + 12.0, pill.y + (pill.h - 6.0) * 0.5, 6.0, 6.0),
+        3.0,
+        dot_color,
+        None,
+    )?;
+    renderer.draw_text(
+        &toast.message,
+        &renderer.font_small,
+        RectF::new(pill.x + 24.0, pill.y, pill.w - 34.0, pill.h),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )
 }
 
 pub(super) fn content_rect(body: RectF) -> RectF {

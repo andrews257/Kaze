@@ -3,7 +3,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{DeviceInformationPairing, DevicePairingResultStatus};
-use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
     BluetoothFindNextDevice, BluetoothFindRadioClose, BluetoothSetServiceState, BLUETOOTH_ADDRESS,
@@ -223,27 +223,53 @@ fn read_radios() -> (Option<bool>, Option<bool>) {
     (wifi, bt)
 }
 
-pub fn toggle_radio(kind: RadioKind) -> Option<bool> {
-    let _ = Radio::RequestAccessAsync().and_then(|op| op.get());
-    let list = Radio::GetRadiosAsync().ok()?.get().ok()?;
-    let count = list.Size().ok()?;
+pub fn toggle_radio(kind: RadioKind) -> Result<bool, String> {
+    let label = if kind == RadioKind::WiFi {
+        "Wi-Fi"
+    } else {
+        "Bluetooth"
+    };
+    if let Ok(op) = Radio::RequestAccessAsync() {
+        if let Ok(access) = op.get() {
+            if access != RadioAccessStatus::Allowed {
+                return Err(format!(
+                    "Windows denied access to toggle {label}."
+                ));
+            }
+        }
+    }
+    let list = Radio::GetRadiosAsync()
+        .and_then(|op| op.get())
+        .map_err(|_| format!("Could not access {label} radio."))?;
+    let count = list
+        .Size()
+        .map_err(|_| format!("Could not enumerate {label} radios."))?;
     for i in 0..count {
         if let Ok(r) = list.GetAt(i) {
             if r.Kind().ok() == Some(kind) {
-                let current = r.State().ok()? == RadioState::On;
+                let current = r
+                    .State()
+                    .map_err(|_| format!("Could not read {label} state."))?
+                    == RadioState::On;
                 let next_state = if current {
                     RadioState::Off
                 } else {
                     RadioState::On
                 };
-                if let Ok(op) = r.SetStateAsync(next_state) {
-                    let _ = op.get();
+                let status = r
+                    .SetStateAsync(next_state)
+                    .and_then(|op| op.get())
+                    .map_err(|_| format!("Could not toggle {label}."))?;
+                if status != RadioAccessStatus::Allowed {
+                    return Err(format!(
+                        "Windows denied permission to toggle {label}."
+                    ));
                 }
-                return Some(!current);
+                return Ok(!current);
             }
         }
     }
-    None
+    Err(format!("No {label} radio found on this PC."))
 }
 
 pub fn scan_wifi_networks(trigger_rescan: bool) -> Vec<WifiNetwork> {

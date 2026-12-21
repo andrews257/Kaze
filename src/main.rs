@@ -24,8 +24,8 @@ use crate::sys::shelf::{
 use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::startup::sync_startup_registration;
 use crate::sys::tray::{
-    TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
-    CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
+    taskbar_created_message, TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND,
+    CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
 use crate::sys::feedback::{self, FeedbackStatus, WM_FEEDBACK_RESULT};
 use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
@@ -149,6 +149,7 @@ struct Runtime {
     state: AppState,
     renderer: GlassRenderer,
     tray: Option<TrayIcon>,
+    taskbar_created_msg: u32,
     worker: SystemWorker,
     updater: UpdateService,
     dpi_scale: f32,
@@ -327,6 +328,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(-1);
             };
             let tray = Some(TrayIcon::new(hwnd));
+            let taskbar_created_msg = taskbar_created_message();
             let worker = SystemWorker::start(hwnd, init_weather, init_clip);
             let updater = UpdateService::start(hwnd);
             let _ = AddClipboardFormatListener(hwnd);
@@ -358,6 +360,7 @@ unsafe extern "system" fn wnd_proc(
                     state,
                     renderer,
                     tray,
+                    taskbar_created_msg,
                     worker,
                     updater,
                     dpi_scale,
@@ -424,6 +427,12 @@ unsafe extern "system" fn wnd_proc(
                         next.controls.brightness = rt.state.live.controls.brightness;
                     }
                     next.power = read_power_status();
+                    if let Some(notice) = next.notice.clone() {
+                        if notice.id > rt.state.last_notice_id {
+                            rt.state.last_notice_id = notice.id;
+                            rt.state.show_toast(notice.message, notice.is_error);
+                        }
+                    }
                     rt.state.live = next;
                 }
                 let power_banner_triggered = {
@@ -491,6 +500,9 @@ unsafe extern "system" fn wnd_proc(
                         .updater
                         .status()
                         .unwrap_or_else(UpdateStatus::Failed);
+                    if !matches!(rt.state.update_status, UpdateStatus::Available(_)) {
+                        rt.state.update_confirm_open = false;
+                    }
                     rt.state.dirty = true;
                 }
             });
@@ -539,6 +551,7 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut pending_ole_drag: Option<(Vec<String>, Arc<AtomicBool>)> = None;
+            let mut release_capture = false;
 
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
@@ -564,8 +577,10 @@ unsafe extern "system" fn wnd_proc(
                         (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
                     if !lbutton_held {
                         rt.shelf_drag_pending = None;
+                        release_capture = true;
                     } else if (dip_x - sx).hypot(dip_y - sy) > 5.0 {
                         if let Some((paths, _)) = rt.shelf_drag_pending.take() {
+                            release_capture = true;
                             pending_ole_drag =
                                 Some((paths, Arc::clone(&rt.shelf_dragging_out)));
                         }
@@ -583,6 +598,9 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
 
+            if release_capture {
+                let _ = ReleaseCapture();
+            }
             if let Some((paths, flag)) = pending_ole_drag {
                 let _ = start_ole_drag_out(&paths, &flag);
             }
@@ -849,7 +867,7 @@ unsafe extern "system" fn wnd_proc(
                     ensure_anim_timer(rt);
                     handle_hit_action(rt, action, dip_x, dip_y);
                     sync_caret_timer(rt);
-                    need_capture = rt.state.active_drag.is_some();
+                    need_capture = rt.state.active_drag.is_some() || rt.shelf_drag_pending.is_some();
                 } else {
                     if rt.state.weather_info_open {
                         rt.state.weather_info_open = false;
@@ -875,7 +893,9 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                rt.shelf_drag_pending = None;
+                if rt.shelf_drag_pending.take().is_some() {
+                    release_capture = true;
+                }
                 if let Some(drag) = rt.state.active_drag.take() {
                     release_capture = true;
                     match drag {
@@ -1128,6 +1148,9 @@ unsafe extern "system" fn wnd_proc(
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
                     }
+                } else if vk == VK_ESCAPE.0 && rt.state.update_confirm_open {
+                    rt.state.update_confirm_open = false;
+                    rt.state.dirty = true;
                 } else if vk == VK_ESCAPE.0 && rt.state.pending_power.is_some() {
                     rt.state.pending_power = None;
                     rt.state.dirty = true;
@@ -1215,7 +1238,20 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        if rt.taskbar_created_msg != 0 && msg == rt.taskbar_created_msg {
+                            if let Some(tray) = rt.tray.as_mut() {
+                                tray.re_add();
+                            }
+                        }
+                    }
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -1384,8 +1420,8 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         ensure_anim_timer(rt);
     }
 
-    // 1b. Expire temporary lyrics-loading hold or battery event banner, refresh clock & power
-    if rt.state.refresh_lyrics_hold() || rt.state.refresh_battery_banner() {
+    // 1b. Expire temporary lyrics-loading hold, battery event banner, or toast; refresh clock & power
+    if rt.state.refresh_lyrics_hold() || rt.state.refresh_battery_banner() || rt.state.refresh_toast() {
         rt.state.dirty = true;
         ensure_anim_timer(rt);
     }
@@ -1500,10 +1536,11 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.wifi_password.clear();
     rt.state.wifi_password_active = false;
     rt.state.hex_error = false;
-    if rt.state.active_drag.take().is_some() {
+    let had_drag = rt.state.active_drag.take().is_some();
+    let had_shelf_drag = rt.shelf_drag_pending.take().is_some();
+    if had_drag || had_shelf_drag {
         let _ = ReleaseCapture();
     }
-    rt.shelf_drag_pending = None;
     rt.state.shelf_drag_hover = false;
     rt.state.pending_power = None;
     rt.state.peeking = false;
@@ -1640,6 +1677,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::CheckForUpdates => {
+            rt.state.update_confirm_open = false;
             rt.updater.request_check();
             rt.state.update_status = rt
                 .updater
@@ -1648,6 +1686,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
         }
         HitAction::InstallUpdate => {
+            if matches!(rt.state.update_status, UpdateStatus::Available(_)) {
+                rt.state.update_confirm_open = true;
+                rt.state.dirty = true;
+            }
+        }
+        HitAction::ConfirmInstallUpdate => {
+            rt.state.update_confirm_open = false;
             rt.updater.install_from_settings();
             rt.state.update_status = rt
                 .updater
@@ -1655,7 +1700,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 .unwrap_or_else(UpdateStatus::Failed);
             rt.state.dirty = true;
         }
+        HitAction::CancelInstallUpdate => {
+            rt.state.update_confirm_open = false;
+            rt.state.dirty = true;
+        }
         HitAction::DismissUpdate => {
+            rt.state.update_confirm_open = false;
             rt.updater.dismiss_update();
             rt.state.update_status = rt
                 .updater
@@ -2426,6 +2476,9 @@ unsafe fn toggle_launch_on_startup(rt: &mut Runtime) {
     if sync_startup_registration(next) {
         rt.state.config.launch_on_startup = next;
         rt.state.config.save();
+    } else {
+        rt.state
+            .show_toast("Could not update Windows startup setting.", true);
     }
     rt.state.dirty = true;
     ensure_anim_timer(rt);

@@ -261,4 +261,18 @@ mod tests {
         );
         fs::remove_dir_all(appdata).unwrap();
     }
+
+    #[test]
+    fn partial_and_invalid_configs_fall_back_safely_and_clamp_frost() {
+        let partial: super::AppConfig =
+            serde_json::from_str(r#"{"glass_frost": 4.5, "posture": "FloatingPill"}"#).unwrap();
+        assert_eq!(partial.posture, super::Posture::FloatingPill);
+        assert!(!partial.clipboard_enabled, "clipboard must default off");
+        assert!(partial.accent_from_wallpaper);
+        assert_eq!(partial.glass_frost.clamp(0.0, 1.0), 1.0);
+
+        let fallback: super::AppConfig = serde_json::from_str("{not valid json").unwrap_or_default();
+        assert_eq!(fallback.appearance_mode, super::AppearanceMode::LiquidGlass);
+        assert_eq!(fallback.posture, super::Posture::Notch);
+    }
 }

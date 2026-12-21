@@ -287,7 +287,7 @@ pub fn toggle_mute() -> Option<bool> {
             .ok()?;
         let current = ep_vol.GetMute().ok()?.as_bool();
         let next = !current;
-        let _ = ep_vol.SetMute(next, std::ptr::null());
+        ep_vol.SetMute(next, std::ptr::null()).ok()?;
         Some(next)
     }
 }
@@ -319,7 +319,7 @@ pub fn toggle_mic_mute() -> Option<bool> {
             .ok()?;
         let current = ep_vol.GetMute().ok()?.as_bool();
         let next = !current;
-        let _ = ep_vol.SetMute(next, std::ptr::null());
+        ep_vol.SetMute(next, std::ptr::null()).ok()?;
         Some(next)
     }
 }

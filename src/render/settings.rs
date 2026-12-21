@@ -656,11 +656,21 @@ impl SettingsView<'_> {
             UpdateStatus::UpToDate => {
                 ("Kaze is up to date".into(), String::new(), t.text_secondary)
             }
-            UpdateStatus::Available(candidate) => (
-                format!("v{} is available", candidate.version),
-                "Install the update now or come back to it later.".into(),
-                t.text_secondary,
-            ),
+            UpdateStatus::Available(candidate) => {
+                if state.update_confirm_open {
+                    (
+                        format!("Install v{} now?", candidate.version),
+                        "Kaze will download the installer, close, and reopen with the new version.".into(),
+                        t.text_primary,
+                    )
+                } else {
+                    (
+                        format!("v{} is available", candidate.version),
+                        "Install the update now or come back to it later.".into(),
+                        t.text_secondary,
+                    )
+                }
+            }
             UpdateStatus::Installing => (
                 "Installing update…".into(),
                 "Kaze will close when the installer starts.".into(),
@@ -683,10 +693,23 @@ impl SettingsView<'_> {
         )?;
         match state.update_status {
             UpdateStatus::Available(_) => {
-                let install = RectF::new(x, y + 123.0, 100.0, 35.0);
-                let later = RectF::new(x + 110.0, install.y, 78.0, install.h);
-                self.button(state, install, HitAction::InstallUpdate, "Install", true)?;
-                self.button(state, later, HitAction::DismissUpdate, "Later", false)?;
+                if state.update_confirm_open {
+                    let confirm = RectF::new(x, y + 123.0, 128.0, 35.0);
+                    let cancel = RectF::new(x + 138.0, confirm.y, 82.0, confirm.h);
+                    self.button(
+                        state,
+                        confirm,
+                        HitAction::ConfirmInstallUpdate,
+                        "Confirm install",
+                        true,
+                    )?;
+                    self.button(state, cancel, HitAction::CancelInstallUpdate, "Cancel", false)?;
+                } else {
+                    let install = RectF::new(x, y + 123.0, 100.0, 35.0);
+                    let later = RectF::new(x + 110.0, install.y, 78.0, install.h);
+                    self.button(state, install, HitAction::InstallUpdate, "Install", true)?;
+                    self.button(state, later, HitAction::DismissUpdate, "Later", false)?;
+                }
             }
             UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Failed(_) => {
                 let label = if matches!(state.update_status, UpdateStatus::Failed(_)) {

@@ -391,6 +391,13 @@ impl SettingsChoice {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UiToast {
+    pub message: String,
+    pub is_error: bool,
+    pub until: Instant,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitAction {
     ExpandPill,
@@ -402,6 +409,8 @@ pub enum HitAction {
     SendFeedback,
     CheckForUpdates,
     InstallUpdate,
+    ConfirmInstallUpdate,
+    CancelInstallUpdate,
     DismissUpdate,
     Collapse,
     SetVisibility(VisibilityMode),
@@ -544,6 +553,9 @@ pub struct AppState {
     pub feedback_status: crate::sys::feedback::FeedbackStatus,
     settings_choice_pills: [StretchyPill; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
+    pub update_confirm_open: bool,
+    pub toast: Option<UiToast>,
+    pub last_notice_id: u64,
 
     // Live hardware/media state synced from background SystemWorker
     pub live: LiveSnapshot,
@@ -756,6 +768,9 @@ impl AppState {
             feedback_status: Default::default(),
             settings_choice_pills,
             update_status: UpdateStatus::Idle,
+            update_confirm_open: false,
+            toast: None,
+            last_notice_id: 0,
             live: LiveSnapshot::default(),
             controls_view: ControlsSubView::Main,
             active_picker: ControlsSubView::WifiPicker,
@@ -988,6 +1003,34 @@ impl AppState {
             return true;
         }
         false
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some(UiToast {
+            message: message.into(),
+            is_error,
+            until: Instant::now() + Duration::from_secs(4),
+        });
+        self.dirty = true;
+    }
+
+    pub fn refresh_toast(&mut self) -> bool {
+        let expired = self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| Instant::now() >= toast.until);
+        if expired {
+            self.toast = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_toast(&self) -> Option<&UiToast> {
+        self.toast
+            .as_ref()
+            .filter(|toast| Instant::now() < toast.until)
     }
 
     /// Updates compact idle clock string; returns true if the displayed minute changed.
@@ -1382,6 +1425,7 @@ impl AppState {
         self.picker_scroll_anim = 0.0;
         self.wp_carousel_rect = None;
         self.weather_info_open = false;
+        self.update_confirm_open = false;
     }
 
     pub fn panel_view(&self) -> PanelView {
@@ -1416,6 +1460,7 @@ impl AppState {
         self.hex_error = false;
         self.city_input_active = false;
         self.feedback_input_active = false;
+        self.update_confirm_open = false;
         self.dirty = true;
     }
 
@@ -1539,6 +1584,7 @@ impl AppState {
         self.hex_input_active = false;
         self.city_input_active = false;
         self.feedback_input_active = false;
+        self.update_confirm_open = false;
         self.dirty = true;
     }
 
@@ -2679,5 +2725,53 @@ mod tests {
         st.live.media.playing = false;
         st.media_avg_accent = Some(song);
         assert_eq!(st.target_accent_rgb(), song);
+    }
+
+    #[test]
+    fn visibility_matrix_handles_fullscreen_autohide_and_peek() {
+        use crate::config::VisibilityMode;
+        use crate::state::BatteryBannerKind;
+        // Smart mode: visible on desktop, hides on fullscreen unless peeking/expanded/sticky.
+        let mut st = AppState::new(AppConfig {
+            visibility_mode: VisibilityMode::SmartFullscreenHide,
+            ..Default::default()
+        });
+        assert!(!st.should_hide());
+        st.fullscreen_active = true;
+        assert!(st.should_hide());
+        st.peeking = true;
+        assert!(!st.should_hide());
+        st.peeking = false;
+        st.expanded = true;
+        assert!(!st.should_hide());
+        st.expanded = false;
+        st.trigger_battery_banner(BatteryBannerKind::PluggedIn { pct: 80 }, 2000);
+        assert!(!st.should_hide());
+
+        // AlwaysVisible: never hides even over fullscreen.
+        st.battery_banner = None;
+        st.battery_banner_until = None;
+        st.config.visibility_mode = VisibilityMode::AlwaysVisible;
+        assert!(!st.should_hide());
+
+        // AutoHideTopHover: hides even on desktop until peeking/expanded.
+        st.fullscreen_active = false;
+        st.config.visibility_mode = VisibilityMode::AutoHideTopHover;
+        assert!(st.should_hide());
+        st.peeking = true;
+        assert!(!st.should_hide());
+    }
+
+    #[test]
+    fn toast_expires_cleanly() {
+        let mut st = AppState::new(AppConfig::default());
+        st.show_toast("Could not toggle Wi-Fi.", true);
+        assert!(st.active_toast().is_some());
+        assert!(!st.refresh_toast());
+
+        st.toast.as_mut().unwrap().until = Instant::now() - Duration::from_millis(10);
+        assert!(st.active_toast().is_none());
+        assert!(st.refresh_toast());
+        assert!(st.toast.is_none());
     }
 }
