@@ -159,6 +159,12 @@ pub struct AppConfig {
     pub clipboard_enabled: bool,
     /// Whether the user has made/dismissed the first-run clipboard history choice.
     pub clipboard_prompt_dismissed: bool,
+    /// Whether Kaze fetches synced lyrics from LRCLIB while media is playing.
+    pub lyrics_enabled: bool,
+    /// Whether Kaze checks GitHub Releases automatically on startup and every 12 hours.
+    pub auto_update_checks: bool,
+    /// Whether the Focus Timer plays a gentle system chime when a session finishes.
+    pub timer_sound_enabled: bool,
     /// Preferred layout mode for the expanded Lyrics tab.
     pub lyrics_layout: LyricsLayout,
 }
@@ -181,6 +187,9 @@ impl Default for AppConfig {
             weather_lon: None,
             clipboard_enabled: false,
             clipboard_prompt_dismissed: false,
+            lyrics_enabled: true,
+            auto_update_checks: true,
+            timer_sound_enabled: true,
             lyrics_layout: LyricsLayout::Stacked,
         }
     }
@@ -274,6 +283,9 @@ mod tests {
             serde_json::from_str(r#"{"glass_frost": 4.5, "posture": "FloatingPill"}"#).unwrap();
         assert_eq!(partial.posture, super::Posture::FloatingPill);
         assert!(!partial.clipboard_enabled, "clipboard must default off");
+        assert!(partial.lyrics_enabled, "lyrics must default on");
+        assert!(partial.auto_update_checks, "auto update checks must default on");
+        assert!(partial.timer_sound_enabled, "timer sound must default on");
         assert!(partial.accent_from_wallpaper);
         assert_eq!(partial.glass_frost.clamp(0.0, 1.0), 1.0);
 

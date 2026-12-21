@@ -204,6 +204,7 @@ pub enum SystemCommand {
     SetWeatherSource(WeatherSource),
     SearchCities(String),
     SetClipboardEnabled(bool),
+    SetLyricsEnabled(bool),
     RefreshApps,
     LaunchApp(u64),
     RefreshWallpapers,
@@ -265,6 +266,7 @@ impl SystemWorker {
         hwnd: HWND,
         init_weather: WeatherSource,
         init_clipboard_enabled: bool,
+        init_lyrics_enabled: bool,
     ) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveSnapshot::default()));
         let (tx, rx) = mpsc::channel::<SystemCommand>();
@@ -297,6 +299,7 @@ impl SystemWorker {
             let speed_test = SpeedTestHandle::new();
             let mut clip_store = ClipboardStore::load();
             let mut clipboard_enabled = init_clipboard_enabled;
+            let mut lyrics_enabled = init_lyrics_enabled;
             let mut today_store = TodayStore::load();
             let mut weather_source = init_weather;
             let mut apps_catalog = AppsCatalog::new();
@@ -422,6 +425,7 @@ impl SystemWorker {
                             &speed_test,
                             &mut clip_store,
                             &mut clipboard_enabled,
+                            &mut lyrics_enabled,
                             &mut today_store,
                             &mut weather_source,
                             &mut apps_catalog,
@@ -458,6 +462,7 @@ impl SystemWorker {
                                 &speed_test,
                                 &mut clip_store,
                                 &mut clipboard_enabled,
+                                &mut lyrics_enabled,
                                 &mut today_store,
                                 &mut weather_source,
                                 &mut apps_catalog,
@@ -717,8 +722,11 @@ impl SystemWorker {
                         }
                     }
                 }
-                if !media.active {
-                    if !last_lyrics_key.is_empty() || !current_lyrics.lines.is_empty() {
+                if !media.active || !lyrics_enabled {
+                    if !last_lyrics_key.is_empty()
+                        || !current_lyrics.lines.is_empty()
+                        || current_lyrics.loading
+                    {
                         last_lyrics_key.clear();
                         lyrics_fetched = false;
                         lyrics_fetched_with_duration = false;
@@ -935,6 +943,7 @@ impl SystemWorker {
         speed_test: &SpeedTestHandle,
         clip_store: &mut ClipboardStore,
         clipboard_enabled: &mut bool,
+        lyrics_enabled: &mut bool,
         today_store: &mut TodayStore,
         weather_source: &mut WeatherSource,
         apps_catalog: &mut AppsCatalog,
@@ -1433,6 +1442,9 @@ impl SystemWorker {
                     clip_store.sync_sequence();
                 }
                 *clipboard_enabled = enabled;
+            }
+            SystemCommand::SetLyricsEnabled(enabled) => {
+                *lyrics_enabled = enabled;
             }
             SystemCommand::CopyClip(id) => {
                 if clip_store.copy_to_system(id) {

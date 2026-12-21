@@ -33,6 +33,7 @@ const ASSET_HEADERS: &str = "Accept: application/octet-stream\r\n";
 pub struct UpdateCandidate {
     pub version: Version,
     pub asset_name: String,
+    pub prerelease: bool,
     asset_url: String,
     checksum_url: String,
 }
@@ -55,6 +56,7 @@ pub enum UpdateStatus {
 enum UpdaterCommand {
     CheckNow,
     Install(UpdateCandidate),
+    SetAutoChecks(bool),
 }
 
 pub struct UpdateService {
@@ -63,7 +65,7 @@ pub struct UpdateService {
 }
 
 impl UpdateService {
-    pub fn start(hwnd: HWND) -> Self {
+    pub fn start(hwnd: HWND, auto_checks_enabled: bool) -> Self {
         let status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let status_worker = Arc::clone(&status);
         let (command_tx, command_rx) = mpsc::channel();
@@ -71,12 +73,13 @@ impl UpdateService {
 
         thread::spawn(move || {
             let current_version = env!("CARGO_PKG_VERSION").to_string();
+            let mut auto_checks = auto_checks_enabled;
             let mut next_auto_check = Instant::now();
             loop {
                 let now = Instant::now();
-                if now >= next_auto_check {
+                if auto_checks && now >= next_auto_check {
                     cleanup_previous_installer(&current_version);
-                    match check_for_update(&current_version) {
+                    match check_for_update(&current_version, false) {
                         Ok(Some(candidate)) => {
                             set_status_if_not_busy(
                                 &status_worker,
@@ -97,12 +100,24 @@ impl UpdateService {
                     next_auto_check = Instant::now() + UPDATE_INTERVAL;
                 }
 
-                let timeout = next_auto_check.saturating_duration_since(Instant::now());
-                match command_rx.recv_timeout(timeout) {
-                    Ok(UpdaterCommand::CheckNow) => {
+                let command = if auto_checks {
+                    let timeout = next_auto_check.saturating_duration_since(Instant::now());
+                    match command_rx.recv_timeout(timeout) {
+                        Ok(cmd) => cmd,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                } else {
+                    match command_rx.recv() {
+                        Ok(cmd) => cmd,
+                        Err(_) => return,
+                    }
+                };
+                match command {
+                    UpdaterCommand::CheckNow => {
                         set_status(&status_worker, UpdateStatus::Checking);
                         post_update_message(hwnd_raw, WM_UPDATE_STATE);
-                        match check_for_update(&current_version) {
+                        match check_for_update(&current_version, true) {
                             Ok(Some(candidate)) => {
                                 set_status(&status_worker, UpdateStatus::Available(candidate));
                             }
@@ -116,7 +131,7 @@ impl UpdateService {
                         }
                         post_update_message(hwnd_raw, WM_UPDATE_STATE);
                     }
-                    Ok(UpdaterCommand::Install(candidate)) => {
+                    UpdaterCommand::Install(candidate) => {
                         set_status(&status_worker, UpdateStatus::Installing);
                         post_update_message(hwnd_raw, WM_UPDATE_STATE);
                         if let Err((message, corrupted)) =
@@ -136,13 +151,21 @@ impl UpdateService {
                             return;
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    UpdaterCommand::SetAutoChecks(enabled) => {
+                        if enabled && !auto_checks {
+                            next_auto_check = Instant::now() + UPDATE_INTERVAL;
+                        }
+                        auto_checks = enabled;
+                    }
                 }
             }
         });
 
         Self { status, command_tx }
+    }
+
+    pub fn set_auto_checks(&self, enabled: bool) {
+        let _ = self.command_tx.send(UpdaterCommand::SetAutoChecks(enabled));
     }
 
     pub fn request_check(&self) {
@@ -224,7 +247,10 @@ fn post_update_message(hwnd_raw: isize, message: u32) {
     }
 }
 
-fn check_for_update(current_version: &str) -> Result<Option<UpdateCandidate>, String> {
+fn check_for_update(
+    current_version: &str,
+    include_prereleases: bool,
+) -> Result<Option<UpdateCandidate>, String> {
     let current = Version::parse(current_version)
         .map_err(|_| "The installed app version is not valid semantic version data.".to_string())?;
     let mut releases = Vec::new();
@@ -255,10 +281,12 @@ fn check_for_update(current_version: &str) -> Result<Option<UpdateCandidate>, St
             .ok_or_else(|| "The release page counter overflowed.".to_string())?;
     }
 
-    match select_update_candidate(&releases, &current) {
+    match select_update_candidate(&releases, &current, include_prereleases) {
         Some(candidate) => Ok(Some(candidate)),
         None => {
-            if highest_release_version(&releases).is_some_and(|version| version > current) {
+            if highest_release_version(&releases, include_prereleases)
+                .is_some_and(|version| version > current)
+            {
                 Err(
                     "A newer release exists, but its installer or SHA-256 checksum file was not found."
                         .to_string(),
@@ -270,8 +298,12 @@ fn check_for_update(current_version: &str) -> Result<Option<UpdateCandidate>, St
     }
 }
 
-fn select_update_candidate(releases: &[Value], current: &Version) -> Option<UpdateCandidate> {
-    let (version, tag, release) = highest_release(releases)?;
+fn select_update_candidate(
+    releases: &[Value],
+    current: &Version,
+    include_prereleases: bool,
+) -> Option<UpdateCandidate> {
+    let (version, tag, prerelease, release) = highest_release(releases, include_prereleases)?;
     if version <= *current {
         return None;
     }
@@ -286,6 +318,7 @@ fn select_update_candidate(releases: &[Value], current: &Version) -> Option<Upda
     Some(UpdateCandidate {
         version,
         asset_name,
+        prerelease,
         asset_url,
         checksum_url,
     })
@@ -304,8 +337,11 @@ fn find_trusted_asset_url(assets: &[Value], name: &str, prefix: &str) -> Option<
     Some(url)
 }
 
-fn highest_release(releases: &[Value]) -> Option<(Version, String, &Value)> {
-    let mut highest: Option<(Version, String, &Value)> = None;
+fn highest_release(
+    releases: &[Value],
+    include_prereleases: bool,
+) -> Option<(Version, String, bool, &Value)> {
+    let mut highest: Option<(Version, String, bool, &Value)> = None;
     for release in releases {
         if release.get("draft").and_then(Value::as_bool) == Some(true) {
             continue;
@@ -316,18 +352,24 @@ fn highest_release(releases: &[Value]) -> Option<(Version, String, &Value)> {
         let Some(version) = parse_tag_version(tag) else {
             continue;
         };
+        let is_prerelease =
+            release.get("prerelease").and_then(Value::as_bool) == Some(true)
+                || !version.pre.is_empty();
+        if is_prerelease && !include_prereleases {
+            continue;
+        }
         if highest
             .as_ref()
-            .map_or(true, |(current, _, _)| version > *current)
+            .map_or(true, |(current, _, _, _)| version > *current)
         {
-            highest = Some((version, tag.to_string(), release));
+            highest = Some((version, tag.to_string(), is_prerelease, release));
         }
     }
     highest
 }
 
-fn highest_release_version(releases: &[Value]) -> Option<Version> {
-    highest_release(releases).map(|(version, _, _)| version)
+fn highest_release_version(releases: &[Value], include_prereleases: bool) -> Option<Version> {
+    highest_release(releases, include_prereleases).map(|(version, _, _, _)| version)
 }
 
 fn parse_tag_version(tag: &str) -> Option<Version> {
@@ -595,8 +637,14 @@ mod tests {
             release_with_checksum("v0.10.0-beta.2"),
         ];
         let current = Version::parse("0.8.0").unwrap();
-        let candidate = select_update_candidate(&releases, &current).expect("newer update");
+        let candidate = select_update_candidate(&releases, &current, true).expect("newer update");
         assert_eq!(candidate.asset_name, "Kaze-Setup-v0.10.0-beta.2.exe");
+        assert!(candidate.prerelease);
+
+        let stable_only =
+            select_update_candidate(&releases, &current, false).expect("stable update");
+        assert_eq!(stable_only.asset_name, "Kaze-Setup-v0.9.0.exe");
+        assert!(!stable_only.prerelease);
     }
 
     #[test]
@@ -611,8 +659,9 @@ mod tests {
             release_with_checksum("0.2.0"),
         ];
         let current = Version::parse("0.1.0").unwrap();
-        let candidate = select_update_candidate(&releases, &current).expect("newer update");
+        let candidate = select_update_candidate(&releases, &current, true).expect("newer update");
         assert_eq!(candidate.asset_name, "Kaze-Setup-0.2.0.exe");
+        assert!(!candidate.prerelease);
     }
 
     #[test]
@@ -626,7 +675,7 @@ mod tests {
                 "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.2.0/Kaze-Setup-0.2.0.exe"
             }]
         })];
-        assert!(select_update_candidate(&releases, &current).is_none());
+        assert!(select_update_candidate(&releases, &current, true).is_none());
 
         let releases = vec![json!({
             "draft": false,
@@ -636,7 +685,7 @@ mod tests {
                 "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.1.0/Kaze-Setup-v0.2.0.exe"
             }]
         })];
-        assert!(select_update_candidate(&releases, &current).is_none());
+        assert!(select_update_candidate(&releases, &current, true).is_none());
 
         let missing_checksum = vec![json!({
             "draft": false,
@@ -646,7 +695,7 @@ mod tests {
                 "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.2.0/Kaze-Setup-v0.2.0.exe"
             }]
         })];
-        assert!(select_update_candidate(&missing_checksum, &current).is_none());
+        assert!(select_update_candidate(&missing_checksum, &current, true).is_none());
 
         let untrusted_checksum = vec![json!({
             "draft": false,
@@ -662,14 +711,14 @@ mod tests {
                 }
             ]
         })];
-        assert!(select_update_candidate(&untrusted_checksum, &current).is_none());
+        assert!(select_update_candidate(&untrusted_checksum, &current, true).is_none());
     }
 
     #[test]
     fn stable_update_is_newer_than_an_older_prerelease() {
         let releases = vec![release_with_checksum("v0.2.0")];
         let current = Version::parse("0.1.0-beta").unwrap();
-        let candidate = select_update_candidate(&releases, &current).expect("stable update");
+        let candidate = select_update_candidate(&releases, &current, false).expect("stable update");
         assert_eq!(candidate.version, Version::new(0, 2, 0));
     }
 

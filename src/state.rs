@@ -407,6 +407,8 @@ pub enum HitAction {
     SetFeedbackKind(FeedbackKind),
     FocusFeedbackMessage,
     SendFeedback,
+    DismissFeedbackReply,
+    ToggleSaveFeedbackReport(usize),
     CheckForUpdates,
     InstallUpdate,
     ConfirmInstallUpdate,
@@ -428,6 +430,9 @@ pub enum HitAction {
     ClearManualCity,
     OpenWeatherSettings,
     ToggleClipboardEnabled,
+    ToggleLyricsEnabled,
+    ToggleAutoUpdateChecks,
+    ToggleTimerSound,
     EnableClipboardFromPrompt,
     DismissClipboardPrompt,
 
@@ -552,6 +557,16 @@ pub struct AppState {
     pub feedback_message: Vec<u16>,
     pub feedback_input_active: bool,
     pub feedback_status: crate::sys::feedback::FeedbackStatus,
+    pub feedback_cooldown_until: Option<Instant>,
+    pub feedback_last_sent_text: String,
+    pub feedback_store: crate::sys::feedback::FeedbackStore,
+    pub feedback_submit_slot: crate::sys::feedback::SubmitSlot,
+    pub feedback_replies_slot: crate::sys::feedback::RepliesSlot,
+    pub feedback_scroll_target: f32,
+    pub feedback_scroll_anim: f32,
+    pub feedback_max_scroll: f32,
+    pub dev_msg_banner_started: Option<Instant>,
+    pub dev_msg_banner_until: Option<Instant>,
     settings_choice_pills: [StretchyPill; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
     pub update_confirm_open: bool,
@@ -622,6 +637,7 @@ pub struct AppState {
     // Per-control hover, toggle & click-press micro-animations
     pub hover_anim: HashMap<u64, f32>,
     pub toggle_anim: HashMap<u64, f32>,
+    pub toggle_knob_anim: HashMap<u64, StretchyPill>,
     pub toggle_targets: HashMap<u64, bool>,
     pub press_anim: Option<(u64, f32)>,
     pub frost_anim: f32,
@@ -666,6 +682,7 @@ pub struct AppState {
     pub focus_running: bool,
     pub focus_last_tick: Instant,
     pub focus_finished_flash: Option<Instant>,
+    pub focus_completed_sound_pending: bool,
     pub todo_input_active: bool,
     pub weather_info_open: bool,
     pub weather_spin_angle: f32,
@@ -780,6 +797,16 @@ impl AppState {
             feedback_message: Vec::new(),
             feedback_input_active: false,
             feedback_status: Default::default(),
+            feedback_cooldown_until: None,
+            feedback_last_sent_text: String::new(),
+            feedback_store: crate::sys::feedback::FeedbackStore::default(),
+            feedback_submit_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            feedback_replies_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            feedback_scroll_target: 0.0,
+            feedback_scroll_anim: 0.0,
+            feedback_max_scroll: 0.0,
+            dev_msg_banner_started: None,
+            dev_msg_banner_until: None,
             settings_choice_pills,
             update_status: UpdateStatus::Idle,
             update_confirm_open: false,
@@ -838,6 +865,7 @@ impl AppState {
             posture_anim: init_posture,
             hover_anim: HashMap::with_capacity(16),
             toggle_anim: HashMap::with_capacity(16),
+            toggle_knob_anim: HashMap::with_capacity(16),
             toggle_targets: HashMap::with_capacity(16),
             press_anim: None,
             frost_anim: init_frost,
@@ -871,6 +899,7 @@ impl AppState {
             focus_running: false,
             focus_last_tick: Instant::now(),
             focus_finished_flash: None,
+            focus_completed_sound_pending: false,
             todo_input_active: false,
             weather_info_open: false,
             weather_spin_angle: 0.0,
@@ -1002,6 +1031,32 @@ impl AppState {
             && self
                 .battery_banner_until
                 .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn is_dev_msg_banner_active(&self) -> bool {
+        !self.expanded
+            && self
+                .dev_msg_banner_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn trigger_dev_msg_banner(&mut self, duration_ms: u64) {
+        let now = Instant::now();
+        self.dev_msg_banner_started = Some(now);
+        self.dev_msg_banner_until = Some(now + Duration::from_millis(duration_ms));
+        self.dirty = true;
+    }
+
+    pub fn refresh_dev_msg_banner(&mut self) -> bool {
+        let Some(until) = self.dev_msg_banner_until else {
+            return false;
+        };
+        if self.expanded || Instant::now() >= until {
+            self.dev_msg_banner_started = None;
+            self.dev_msg_banner_until = None;
+            return true;
+        }
+        false
     }
 
     pub fn trigger_battery_banner(&mut self, kind: BatteryBannerKind, duration_ms: u64) {
@@ -1337,7 +1392,7 @@ impl AppState {
     }
 
     pub fn compact_target_size(&self) -> (f32, f32) {
-        if self.is_battery_banner_active() {
+        if self.is_battery_banner_active() || self.is_dev_msg_banner_active() {
             return (
                 metrics::COMPACT_BATTERY_BANNER_WIDTH,
                 metrics::COMPACT_BATTERY_BANNER_HEIGHT,
@@ -1508,6 +1563,20 @@ impl AppState {
         *self.toggle_anim.entry(key).or_insert(init)
     }
 
+    /// Returns the animated `(start, end)` normalized edges in `0.0..=1.0` for a stretchy toggle knob.
+    /// At rest, `end - start` is `0.0` (a circular knob at `target`); while sliding, the leading edge
+    /// moves with a stiffer spring than the trailing edge so the knob elongates in the direction of motion.
+    pub fn toggle_knob_stretch(&mut self, action: HitAction, active: bool) -> (f32, f32) {
+        let key = action_key(action);
+        self.toggle_targets.insert(key, active);
+        let init = if active { 1.0 } else { 0.0 };
+        let pill = self
+            .toggle_knob_anim
+            .entry(key)
+            .or_insert_with(|| StretchyPill::new(init, init));
+        (pill.start.value, pill.end.value)
+    }
+
     pub fn has_text_focus(&self) -> bool {
         self.todo_input_active
             || self.clip_search_active
@@ -1576,7 +1645,11 @@ impl AppState {
     }
 
     pub fn should_hide(&self) -> bool {
-        if self.expanded || self.is_lyrics_sticky() || self.is_battery_banner_active() {
+        if self.expanded
+            || self.is_lyrics_sticky()
+            || self.is_battery_banner_active()
+            || self.is_dev_msg_banner_active()
+        {
             return false;
         }
         match self.config.visibility_mode {
@@ -1703,6 +1776,13 @@ impl AppState {
                 0.0
             };
             (v - target).abs() > 0.004
+        }) || self.toggle_knob_anim.iter().any(|(&k, pill)| {
+            let target = if *self.toggle_targets.get(&k).unwrap_or(&false) {
+                1.0
+            } else {
+                0.0
+            };
+            pill.is_moving(target, target, 0.002)
         });
         let frost_moving = (self.frost_anim - self.config.glass_frost.clamp(0.0, 1.0)).abs() > 0.002;
         let controls_visible =
@@ -1797,16 +1877,47 @@ impl AppState {
             || oled_moving
             || posture_moving
             || self.is_battery_banner_active()
+            || self.is_dev_msg_banner_active()
             || self.shelf_drag_hover
             || self.clip_copied_flash.is_some()
             || self.focus_finished_flash.is_some()
             || (self.picker_scroll_anim - self.picker_scroll_target).abs() > 0.25
             || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.25
+            || (self.feedback_scroll_anim - self.feedback_scroll_target).abs() > 0.25
             || (self.todo_scroll_anim - self.todo_scroll_target).abs() > 0.25
             || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.25
             || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.25
             || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
             || weather_loading
+    }
+
+    pub fn load_focus_timer_state(&mut self) {
+        let Some(path) = crate::config::app_data_dir().map(|d| d.join("timer.json")) else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        if let Some((duration, remaining)) = parse_timer_snapshot(&raw) {
+            self.focus_duration_secs = duration;
+            self.focus_remaining_secs = remaining;
+            self.focus_running = false;
+            self.focus_finished_flash = None;
+        }
+    }
+
+    pub fn save_focus_timer_state(&self) {
+        let Some(path) = crate::config::app_data_dir().map(|d| d.join("timer.json")) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = serde_json::json!({
+            "duration_secs": self.focus_duration_secs,
+            "remaining_secs": self.focus_remaining_secs.max(0.0),
+        });
+        let _ = std::fs::write(path, json.to_string());
     }
 
     /// Advances the Focus Timer using wall-clock `Instant` without requiring a 100Hz timer.
@@ -1827,6 +1938,7 @@ impl AppState {
             self.focus_remaining_secs = 0.0;
             self.focus_running = false;
             self.focus_finished_flash = Some(now);
+            self.focus_completed_sound_pending = true;
             self.dirty = true;
             return true;
         }
@@ -1844,7 +1956,8 @@ impl AppState {
 
         let hold_expired = self.refresh_lyrics_hold();
         let banner_expired = self.refresh_battery_banner();
-        let mut any_moved = hold_expired || banner_expired;
+        let dev_banner_expired = self.refresh_dev_msg_banner();
+        let mut any_moved = hold_expired || banner_expired || dev_banner_expired;
         if self.is_battery_banner_active() {
             self.battery_anim_phase = (self.battery_anim_phase + dt * 4.2) % std::f32::consts::TAU;
             any_moved = true;
@@ -2014,6 +2127,18 @@ impl AppState {
                 any_moved = true;
             }
         }
+        for (&k, pill) in self.toggle_knob_anim.iter_mut() {
+            let target = if *self.toggle_targets.get(&k).unwrap_or(&false) {
+                1.0
+            } else {
+                0.0
+            };
+            if pill.is_moving(target, target, 0.002) {
+                any_moved |= pill.step(target, target, dt, 0.002);
+            } else {
+                pill.set(target, target);
+            }
+        }
         let target_frost = self.config.glass_frost.clamp(0.0, 1.0);
         let frost_diff = target_frost - self.frost_anim;
         if frost_diff.abs() <= 0.002 {
@@ -2108,6 +2233,7 @@ impl AppState {
         };
         any_moved |= scroll_step(&mut self.picker_scroll_anim, self.picker_scroll_target);
         any_moved |= scroll_step(&mut self.clip_scroll_anim, self.clip_scroll_target);
+        any_moved |= scroll_step(&mut self.feedback_scroll_anim, self.feedback_scroll_target);
         any_moved |= scroll_step(&mut self.todo_scroll_anim, self.todo_scroll_target);
         any_moved |= scroll_step(&mut self.apps_scroll_anim, self.apps_scroll_target);
         any_moved |= scroll_step(&mut self.wp_scroll_anim, self.wp_scroll_target);
@@ -2880,4 +3006,32 @@ mod tests {
         }
         assert!((st.posture_anim - 1.0).abs() < 0.005, "posture should settle at FloatingPill");
     }
+
+    #[test]
+    fn timer_snapshot_clamps_invalid_values_and_falls_back_safely() {
+        assert_eq!(
+            super::parse_timer_snapshot(r#"{"duration_secs":1500,"remaining_secs":842.5}"#),
+            Some((1500, 842.5))
+        );
+        assert_eq!(
+            super::parse_timer_snapshot(r#"{"duration_secs":99999,"remaining_secs":999999.0}"#),
+            Some((7200, 7200.0))
+        );
+        assert_eq!(
+            super::parse_timer_snapshot(r#"{"duration_secs":10,"remaining_secs":-5.0}"#),
+            Some((60, 0.0))
+        );
+        assert_eq!(super::parse_timer_snapshot("{bad json"), None);
+    }
+}
+
+fn parse_timer_snapshot(raw: &str) -> Option<(u32, f32)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let duration = v.get("duration_secs")?.as_u64()? as u32;
+    let duration = duration.clamp(60, 7200);
+    let remaining = v.get("remaining_secs")?.as_f64()? as f32;
+    if !remaining.is_finite() {
+        return None;
+    }
+    Some((duration, remaining.clamp(0.0, duration as f32)))
 }

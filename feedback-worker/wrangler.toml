@@ -13,3 +13,7 @@ simple = { limit = 4, period = 60 }
 name = "CHANNEL_LIMIT"
 namespace_id = "17342902"
 simple = { limit = 30, period = 60 }
+
+[[kv_namespaces]]
+binding = "FEEDBACK_REPLIES"
+id = "9c974e9f2dfb4707a0ea6fba73749dcb"

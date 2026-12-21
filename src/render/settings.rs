@@ -125,6 +125,10 @@ impl SettingsView<'_> {
                 && matches!(state.update_status, UpdateStatus::Available(_))
             {
                 self.disc(row.x + row.w - 11.0, cy, 3.5, t.text_primary, None)?;
+            } else if section == SettingsSection::Feedback
+                && state.feedback_store.has_unread_reply()
+            {
+                self.disc(row.x + row.w - 11.0, cy, 3.5, t.danger, None)?;
             }
         }
         Ok(())
@@ -424,11 +428,11 @@ impl SettingsView<'_> {
     fn behavior(&self, state: &mut AppState, page: RectF) -> Result<()> {
         let r = self.renderer;
         let t = self.tokens;
-        let visibility = RectF::new(page.x, page.y, page.w, 238.0);
+        let visibility = RectF::new(page.x, page.y, page.w, 212.0);
         self.panel(visibility)?;
         let x = page.x + INSET;
         let w = page.w - 2.0 * INSET;
-        self.label("Visibility", RectF::new(x, page.y + 8.0, w, 23.0))?;
+        self.label("Visibility", RectF::new(x, page.y + 6.0, w, 22.0))?;
         let options = [
             (
                 VisibilityMode::SmartFullscreenHide,
@@ -449,26 +453,26 @@ impl SettingsView<'_> {
         let slots = self.selection_group(
             state,
             SettingsChoice::Visibility,
-            RectF::new(x + 3.0, page.y + 38.0, w - 6.0, 46.0),
-            (0.0, 52.0),
+            RectF::new(x + 3.0, page.y + 34.0, w - 6.0, 44.0),
+            (0.0, 49.0),
             options.map(|(mode, _, _)| HitAction::SetVisibility(mode)),
         )?;
         for (index, ((_, label, detail), row)) in options.into_iter().zip(slots).enumerate() {
             r.draw_text(
                 label,
                 &r.font_label,
-                RectF::new(row.x + 12.0, row.y + 3.0, row.w - 24.0, 20.0),
+                RectF::new(row.x + 12.0, row.y + 2.0, row.w - 24.0, 20.0),
                 self.selection_text(state, SettingsChoice::Visibility, index),
                 TextAlign::LeftCenter,
             )?;
             self.detail(
                 detail,
-                RectF::new(row.x + 12.0, row.y + 22.0, row.w - 24.0, 19.0),
+                RectF::new(row.x + 12.0, row.y + 21.0, row.w - 24.0, 18.0),
             )?;
         }
         self.label(
             "Fullscreen detector",
-            RectF::new(x, page.y + 198.0, 150.0, 26.0),
+            RectF::new(x, page.y + 182.0, 150.0, 24.0),
         )?;
         let detection = if state.fullscreen_active {
             "Fullscreen or maximized app"
@@ -478,22 +482,42 @@ impl SettingsView<'_> {
         r.draw_text(
             detection,
             &r.font_small,
-            RectF::new(x + 155.0, page.y + 198.0, w - 155.0, 26.0),
+            RectF::new(x + 155.0, page.y + 182.0, w - 155.0, 24.0),
             t.text_secondary,
             TextAlign::RightCenter,
         )?;
 
-        let startup = RectF::new(page.x, page.y + visibility.h + GAP, page.w, 80.0);
+        let startup = RectF::new(page.x, page.y + visibility.h + GAP, page.w, 158.0);
         self.panel(startup)?;
-        let row = RectF::new(x, startup.y + 10.0, w, 58.0);
+        let startup_row = RectF::new(x, startup.y + 6.0, w, 46.0);
         let enabled = state.config.launch_on_startup;
         self.toggle(
             state,
-            row,
+            startup_row,
             HitAction::ToggleLaunchOnStartup,
             "Launch on Windows startup",
             Some("Opens Kaze when you sign in."),
             enabled,
+        )?;
+        let lyrics_row = RectF::new(x, startup.y + 56.0, w, 46.0);
+        let lyrics_on = state.config.lyrics_enabled;
+        self.toggle(
+            state,
+            lyrics_row,
+            HitAction::ToggleLyricsEnabled,
+            "Lyric lookups",
+            Some("Fetches synced lyrics from LRCLIB while media plays."),
+            lyrics_on,
+        )?;
+        let timer_sound_row = RectF::new(x, startup.y + 106.0, w, 46.0);
+        let timer_sound_on = state.config.timer_sound_enabled;
+        self.toggle(
+            state,
+            timer_sound_row,
+            HitAction::ToggleTimerSound,
+            "Timer completion sound",
+            Some("Plays a gentle chime when the focus timer ends."),
+            timer_sound_on,
         )
     }
 
@@ -826,7 +850,11 @@ impl SettingsView<'_> {
         let (title, message, color) = match &state.update_status {
             UpdateStatus::Idle => (
                 "Software updates".into(),
-                "Kaze also checks for updates automatically.".into(),
+                if state.config.auto_update_checks {
+                    "Kaze checks for stable updates automatically.".into()
+                } else {
+                    "Automatic checks are off. Check manually whenever you like.".into()
+                },
                 t.text_secondary,
             ),
             UpdateStatus::Checking => (
@@ -840,9 +868,21 @@ impl SettingsView<'_> {
             UpdateStatus::Available(candidate) => {
                 if state.update_confirm_open {
                     (
-                        format!("Install v{} now?", candidate.version),
-                        "Kaze will download the installer, close, and reopen with the new version.".into(),
+                        if candidate.prerelease {
+                            format!("Install pre-release v{} now?", candidate.version)
+                        } else {
+                            format!("Install v{} now?", candidate.version)
+                        },
+                        "Kaze will download the installer, verify its checksum, close, and reopen."
+                            .into(),
                         t.text_primary,
+                    )
+                } else if candidate.prerelease {
+                    (
+                        format!("v{} is available (pre-release)", candidate.version),
+                        "Pre-release build — install it only if you want to try upcoming changes."
+                            .into(),
+                        t.text_secondary,
                     )
                 } else {
                     (
@@ -931,6 +971,18 @@ impl SettingsView<'_> {
             }
             UpdateStatus::Checking | UpdateStatus::Installing => {}
         }
+
+        let auto_panel = RectF::new(page.x, y + 173.0 + GAP, page.w, 78.0);
+        self.panel(auto_panel)?;
+        let auto_on = state.config.auto_update_checks;
+        self.toggle(
+            state,
+            RectF::new(x, auto_panel.y + 10.0, w, 58.0),
+            HitAction::ToggleAutoUpdateChecks,
+            "Automatic update checks",
+            Some("Checks GitHub for stable releases only. Never auto-installs."),
+            auto_on,
+        )?;
         Ok(())
     }
 
@@ -969,78 +1021,246 @@ impl SettingsView<'_> {
     fn feedback(&self, state: &mut AppState, page: RectF) -> Result<()> {
         let r = self.renderer;
         let t = self.tokens;
-        self.panel(page)?;
         let x = page.x + INSET;
         let w = page.w - 2.0 * INSET;
-        self.label("Report type", RectF::new(x, page.y + 9.0, w, 23.0))?;
-        let choice_w = (w - 14.0) / 3.0;
-        let slots = self.selection_group(
-            state,
-            SettingsChoice::FeedbackKind,
-            RectF::new(x + 3.0, page.y + 39.0, choice_w, 32.0),
-            (choice_w + 4.0, 0.0),
-            FeedbackKind::ALL.map(HitAction::SetFeedbackKind),
-        )?;
-        for (index, (kind, slot)) in FeedbackKind::ALL.into_iter().zip(slots).enumerate() {
-            r.draw_text(
-                kind.label(),
-                &r.font_label,
-                slot,
-                self.selection_text(state, SettingsChoice::FeedbackKind, index),
-                TextAlign::Center,
-            )?;
-        }
 
-        let message_y = page.y + 114.0;
-        let footer_y = page.y + page.h - 46.0;
-        self.label("Message", RectF::new(x, page.y + 85.0, w, 23.0))?;
-        r.draw_text(
-            &format!("{} / {FEEDBACK_LIMIT}", state.feedback_message.len()),
-            &r.font_small,
-            RectF::new(x, page.y + 85.0, w, 23.0),
-            t.text_secondary,
-            TextAlign::RightCenter,
-        )?;
-        let field = RectF::new(x, message_y, w, footer_y - message_y - 12.0);
-        let editing = state.feedback_input_active;
-        self.field(state, field, HitAction::FocusFeedbackMessage, editing, false)?;
-        let text = RectF::new(field.x + 10.0, field.y + 9.0, field.w - 20.0, field.h - 18.0);
-        if state.feedback_message.is_empty() && !editing {
-            let hint = match state.feedback_kind {
-                FeedbackKind::Bug => "What happened, and how can we reproduce it?",
-                FeedbackKind::Feedback => "Tell us about your experience with Kaze.",
-                FeedbackKind::Feature => "What would you like Kaze to do?",
-            };
-            r.draw_text_wrapped(hint, &r.font_body, text, t.text_secondary)?;
+        let unread = state.feedback_store.unread_reply_report().cloned();
+        let reports_snapshot = state.feedback_store.reports.clone();
+
+        // Compute total scrollable content height first so scroll clamp is exact.
+        let unread_card_h = if unread.is_some() { 136.0 } else { 0.0 };
+        let form_card_h = 304.0;
+        let history_header_h = 56.0;
+        let history_rows_h: f32 = if reports_snapshot.is_empty() {
+            34.0
         } else {
-            r.draw_multiline_input(
-                &state.feedback_message,
-                text,
-                t.text_primary,
-                editing && state.caret_visible(),
-            )?;
-        }
-
-        if !feedback::configured() {
-            return self.detail("Feedback delivery is not configured in this build.", RectF::new(x, footer_y, w, 32.0));
-        }
-        let status = match state.feedback_status {
-            FeedbackStatus::Idle => "Reports go to the Kaze team’s Discord channel.",
-            FeedbackStatus::Sending => "Sending report…",
-            FeedbackStatus::Sent => "Report sent.",
-            FeedbackStatus::RateLimited => "Too many reports. Try again in a moment.",
-            FeedbackStatus::Failed => "Couldn’t confirm delivery. Your draft is still here.",
+            reports_snapshot
+                .iter()
+                .map(|rep| if rep.reply.is_some() && rep.seen { 92.0 } else { 52.0 })
+                .sum::<f32>()
+                + 8.0 * (reports_snapshot.len().saturating_sub(1) as f32)
         };
-        let button = RectF::new(x + w - 112.0, footer_y, 112.0, 32.0);
-        let has_message = char::decode_utf16(state.feedback_message.iter().copied())
-            .any(|ch| ch.map_or(true, |ch| !ch.is_whitespace()));
-        if has_message && state.feedback_status != FeedbackStatus::Sending {
-            self.button(state, button, HitAction::SendFeedback, "Send report", true)?;
+        let history_card_h = history_header_h + history_rows_h + 14.0;
+        let total_h = (if unread_card_h > 0.0 {
+            unread_card_h + GAP
         } else {
-            r.draw_sunken_field(button, 8.0, t)?;
-            r.draw_text("Send report", &r.font_label, button, t.text_muted, TextAlign::Center)?;
-        }
-        self.detail(status, RectF::new(x, footer_y, w - 124.0, 32.0))
+            0.0
+        }) + form_card_h
+            + GAP
+            + history_card_h;
+
+        state.feedback_max_scroll = (total_h - page.h).max(0.0);
+        state.feedback_scroll_target = state
+            .feedback_scroll_target
+            .clamp(0.0, state.feedback_max_scroll);
+        let scroll = state
+            .feedback_scroll_anim
+            .clamp(0.0, state.feedback_max_scroll);
+
+        r.push_clip(page);
+        let mut cur_y = page.y - scroll;
+
+        let res = (|| -> Result<()> {
+            // 1. Prominent unread Developer reply card at the TOP (only when an unread reply exists).
+            if let Some(report) = &unread {
+                let card = RectF::new(page.x, cur_y, page.w, unread_card_h);
+                self.panel(card)?;
+                self.disc(x + 4.0, card.y + 22.0, 3.5, t.danger, None)?;
+                r.draw_text(
+                    &format!("Message from dev  •  ID {}", report.id),
+                    &r.font_label,
+                    RectF::new(x + 14.0, card.y + 10.0, w - 108.0, 24.0),
+                    t.text_primary,
+                    TextAlign::LeftCenter,
+                )?;
+                let close_btn = RectF::new(x + w - 86.0, card.y + 9.0, 86.0, 26.0);
+                self.button(state, close_btn, HitAction::DismissFeedbackReply, "Got it", true)?;
+                if let Some(reply) = &report.reply {
+                    r.draw_text_wrapped(
+                        reply,
+                        &r.font_body,
+                        RectF::new(x, card.y + 42.0, w, 54.0),
+                        t.text_primary,
+                    )?;
+                }
+                self.detail(
+                    &format!("Your report: {}", report.snippet),
+                    RectF::new(x, card.y + 102.0, w, 22.0),
+                )?;
+                cur_y += unread_card_h + GAP;
+            }
+
+            // 2. Report submission form card.
+            let form_card = RectF::new(page.x, cur_y, page.w, form_card_h);
+            self.panel(form_card)?;
+            self.label("Report type", RectF::new(x, form_card.y + 9.0, w, 23.0))?;
+            let choice_w = (w - 14.0) / 3.0;
+            let slots = self.selection_group(
+                state,
+                SettingsChoice::FeedbackKind,
+                RectF::new(x + 3.0, form_card.y + 39.0, choice_w, 32.0),
+                (choice_w + 4.0, 0.0),
+                FeedbackKind::ALL.map(HitAction::SetFeedbackKind),
+            )?;
+            for (index, (kind, slot)) in FeedbackKind::ALL.into_iter().zip(slots).enumerate() {
+                r.draw_text(
+                    kind.label(),
+                    &r.font_label,
+                    slot,
+                    self.selection_text(state, SettingsChoice::FeedbackKind, index),
+                    TextAlign::Center,
+                )?;
+            }
+
+            let message_y = form_card.y + 114.0;
+            let footer_y = form_card.y + form_card.h - 46.0;
+            self.label("Message", RectF::new(x, form_card.y + 85.0, w, 23.0))?;
+            r.draw_text(
+                &format!("{} / {FEEDBACK_LIMIT}", state.feedback_message.len()),
+                &r.font_small,
+                RectF::new(x, form_card.y + 85.0, w, 23.0),
+                t.text_secondary,
+                TextAlign::RightCenter,
+            )?;
+            let field = RectF::new(x, message_y, w, (footer_y - message_y - 12.0).max(96.0));
+            let editing = state.feedback_input_active;
+            self.field(state, field, HitAction::FocusFeedbackMessage, editing, false)?;
+            let text = RectF::new(field.x + 10.0, field.y + 9.0, field.w - 20.0, field.h - 18.0);
+            if state.feedback_message.is_empty() && !editing {
+                let hint = match state.feedback_kind {
+                    FeedbackKind::Bug => "What happened, and how can we reproduce it?",
+                    FeedbackKind::Feedback => "Tell us about your experience with Kaze.",
+                    FeedbackKind::Feature => "What would you like Kaze to do?",
+                };
+                r.draw_text_wrapped(hint, &r.font_body, text, t.text_secondary)?;
+            } else {
+                r.draw_multiline_input(
+                    &state.feedback_message,
+                    text,
+                    t.text_primary,
+                    editing && state.caret_visible(),
+                )?;
+            }
+
+            if !feedback::configured() {
+                self.detail(
+                    "Feedback delivery is not configured in this build.",
+                    RectF::new(x, footer_y, w, 32.0),
+                )?;
+            } else {
+                let cooldown = feedback::cooldown_remaining(
+                    state.feedback_cooldown_until,
+                    std::time::Instant::now(),
+                );
+                let status = match state.feedback_status {
+                    FeedbackStatus::Idle => "Reports go to the Kaze team’s Discord channel.",
+                    FeedbackStatus::Sending => "Sending report…",
+                    FeedbackStatus::Sent => "Report sent.",
+                    FeedbackStatus::RateLimited => "Too many reports. Try again shortly.",
+                    FeedbackStatus::Failed => "Couldn’t confirm delivery. Your draft is still here.",
+                };
+                let button_label = if cooldown > 0 {
+                    format!("Wait {cooldown}s")
+                } else {
+                    "Send report".to_string()
+                };
+                let button = RectF::new(x + w - 112.0, footer_y, 112.0, 32.0);
+                let has_message = char::decode_utf16(state.feedback_message.iter().copied())
+                    .any(|ch| ch.map_or(true, |ch| !ch.is_whitespace()));
+                if has_message && state.feedback_status != FeedbackStatus::Sending && cooldown == 0 {
+                    self.button(state, button, HitAction::SendFeedback, &button_label, true)?;
+                } else {
+                    r.draw_sunken_field(button, 8.0, t)?;
+                    r.draw_text(
+                        &button_label,
+                        &r.font_label,
+                        button,
+                        t.text_muted,
+                        TextAlign::Center,
+                    )?;
+                }
+                self.detail(status, RectF::new(x, footer_y, w - 124.0, 32.0))?;
+            }
+            cur_y += form_card_h + GAP;
+
+            // 3. Report history card (below the form).
+            let history_card = RectF::new(page.x, cur_y, page.w, history_card_h);
+            self.panel(history_card)?;
+            self.label("Report history", RectF::new(x, history_card.y + 10.0, w, 22.0))?;
+            self.detail(
+                "Reports are deleted after 15 days unless saved.",
+                RectF::new(x, history_card.y + 32.0, w, 18.0),
+            )?;
+            let mut ry = history_card.y + history_header_h;
+            if reports_snapshot.is_empty() {
+                self.detail("No reports sent yet.", RectF::new(x, ry, w, 28.0))?;
+            } else {
+                for (idx, report) in reports_snapshot.iter().enumerate() {
+                    let show_reply = report.reply.is_some() && report.seen;
+                    let row_h = if show_reply { 92.0 } else { 52.0 };
+                    let row = RectF::new(x, ry, w, row_h);
+                    r.draw_sunken_field(row, 8.0, t)?;
+                    let save_btn = RectF::new(row.x + row.w - 76.0, row.y + 10.0, 66.0, 26.0);
+                    let save_label = if report.saved { "Saved" } else { "Save" };
+                    self.button(
+                        state,
+                        save_btn,
+                        HitAction::ToggleSaveFeedbackReport(idx),
+                        save_label,
+                        report.saved,
+                    )?;
+                    r.draw_text(
+                        &format!("ID {}  •  {}", report.id, report.kind),
+                        &r.font_small,
+                        RectF::new(row.x + 10.0, row.y + 6.0, row.w - 94.0, 18.0),
+                        t.text_secondary,
+                        TextAlign::LeftCenter,
+                    )?;
+                    r.draw_text(
+                        &report.snippet,
+                        &r.font_small,
+                        RectF::new(row.x + 10.0, row.y + 26.0, row.w - 94.0, 20.0),
+                        t.text_primary,
+                        TextAlign::LeftCenter,
+                    )?;
+                    if show_reply {
+                        if let Some(reply) = &report.reply {
+                            r.draw_text(
+                                "Dev reply",
+                                &r.font_small,
+                                RectF::new(row.x + 10.0, row.y + 49.0, row.w - 20.0, 16.0),
+                                t.accent,
+                                TextAlign::LeftCenter,
+                            )?;
+                            r.draw_text_wrapped(
+                                reply,
+                                &r.font_small,
+                                RectF::new(row.x + 10.0, row.y + 66.0, row.w - 20.0, 22.0),
+                                t.text_primary,
+                            )?;
+                        }
+                    }
+                    ry += row_h + 8.0;
+                }
+            }
+
+            Ok(())
+        })();
+
+        r.pop_clip();
+        // Drop any hit regions scrolled completely outside the visible page viewport.
+        state.hit_regions.retain(|hr| {
+            let cy = hr.rect.y + hr.rect.h * 0.5;
+            cy >= page.y || !matches!(
+                hr.action,
+                HitAction::DismissFeedbackReply
+                    | HitAction::ToggleSaveFeedbackReport(_)
+                    | HitAction::SetFeedbackKind(_)
+                    | HitAction::FocusFeedbackMessage
+                    | HitAction::SendFeedback
+            )
+        });
+        res
     }
 
     fn selection_group<const N: usize>(
@@ -1211,8 +1431,13 @@ impl SettingsView<'_> {
         let fill = lerp_color(t.surface_sunken, t.accent_soft_top, t_on);
         let rim = lerp_color(t.surface_sunken_rim, t.text_secondary, t_on);
         r.draw_rounded_card(track, 10.0, fill, Some(rim))?;
-        let thumb = 10.0 + 18.0 * t_on;
-        self.disc(track.x + thumb, track.y + 10.0, 6.0, t.text_primary, None)?;
+        let (k_start, k_end) = state.toggle_knob_stretch(action, enabled);
+        let k_left = (k_start.min(k_end)).clamp(-0.08, 1.08);
+        let k_right = (k_start.max(k_end)).clamp(-0.08, 1.08);
+        let knob_min_x = track.x + 4.0 + 18.0 * k_left;
+        let knob_max_x = track.x + 16.0 + 18.0 * k_right;
+        let knob_rect = RectF::new(knob_min_x, track.y + 4.0, (knob_max_x - knob_min_x).max(12.0), 12.0);
+        r.draw_rounded_card(knob_rect, 6.0, t.text_primary, None)?;
         r.draw_text(
             if enabled { "On" } else { "Off" },
             &r.font_small,

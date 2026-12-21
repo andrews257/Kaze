@@ -22,6 +22,10 @@ pub fn draw_compact_notch(
         action: HitAction::ExpandPill,
     });
 
+    if state.is_dev_msg_banner_active() {
+        return draw_compact_dev_message_banner(renderer, state, tokens, body);
+    }
+
     if let Some(banner) = state.battery_banner {
         if state.is_battery_banner_active() {
             return draw_compact_battery_banner(renderer, state, tokens, body, banner);
@@ -152,7 +156,13 @@ fn draw_compact_idle_notch(
         None
     };
 
-    let has_status_dot = state.focus_running || !state.live.shelf.is_empty();
+    let has_unread_reply = state.feedback_store.has_unread_reply();
+    let has_status_dot = state.focus_running || !state.live.shelf.is_empty() || has_unread_reply;
+    let status_dot_color = if has_unread_reply {
+        tokens.danger
+    } else {
+        tokens.accent
+    };
     let power = &state.live.power;
     // Optical vertical centering: -0.2 DIPs in Notch posture + -0.75 DIPs for DirectWrite
     // Segoe UI Variable Text digit cap-height (internal top leading > bottom descent).
@@ -178,7 +188,7 @@ fn draw_compact_idle_notch(
                         4.0,
                     ),
                     2.0,
-                    tokens.accent,
+                    status_dot_color,
                     None,
                 )?;
             }
@@ -204,7 +214,7 @@ fn draw_compact_idle_notch(
                     4.0,
                 ),
                 2.0,
-                tokens.accent,
+                status_dot_color,
                 None,
             )?;
         }
@@ -254,6 +264,54 @@ fn draw_compact_idle_notch(
     if let Some(mtx) = prev_mtx {
         renderer.restore_transform(mtx);
     }
+    res
+}
+
+fn draw_compact_dev_message_banner(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    let now = Instant::now();
+    let elapsed = state
+        .dev_msg_banner_started
+        .map(|s| now.saturating_duration_since(s).as_secs_f32())
+        .unwrap_or(0.3);
+    let remaining = state
+        .dev_msg_banner_until
+        .map(|u| u.saturating_duration_since(now).as_secs_f32())
+        .unwrap_or(1.0);
+    let enter = crate::render::smooth(0.0, 0.22, elapsed);
+    let exit = crate::render::smooth(0.0, 0.24, remaining);
+    let alpha = enter.min(exit).clamp(0.0, 1.0);
+    let scale = 0.94 + 0.06 * alpha;
+
+    renderer.push_clip(body);
+    let xform = renderer.push_scale_at(scale, body.x + body.w * 0.5, body.y + body.h * 0.5);
+    let res = renderer.fade(body, alpha, || {
+        let dot_size = 7.0;
+        let label = "Message from dev";
+        let tw = renderer.measure_text_width(label, &renderer.font_label);
+        let group_w = dot_size + 8.0 + tw;
+        let gx = body.x + (body.w - group_w) * 0.5;
+        let cy = body.y + body.h * 0.5;
+        renderer.draw_rounded_card(
+            RectF::new(gx, cy - dot_size * 0.5, dot_size, dot_size),
+            dot_size * 0.5,
+            tokens.danger,
+            None,
+        )?;
+        renderer.draw_text(
+            label,
+            &renderer.font_label,
+            RectF::new(gx + dot_size + 8.0, body.y, tw + 8.0, body.h),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )
+    });
+    renderer.restore_transform(xform);
+    renderer.pop_clip();
     res
 }
 
@@ -951,6 +1009,14 @@ fn draw_navigation(
             settings_t,
         ),
     )?;
+    if state.feedback_store.has_unread_reply() {
+        renderer.draw_rounded_card(
+            RectF::new(settings_rect.x + settings_rect.w - 8.5, settings_rect.y + 3.5, 6.0, 6.0),
+            3.0,
+            tokens.danger,
+            None,
+        )?;
+    }
 
     let col_hover = state.hover_t(HitAction::Collapse);
     let col_press = state.press_t(HitAction::Collapse);

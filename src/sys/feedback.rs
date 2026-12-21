@@ -1,13 +1,25 @@
+use crate::config::app_data_dir;
 use crate::state::FeedbackKind;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut, NonNull};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_FEEDBACK_RESULT: u32 = WM_APP + 13;
+pub const WM_FEEDBACK_REPLIES: u32 = WM_APP + 14;
+pub const SEND_COOLDOWN_SECS: u64 = 60;
+pub const REPORT_RETENTION_SECS: u64 = 15 * 24 * 60 * 60;
+const MAX_SAVED_REPORTS: usize = 30;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_SNIPPET_CHARS: usize = 72;
 
 const HOST: Option<&str> = option_env!("KAZE_FEEDBACK_HOST");
 
@@ -21,28 +33,262 @@ pub enum FeedbackStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SentReport {
+    pub id: String,
+    pub token: String,
+    pub kind: String,
+    pub snippet: String,
+    pub sent_unix: u64,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub replied_unix: Option<u64>,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default)]
+    pub saved: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeedbackStore {
+    #[serde(default)]
+    pub reports: Vec<SentReport>,
+}
+
+impl FeedbackStore {
+    pub fn store_path() -> Option<PathBuf> {
+        app_data_dir().map(|dir| dir.join("feedback.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::store_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if store.prune_expired(crate::sys::today::now_unix()) {
+            store.save();
+        }
+        store.truncate_to_limit();
+        store
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::store_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn record_sent(
+        &mut self,
+        id: String,
+        token: String,
+        kind: FeedbackKind,
+        message: &str,
+        sent_unix: u64,
+    ) {
+        let snippet = make_snippet(message);
+        self.reports.insert(
+            0,
+            SentReport {
+                id,
+                token,
+                kind: kind_slug(kind).to_string(),
+                snippet,
+                sent_unix,
+                reply: None,
+                replied_unix: None,
+                seen: true,
+                saved: false,
+            },
+        );
+        self.truncate_to_limit();
+    }
+
+    pub fn prune_expired(&mut self, now_unix: u64) -> bool {
+        let before = self.reports.len();
+        self.reports.retain(|r| {
+            r.saved || now_unix.saturating_sub(r.sent_unix) <= REPORT_RETENTION_SECS
+        });
+        self.reports.len() != before
+    }
+
+    pub fn toggle_save_at(&mut self, index: usize) -> bool {
+        let Some(report) = self.reports.get_mut(index) else {
+            return false;
+        };
+        report.saved = !report.saved;
+        true
+    }
+
+    pub fn has_reports(&self) -> bool {
+        !self.reports.is_empty()
+    }
+
+    pub fn unread_reply_report(&self) -> Option<&SentReport> {
+        self.reports
+            .iter()
+            .find(|r| r.reply.is_some() && !r.seen)
+    }
+
+    pub fn apply_replies(&mut self, replies: &[ReportReply]) -> bool {
+        let mut changed = false;
+        for incoming in replies {
+            if let Some(report) = self.reports.iter_mut().find(|r| r.id == incoming.id) {
+                if report.reply.as_deref() != Some(incoming.message.as_str()) {
+                    report.reply = Some(incoming.message.clone());
+                    report.replied_unix = Some(incoming.replied_at);
+                    report.seen = false;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn mark_all_seen(&mut self) -> bool {
+        let mut changed = false;
+        for report in &mut self.reports {
+            if report.reply.is_some() && !report.seen {
+                report.seen = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn has_unread_reply(&self) -> bool {
+        self.reports.iter().any(|r| r.reply.is_some() && !r.seen)
+    }
+
+    pub fn query_pairs(&self) -> Vec<(String, String)> {
+        self.reports
+            .iter()
+            .filter(|r| !r.id.is_empty() && !r.token.is_empty())
+            .take(MAX_SAVED_REPORTS)
+            .map(|r| (r.id.clone(), r.token.clone()))
+            .collect()
+    }
+
+    fn truncate_to_limit(&mut self) {
+        while self.reports.len() > MAX_SAVED_REPORTS {
+            if let Some(pos) = self.reports.iter().rposition(|r| !r.saved) {
+                self.reports.remove(pos);
+            } else {
+                self.reports.pop();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubmitOutcome {
+    pub status: u32,
+    pub retry_after_secs: u64,
+    pub id: Option<String>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportReply {
+    pub id: String,
+    pub message: String,
+    pub replied_at: u64,
+}
+
+pub type SubmitSlot = Arc<Mutex<Option<SubmitOutcome>>>;
+pub type RepliesSlot = Arc<Mutex<Option<Vec<ReportReply>>>>;
+
 pub fn configured() -> bool {
     HOST.is_some()
 }
 
-pub fn submit(hwnd: HWND, kind: FeedbackKind, message: String) -> std::io::Result<()> {
+pub fn cooldown_remaining(cooldown_until: Option<Instant>, now: Instant) -> u64 {
+    let Some(until) = cooldown_until else {
+        return 0;
+    };
+    if until <= now {
+        return 0;
+    }
+    let rem = until.duration_since(now);
+    rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
+}
+
+pub fn cooldown_instant(secs: u64) -> Instant {
+    Instant::now() + Duration::from_secs(secs.clamp(1, 600))
+}
+
+fn kind_slug(kind: FeedbackKind) -> &'static str {
+    match kind {
+        FeedbackKind::Bug => "bug",
+        FeedbackKind::Feedback => "feedback",
+        FeedbackKind::Feature => "feature",
+    }
+}
+
+fn make_snippet(message: &str) -> String {
+    let single_line: String = message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single_line.chars();
+    let head: String = chars.by_ref().take(MAX_SNIPPET_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub fn submit(
+    hwnd: HWND,
+    kind: FeedbackKind,
+    message: String,
+    result_slot: SubmitSlot,
+) -> std::io::Result<()> {
     let hwnd = hwnd.0 as usize;
     std::thread::Builder::new()
         .name("kaze-feedback".into())
         .spawn(move || {
-            let kind = match kind {
-                FeedbackKind::Bug => "bug",
-                FeedbackKind::Feedback => "feedback",
-                FeedbackKind::Feature => "feature",
-            };
             let payload = json!({
-                "type": kind,
+                "type": kind_slug(kind),
                 "message": message,
                 "app_version": env!("CARGO_PKG_VERSION"),
             });
-            let status = HOST
-                .and_then(|host| post(host, payload.to_string().as_bytes()))
-                .unwrap_or(0);
+            let outcome = HOST
+                .and_then(|host| post_json(host, w!("/report"), payload.to_string().as_bytes()))
+                .map(|resp| {
+                    let (id, token) = if resp.status == 201 {
+                        parse_report_response(&resp.body)
+                    } else {
+                        (None, None)
+                    };
+                    SubmitOutcome {
+                        status: resp.status,
+                        retry_after_secs: resp.retry_after_secs,
+                        id,
+                        token,
+                    }
+                })
+                .unwrap_or(SubmitOutcome {
+                    status: 0,
+                    retry_after_secs: SEND_COOLDOWN_SECS,
+                    id: None,
+                    token: None,
+                });
+            let status = outcome.status;
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(outcome);
+            }
             unsafe {
                 let _ = PostMessageW(
                     HWND(hwnd as *mut c_void),
@@ -55,6 +301,103 @@ pub fn submit(hwnd: HWND, kind: FeedbackKind, message: String) -> std::io::Resul
     Ok(())
 }
 
+pub fn fetch_replies(
+    hwnd: HWND,
+    pairs: Vec<(String, String)>,
+    result_slot: RepliesSlot,
+) -> std::io::Result<()> {
+    if pairs.is_empty() || !configured() {
+        return Ok(());
+    }
+    let hwnd = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("kaze-feedback-replies".into())
+        .spawn(move || {
+            let reports: Vec<Value> = pairs
+                .into_iter()
+                .map(|(id, token)| json!({ "id": id, "token": token }))
+                .collect();
+            let payload = json!({ "reports": reports });
+            let replies = HOST
+                .and_then(|host| post_json(host, w!("/replies"), payload.to_string().as_bytes()))
+                .filter(|resp| resp.status == 200)
+                .map(|resp| parse_replies_response(&resp.body))
+                .unwrap_or_default();
+            if replies.is_empty() {
+                return;
+            }
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(replies);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd as *mut c_void),
+                    WM_FEEDBACK_REPLIES,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        })?;
+    Ok(())
+}
+
+fn parse_report_response(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (None, None);
+    };
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let token = val
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (id, token)
+}
+
+fn parse_replies_response(body: &[u8]) -> Vec<ReportReply> {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = val.get("replies").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.to_string();
+            let message = item.get("message").and_then(Value::as_str)?.to_string();
+            let replied_at = item.get("repliedAt").and_then(Value::as_u64).unwrap_or(0);
+            if id.is_empty() || message.trim().is_empty() {
+                return None;
+            }
+            Some(ReportReply {
+                id,
+                message,
+                replied_at,
+            })
+        })
+        .collect()
+}
+
+fn parse_retry_after(header_value: &str) -> u64 {
+    header_value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|s| s.clamp(1, 600))
+        .unwrap_or(SEND_COOLDOWN_SECS)
+}
+
+struct HttpResponse {
+    status: u32,
+    retry_after_secs: u64,
+    body: Vec<u8>,
+}
+
 struct InternetHandle(NonNull<c_void>);
 
 impl Drop for InternetHandle {
@@ -65,7 +408,7 @@ impl Drop for InternetHandle {
     }
 }
 
-fn post(host: &str, payload: &[u8]) -> Option<u32> {
+fn post_json(host: &str, path: PCWSTR, payload: &[u8]) -> Option<HttpResponse> {
     let headers: Vec<u16> = "Content-Type: application/json\r\n"
         .encode_utf16()
         .collect();
@@ -88,7 +431,7 @@ fn post(host: &str, payload: &[u8]) -> Option<u32> {
         let request = InternetHandle(NonNull::new(WinHttpOpenRequest(
             connection.0.as_ptr(),
             w!("POST"),
-            w!("/report"),
+            path,
             PCWSTR::null(),
             PCWSTR::null(),
             null(),
@@ -123,6 +466,162 @@ fn post(host: &str, payload: &[u8]) -> Option<u32> {
             null_mut(),
         )
         .ok()?;
-        Some(status)
+
+        let mut retry_after_secs = SEND_COOLDOWN_SECS;
+        if status == 429 {
+            let mut buf = [0u16; 32];
+            let mut buf_bytes = (buf.len() * 2) as u32;
+            if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_RETRY_AFTER,
+                PCWSTR::null(),
+                Some(buf.as_mut_ptr().cast()),
+                &mut buf_bytes,
+                null_mut(),
+            )
+            .is_ok()
+            {
+                let len = (buf_bytes as usize / 2).min(buf.len());
+                let text = String::from_utf16_lossy(&buf[..len]);
+                retry_after_secs = parse_retry_after(&text);
+            }
+        }
+
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let mut read = 0u32;
+            if WinHttpReadData(
+                request,
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &mut read,
+            )
+            .is_err()
+                || read == 0
+            {
+                break;
+            }
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
+            if remaining == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize].iter().take(remaining).copied().collect::<Vec<_>>());
+        }
+
+        Some(HttpResponse {
+            status,
+            retry_after_secs,
+            body,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cooldown_remaining_rounds_up_and_expires_at_zero() {
+        let now = Instant::now();
+        assert_eq!(cooldown_remaining(None, now), 0);
+        assert_eq!(cooldown_remaining(Some(now), now), 0);
+        assert_eq!(
+            cooldown_remaining(Some(now - Duration::from_secs(5)), now),
+            0
+        );
+        assert_eq!(
+            cooldown_remaining(Some(now + Duration::from_millis(1200)), now),
+            2
+        );
+        assert_eq!(
+            cooldown_remaining(Some(now + Duration::from_secs(60)), now),
+            60
+        );
+    }
+
+    #[test]
+    fn store_bounds_saved_reports_and_tracks_unread_replies() {
+        let mut store = FeedbackStore::default();
+        for i in 0..35 {
+            store.record_sent(
+                format!("0000-{i:04}"),
+                "tok".repeat(20),
+                FeedbackKind::Bug,
+                &format!("Report number {i}"),
+                1000 + i as u64,
+            );
+        }
+        assert_eq!(store.reports.len(), MAX_SAVED_REPORTS);
+        assert_eq!(store.reports[0].id, "0000-0034");
+        assert!(!store.has_unread_reply());
+
+        let changed = store.apply_replies(&[
+            ReportReply {
+                id: "0000-0034".into(),
+                message: "Fixed in v0.3.1!".into(),
+                replied_at: 2000,
+            },
+            ReportReply {
+                id: "ffff-ffff".into(),
+                message: "Should be ignored".into(),
+                replied_at: 2001,
+            },
+        ]);
+        assert!(changed);
+        assert!(store.has_unread_reply());
+        assert_eq!(
+            store.unread_reply_report().map(|r| r.id.as_str()),
+            Some("0000-0034")
+        );
+        assert_eq!(store.reports[0].reply.as_deref(), Some("Fixed in v0.3.1!"));
+
+        assert!(store.mark_all_seen());
+        assert!(!store.has_unread_reply());
+    }
+
+    #[test]
+    fn prune_expired_deletes_old_unsaved_reports_but_keeps_saved() {
+        let mut store = FeedbackStore::default();
+        store.record_sent(
+            "0000-0001".into(),
+            "a".repeat(64),
+            FeedbackKind::Bug,
+            "Old unsaved",
+            100,
+        );
+        store.record_sent(
+            "0000-0002".into(),
+            "b".repeat(64),
+            FeedbackKind::Feature,
+            "Old saved",
+            100,
+        );
+        assert!(store.toggle_save_at(0));
+        let after_16_days = 100 + REPORT_RETENTION_SECS + 1;
+        assert!(store.prune_expired(after_16_days));
+        assert_eq!(store.reports.len(), 1);
+        assert_eq!(store.reports[0].id, "0000-0002");
+    }
+
+    #[test]
+    fn parses_report_replies_and_retry_after() {
+        let (id, token) =
+            parse_report_response(br#"{"id":"8f3a-c912","token":"abc123"}"#);
+        assert_eq!(id.as_deref(), Some("8f3a-c912"));
+        assert_eq!(token.as_deref(), Some("abc123"));
+
+        let replies = parse_replies_response(
+            br#"{"replies":[{"id":"8f3a-c912","message":"Thanks!","repliedAt":1234},{"id":"","message":"bad"}]}"#,
+        );
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "8f3a-c912");
+        assert_eq!(replies[0].message, "Thanks!");
+        assert_eq!(replies[0].replied_at, 1234);
+
+        assert_eq!(parse_retry_after("45"), 45);
+        assert_eq!(parse_retry_after("9999"), 600);
+        assert_eq!(parse_retry_after("invalid"), SEND_COOLDOWN_SECS);
     }
 }

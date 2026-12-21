@@ -27,7 +27,7 @@ use crate::sys::tray::{
     taskbar_created_message, TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND,
     CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
-use crate::sys::feedback::{self, FeedbackStatus, WM_FEEDBACK_RESULT};
+use crate::sys::feedback::{self, FeedbackStatus, WM_FEEDBACK_REPLIES, WM_FEEDBACK_RESULT};
 use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
 use crate::sys::today::WeatherSource;
 use crate::sys::worker::{
@@ -167,6 +167,8 @@ struct Runtime {
     shelf_drag_pending: Option<(Vec<String>, (f32, f32))>,
     render_retry_after: Option<Instant>,
     hwheel_gate: HWheelSwipeGate,
+    last_feedback_cooldown_shown: u64,
+    last_reply_check: Option<Instant>,
 }
 
 thread_local! {
@@ -308,8 +310,24 @@ unsafe extern "system" fn wnd_proc(
             sync_startup_registration(cfg.launch_on_startup);
             let init_weather = WeatherSource::from_config(&cfg);
             let init_clip = cfg.clipboard_enabled;
+            let init_lyrics = cfg.lyrics_enabled;
+            let init_auto_updates = cfg.auto_update_checks;
             let mut state = AppState::new(cfg);
             state.lyric_offsets = LyricOffsetStore::load_default();
+            state.load_focus_timer_state();
+            state.feedback_store = feedback::FeedbackStore::load();
+            let mut last_reply_check = None;
+            if feedback::configured() && state.feedback_store.has_reports() {
+                let pairs = state.feedback_store.query_pairs();
+                if !pairs.is_empty() {
+                    let _ = feedback::fetch_replies(
+                        hwnd,
+                        pairs,
+                        Arc::clone(&state.feedback_replies_slot),
+                    );
+                    last_reply_check = Some(Instant::now());
+                }
+            }
             state.spectrum = AudioSpectrum::spawn();
             let init_power = read_power_status();
             let _ = state.sync_power_events(&init_power);
@@ -329,8 +347,8 @@ unsafe extern "system" fn wnd_proc(
             };
             let tray = Some(TrayIcon::new(hwnd));
             let taskbar_created_msg = taskbar_created_message();
-            let worker = SystemWorker::start(hwnd, init_weather, init_clip);
-            let updater = UpdateService::start(hwnd);
+            let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
+            let updater = UpdateService::start(hwnd, init_auto_updates);
             let _ = AddClipboardFormatListener(hwnd);
 
             let shelf_dragging_out = Arc::new(AtomicBool::new(false));
@@ -378,6 +396,8 @@ unsafe extern "system" fn wnd_proc(
                     shelf_drag_pending: None,
                     render_retry_after: None,
                     hwheel_gate: HWheelSwipeGate::new(),
+                    last_feedback_cooldown_shown: 0,
+                    last_reply_check,
                 });
             });
             LRESULT(0)
@@ -524,17 +544,79 @@ unsafe extern "system" fn wnd_proc(
                 let mut borrow = cell.borrow_mut();
                 if let Some(rt) = borrow.as_mut() {
                     if rt.state.feedback_status == FeedbackStatus::Sending {
-                        rt.state.feedback_status = match wparam.0 {
-                            204 => {
+                        let outcome = rt
+                            .state
+                            .feedback_submit_slot
+                            .lock()
+                            .ok()
+                            .and_then(|mut slot| slot.take());
+                        let status = outcome.as_ref().map(|o| o.status).unwrap_or(wparam.0 as u32);
+                        rt.state.feedback_status = match status {
+                            201 | 204 => {
+                                let sent_text = std::mem::take(&mut rt.state.feedback_last_sent_text);
+                                if let Some(o) = outcome.as_ref() {
+                                    if let (Some(id), Some(token)) =
+                                        (o.id.clone(), o.token.clone())
+                                    {
+                                        rt.state.feedback_store.record_sent(
+                                            id,
+                                            token,
+                                            rt.state.feedback_kind,
+                                            &sent_text,
+                                            crate::sys::today::now_unix(),
+                                        );
+                                        rt.state.feedback_store.save();
+                                    }
+                                }
                                 rt.state.feedback_message.clear();
+                                rt.state.feedback_cooldown_until = Some(feedback::cooldown_instant(
+                                    feedback::SEND_COOLDOWN_SECS,
+                                ));
                                 FeedbackStatus::Sent
                             }
-                            429 => FeedbackStatus::RateLimited,
+                            429 => {
+                                let secs = outcome
+                                    .as_ref()
+                                    .map(|o| o.retry_after_secs)
+                                    .unwrap_or(feedback::SEND_COOLDOWN_SECS);
+                                rt.state.feedback_cooldown_until =
+                                    Some(feedback::cooldown_instant(secs));
+                                FeedbackStatus::RateLimited
+                            }
                             _ => FeedbackStatus::Failed,
                         };
                         rt.state.dirty = true;
                         if rt.window_visible {
                             ensure_anim_timer(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_FEEDBACK_REPLIES => {
+            RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(rt) = borrow.as_mut() {
+                    let replies = rt
+                        .state
+                        .feedback_replies_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take());
+                    if let Some(replies) = replies {
+                        let changed = rt.state.feedback_store.apply_replies(&replies);
+                        if changed {
+                            rt.state.feedback_store.save();
+                            rt.state.feedback_scroll_target = 0.0;
+                            rt.state.feedback_scroll_anim = 0.0;
+                            if !rt.state.expanded {
+                                rt.state.trigger_dev_msg_banner(3800);
+                            }
+                            rt.state.dirty = true;
+                            if rt.window_visible {
+                                ensure_anim_timer(rt);
+                            }
                         }
                     }
                 }
@@ -643,6 +725,16 @@ unsafe extern "system" fn wnd_proc(
                 {
                     rt.state.clip_scroll_target = (rt.state.clip_scroll_target + notches * 56.0)
                         .clamp(0.0, rt.state.clip_max_scroll);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                } else if rt.state.expanded
+                    && rt.state.settings_open
+                    && rt.state.settings_section == SettingsSection::Feedback
+                    && rt.state.feedback_max_scroll > 0.5
+                {
+                    rt.state.feedback_scroll_target = (rt.state.feedback_scroll_target
+                        + notches * 48.0)
+                        .clamp(0.0, rt.state.feedback_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
@@ -1274,6 +1366,13 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            RUNTIME.with(|cell| {
+                if let Ok(borrow) = cell.try_borrow() {
+                    if let Some(rt) = borrow.as_ref() {
+                        rt.state.save_focus_timer_state();
+                    }
+                }
+            });
             let _ = RevokeDragDrop(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = KillTimer(hwnd, TIMER_ANIM);
@@ -1447,11 +1546,59 @@ unsafe fn tick_animation(rt: &mut Runtime) {
     stop_anim_timer_if_idle(rt);
 }
 
+const FEEDBACK_REPLY_POLL_INTERVAL: Duration = Duration::from_secs(20 * 60);
+
+fn maybe_check_feedback_replies(rt: &mut Runtime, force: bool) {
+    if !feedback::configured() || !rt.state.feedback_store.has_reports() {
+        return;
+    }
+    let now = Instant::now();
+    let due = match rt.last_reply_check {
+        None => true,
+        Some(last) => {
+            if force {
+                now.saturating_duration_since(last) >= Duration::from_secs(5)
+            } else {
+                now.saturating_duration_since(last) >= FEEDBACK_REPLY_POLL_INTERVAL
+            }
+        }
+    };
+    if !due {
+        return;
+    }
+    let pairs = rt.state.feedback_store.query_pairs();
+    if pairs.is_empty() {
+        return;
+    }
+    rt.last_reply_check = Some(now);
+    let _ = feedback::fetch_replies(
+        rt.hwnd,
+        pairs,
+        Arc::clone(&rt.state.feedback_replies_slot),
+    );
+}
+
 unsafe fn tick_monitor(rt: &mut Runtime) {
     let mon = primary_monitor_rect();
     rt.monitor_rect = mon;
     let dpi = GetDpiForWindow(rt.hwnd).max(96) as f32;
     rt.dpi_scale = dpi / 96.0;
+
+    if rt.state.settings_open && rt.state.settings_section == SettingsSection::Feedback {
+        let rem = feedback::cooldown_remaining(rt.state.feedback_cooldown_until, Instant::now());
+        if rem != rt.last_feedback_cooldown_shown {
+            rt.last_feedback_cooldown_shown = rem;
+            if rem == 0 {
+                rt.state.feedback_cooldown_until = None;
+            }
+            rt.state.dirty = true;
+            if rt.window_visible {
+                ensure_anim_timer(rt);
+            }
+        }
+    }
+
+    maybe_check_feedback_replies(rt, false);
 
     // 1. Update fullscreen state
     let fs = is_fullscreen_app_active(rt.hwnd);
@@ -1545,6 +1692,18 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     if rt.state.focus_running && rt.state.step_focus_timer() {
         rt.state.dirty = true;
+    }
+    if rt.state.focus_completed_sound_pending {
+        rt.state.focus_completed_sound_pending = false;
+        rt.state.save_focus_timer_state();
+        if rt.state.config.timer_sound_enabled {
+            // MB_ICONINFORMATION (0x40) plays the user's gentle Windows notification chime.
+            #[link(name = "user32")]
+            extern "system" {
+                fn MessageBeep(u_type: u32) -> i32;
+            }
+            let _ = MessageBeep(0x0000_0040);
+        }
     }
 
     if rt.state.city_input_active
@@ -1713,6 +1872,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.begin_view_change();
             if !rt.state.settings_open {
                 rt.state.select_settings_section(SettingsSection::Appearance);
+                maybe_check_feedback_replies(rt, true);
             }
             rt.state.settings_open = !rt.state.settings_open;
             rt.state.tab_dir = if rt.state.settings_open { 1.0 } else { -1.0 };
@@ -1732,6 +1892,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::SelectSettingsSection(section) => {
             rt.state.select_settings_section(section);
+            if section == SettingsSection::Feedback {
+                rt.state.feedback_scroll_target = 0.0;
+                rt.state.feedback_scroll_anim = 0.0;
+                maybe_check_feedback_replies(rt, true);
+            }
             set_no_activate(rt.hwnd, true);
             ensure_anim_timer(rt);
         }
@@ -1756,8 +1921,26 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::DismissFeedbackReply => {
+            if rt.state.feedback_store.mark_all_seen() {
+                rt.state.feedback_store.save();
+            }
+            rt.state.feedback_scroll_target = 0.0;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleSaveFeedbackReport(index) => {
+            if rt.state.feedback_store.toggle_save_at(index) {
+                rt.state.feedback_store.save();
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        }
         HitAction::SendFeedback => {
             if !feedback::configured() || rt.state.feedback_status == FeedbackStatus::Sending {
+                return;
+            }
+            if feedback::cooldown_remaining(rt.state.feedback_cooldown_until, Instant::now()) > 0 {
                 return;
             }
             let message = String::from_utf16_lossy(&rt.state.feedback_message);
@@ -1768,8 +1951,16 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.feedback_input_active = false;
             set_no_activate(rt.hwnd, true);
             sync_caret_timer(rt);
+            rt.state.feedback_last_sent_text = message.to_owned();
             rt.state.feedback_status = FeedbackStatus::Sending;
-            if feedback::submit(rt.hwnd, rt.state.feedback_kind, message.to_owned()).is_err() {
+            if feedback::submit(
+                rt.hwnd,
+                rt.state.feedback_kind,
+                message.to_owned(),
+                Arc::clone(&rt.state.feedback_submit_slot),
+            )
+            .is_err()
+            {
                 rt.state.feedback_status = FeedbackStatus::Failed;
             }
             rt.state.dirty = true;
@@ -1994,6 +2185,28 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.clipboard_prompt_dismissed = true;
             rt.state.config.save();
             let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(next));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleLyricsEnabled => {
+            let next = !rt.state.config.lyrics_enabled;
+            rt.state.config.lyrics_enabled = next;
+            rt.state.config.save();
+            let _ = rt.worker.tx.send(SystemCommand::SetLyricsEnabled(next));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleAutoUpdateChecks => {
+            let next = !rt.state.config.auto_update_checks;
+            rt.state.config.auto_update_checks = next;
+            rt.state.config.save();
+            rt.updater.set_auto_checks(next);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleTimerSound => {
+            rt.state.config.timer_sound_enabled = !rt.state.config.timer_sound_enabled;
+            rt.state.config.save();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2446,6 +2659,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.focus_duration_secs = secs;
             rt.state.focus_remaining_secs = secs as f32;
             rt.state.focus_finished_flash = None;
+            rt.state.save_focus_timer_state();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2461,6 +2675,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.focus_last_tick = Instant::now();
                 rt.state.focus_running = true;
             }
+            rt.state.save_focus_timer_state();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2468,6 +2683,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.focus_running = false;
             rt.state.focus_remaining_secs = rt.state.focus_duration_secs as f32;
             rt.state.focus_finished_flash = None;
+            rt.state.save_focus_timer_state();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }

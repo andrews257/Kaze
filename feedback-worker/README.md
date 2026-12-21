@@ -26,3 +26,30 @@ cargo build --release --locked
 ```
 
 Open **Settings → Feedback** in the new build and send a short test report. A successful submission shows **Report sent** and clears the draft. When delivery fails, the app retains the draft.
+
+## Anonymous Report-ID replies
+
+1. **Create the KV namespace** (one-time setup):
+   ```powershell
+   Set-Location feedback-worker
+   npx.cmd wrangler@4 kv namespace create FEEDBACK_REPLIES
+   ```
+   Uncomment the `[[kv_namespaces]]` block in `wrangler.toml`, paste the returned `id`, and redeploy:
+   ```powershell
+   npx.cmd wrangler@4 deploy
+   ```
+2. **Set the admin secret** (never commit this or put it in Kaze):
+   ```powershell
+   npx.cmd wrangler@4 secret put ADMIN_REPLY_SECRET
+   ```
+   Pick any long random passphrase (e.g. from a password manager).
+3. **Send a reply** to a Report ID shown in the Discord embed footer (e.g. `8f3a-c912`):
+   ```powershell
+   $worker = "https://kaze-feedback.YOUR-SUBDOMAIN.workers.dev"
+   $secret = Read-Host -Prompt "ADMIN_REPLY_SECRET"
+   $body = @{ id = "8f3a-c912"; message = "Thanks! Fixed in the next update." } | ConvertTo-Json
+   Invoke-RestMethod -Method Post -Uri "$worker/admin/reply" `
+       -Headers @{ Authorization = "Bearer $secret" } `
+       -ContentType "application/json" -Body $body
+   ```
+   Replies stay in KV for 60 days and appear automatically inside the user's **Settings → Feedback** tab the next time Kaze checks for replies (on startup or when they open Feedback).
