@@ -58,6 +58,23 @@ impl AppearanceMode {
     }
 }
 
+/// Which monitor Kaze appears on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MonitorMode {
+    /// Follow the cursor when summoning from the top edge and follow the active monitor.
+    FollowActive,
+    /// Always follow the Windows primary monitor.
+    Primary,
+    /// Stay pinned to `preferred_monitor` (falling back to primary if unplugged).
+    Pinned,
+}
+
+impl Default for MonitorMode {
+    fn default() -> Self {
+        Self::FollowActive
+    }
+}
+
 /// Top attachment posture of Kaze.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Posture {
@@ -217,7 +234,9 @@ pub struct AppConfig {
     pub lyrics_layout: LyricsLayout,
     /// Global shortcut to expand or collapse Kaze from anywhere.
     pub toggle_hotkey: ToggleHotkey,
-    /// Optional Win32 display device name (e.g. `\\.\DISPLAY2`) to pin Kaze to; `None` uses the primary monitor.
+    /// Which monitor Kaze appears on (`FollowActive` by default).
+    pub monitor_mode: MonitorMode,
+    /// Optional Win32 display device name (e.g. `\\.\DISPLAY2`) to pin Kaze to when `monitor_mode` is `Pinned`.
     pub preferred_monitor: Option<String>,
 }
 
@@ -244,6 +263,7 @@ impl Default for AppConfig {
             timer_sound_enabled: true,
             lyrics_layout: LyricsLayout::Stacked,
             toggle_hotkey: ToggleHotkey::CtrlShiftSpace,
+            monitor_mode: MonitorMode::FollowActive,
             preferred_monitor: None,
         }
     }
@@ -262,6 +282,12 @@ impl AppConfig {
             return Self::default();
         };
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // Legacy configs saved before `monitor_mode` used `preferred_monitor: Some(...)` to pin.
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if val.get("monitor_mode").is_none() && cfg.preferred_monitor.is_some() {
+                cfg.monitor_mode = MonitorMode::Pinned;
+            }
+        }
         cfg.glass_frost = cfg.glass_frost.clamp(0.0, 1.0);
         cfg
     }
@@ -341,6 +367,7 @@ mod tests {
         assert!(partial.auto_update_checks, "auto update checks must default on");
         assert!(partial.timer_sound_enabled, "timer sound must default on");
         assert_eq!(partial.toggle_hotkey, super::ToggleHotkey::CtrlShiftSpace);
+        assert_eq!(partial.monitor_mode, super::MonitorMode::FollowActive);
         assert!(partial.preferred_monitor.is_none());
         assert!(super::ToggleHotkey::CtrlShiftSpace.registration().is_some());
         assert!(super::ToggleHotkey::Off.registration().is_none());

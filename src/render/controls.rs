@@ -102,9 +102,17 @@ fn draw_main_controls(
     let disp_w = 98.0;
     let np_w = (content.w - conn_w - pill_w * 2.0 - disp_w - gap * 4.0).max(180.0);
 
+    let multi_disp = state.monitors.len() > 1;
+    let bri_selector_h = 26.0;
+    let bri_selector_gap = 6.0;
+    let bri_h = if multi_disp {
+        (content.h - bri_selector_h - bri_selector_gap).max(80.0)
+    } else {
+        content.h
+    };
     let conn_rect = RectF::new(content.x, content.y, conn_w, content.h);
     let vol_rect = RectF::new(conn_rect.x + conn_w + gap, content.y, pill_w, content.h);
-    let bri_rect = RectF::new(vol_rect.x + pill_w + gap, content.y, pill_w, content.h);
+    let bri_rect = RectF::new(vol_rect.x + pill_w + gap, content.y, pill_w, bri_h);
     let disp_x = bri_rect.x + pill_w + gap;
     let np_rect = RectF::new(disp_x + disp_w + gap, content.y, np_w, content.h);
 
@@ -150,6 +158,104 @@ fn draw_main_controls(
     )?;
     if interactive {
         state.brightness_slider_rect = if bri_enabled { Some(bri_rect) } else { None };
+    }
+    if multi_disp {
+        let sel_rect = RectF::new(
+            bri_rect.x,
+            bri_rect.y + bri_rect.h + bri_selector_gap,
+            pill_w,
+            bri_selector_h,
+        );
+        renderer.draw_glass_card(
+            sel_rect,
+            10.0,
+            tokens.card_top,
+            tokens.card_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+        let arrow_w = 18.0;
+        let prev_rect = RectF::new(sel_rect.x, sel_rect.y, arrow_w, sel_rect.h);
+        let next_rect = RectF::new(
+            sel_rect.x + sel_rect.w - arrow_w,
+            sel_rect.y,
+            arrow_w,
+            sel_rect.h,
+        );
+        let prev_action = HitAction::CycleBrightnessMonitor(-1);
+        let next_action = HitAction::CycleBrightnessMonitor(1);
+        let prev_hover = state.hover_t(prev_action).max(state.press_t(prev_action));
+        let next_hover = state.hover_t(next_action).max(state.press_t(next_action));
+        if prev_hover > 0.01 {
+            let mut fill = tokens.nav_pill_hover;
+            fill.a *= prev_hover;
+            renderer.draw_rounded_card(
+                RectF::new(
+                    prev_rect.x + 1.0,
+                    prev_rect.y + 1.0,
+                    prev_rect.w - 2.0,
+                    prev_rect.h - 2.0,
+                ),
+                8.0,
+                fill,
+                None,
+            )?;
+        }
+        if next_hover > 0.01 {
+            let mut fill = tokens.nav_pill_hover;
+            fill.a *= next_hover;
+            renderer.draw_rounded_card(
+                RectF::new(
+                    next_rect.x + 1.0,
+                    next_rect.y + 1.0,
+                    next_rect.w - 2.0,
+                    next_rect.h - 2.0,
+                ),
+                8.0,
+                fill,
+                None,
+            )?;
+        }
+        let cy = sel_rect.y + sel_rect.h * 0.5;
+        icons::draw_chevron_h(
+            renderer,
+            prev_rect.x + prev_rect.w * 0.5,
+            cy,
+            false,
+            3.2,
+            tokens.text_secondary,
+        )?;
+        icons::draw_chevron_h(
+            renderer,
+            next_rect.x + next_rect.w * 0.5,
+            cy,
+            true,
+            3.2,
+            tokens.text_secondary,
+        )?;
+        let disp_num = state.brightness_monitor_index() + 1;
+        renderer.draw_text(
+            &format!("D{}", disp_num),
+            &renderer.font_small,
+            RectF::new(
+                sel_rect.x + arrow_w - 2.0,
+                sel_rect.y,
+                sel_rect.w - arrow_w * 2.0 + 4.0,
+                sel_rect.h,
+            ),
+            tokens.text_primary,
+            TextAlign::Center,
+        )?;
+        if interactive {
+            state.hit_regions.push(HitRegion {
+                rect: prev_rect,
+                action: prev_action,
+            });
+            state.hit_regions.push(HitRegion {
+                rect: next_rect,
+                action: next_action,
+            });
+        }
     }
 
     // 3. Display Ambience Stack (Night Light & Dark Mode)
@@ -1080,7 +1186,7 @@ fn draw_wifi_picker(
             state.spring_picker_detail.set(0.0);
         }
     }
-    let selected_ssid = state.selected_wifi_ssid.as_deref();
+    let selected_ssid = state.selected_wifi_ssid.clone();
 
     let row_h = 48.0;
     let gap = 6.0;
@@ -1106,8 +1212,8 @@ fn draw_wifi_picker(
 
             let row = RectF::new(list_rect.x, ry, row_w, row_h);
             let action = HitAction::SelectWifiIdx(idx);
-            let selected = selected_ssid == Some(net.ssid.as_str());
-            let hovered = interactive && state.hover_action == Some(action);
+            let selected = selected_ssid.as_deref() == Some(net.ssid.as_str());
+            let hovered = if interactive { state.hover_t(action) } else { 0.0 };
             push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
 
             let (ft, fb, rt, rb) = if selected {
@@ -1117,18 +1223,11 @@ fn draw_wifi_picker(
                     tokens.accent_stroke,
                     tokens.card_rim_bottom,
                 )
-            } else if hovered {
-                (
-                    tokens.card_hover_top,
-                    tokens.card_hover_bottom,
-                    tokens.card_rim_top,
-                    tokens.card_rim_bottom,
-                )
             } else {
                 (
-                    tokens.card_top,
-                    tokens.card_bottom,
-                    tokens.card_rim_top,
+                    lerp_color(tokens.card_top, tokens.card_hover_top, hovered),
+                    lerp_color(tokens.card_bottom, tokens.card_hover_bottom, hovered),
+                    lerp_color(tokens.card_rim_top, tokens.accent_stroke, hovered * 0.25),
                     tokens.card_rim_bottom,
                 )
             };
@@ -1370,12 +1469,15 @@ fn draw_wifi_details(
             HitAction::ToggleWifiPasswordVisibility,
             &visual,
         )?;
-        let eye_color = if state.wifi_password_visible
-            || state.hover_action == Some(HitAction::ToggleWifiPasswordVisibility)
-        {
+        let eye_hover = if interactive {
+            state.hover_t(HitAction::ToggleWifiPasswordVisibility)
+        } else {
+            0.0
+        };
+        let eye_color = if state.wifi_password_visible {
             visual.accent
         } else {
-            visual.text_muted
+            lerp_color(visual.text_muted, visual.accent, eye_hover)
         };
         icons::draw_eye(
             renderer,
@@ -1577,7 +1679,7 @@ fn draw_bt_picker(
             let row = RectF::new(list_rect.x, ry, row_w, row_h);
             let action = HitAction::SelectBluetoothIdx(idx);
             let selected = selected_address == Some(dev.address);
-            let hovered = interactive && state.hover_action == Some(action);
+            let hovered = if interactive { state.hover_t(action) } else { 0.0 };
             push_clipped_hit(&mut state.hit_regions, interactive, row, list_rect, action);
 
             let (ft, fb, rt, rb) = if selected {
@@ -1587,18 +1689,11 @@ fn draw_bt_picker(
                     tokens.accent_stroke,
                     tokens.card_rim_bottom,
                 )
-            } else if hovered {
-                (
-                    tokens.card_hover_top,
-                    tokens.card_hover_bottom,
-                    tokens.card_rim_top,
-                    tokens.card_rim_bottom,
-                )
             } else {
                 (
-                    tokens.card_top,
-                    tokens.card_bottom,
-                    tokens.card_rim_top,
+                    lerp_color(tokens.card_top, tokens.card_hover_top, hovered),
+                    lerp_color(tokens.card_bottom, tokens.card_hover_bottom, hovered),
+                    lerp_color(tokens.card_rim_top, tokens.accent_stroke, hovered * 0.25),
                     tokens.card_rim_bottom,
                 )
             };
@@ -2228,27 +2323,29 @@ fn draw_picker_header(
     if let Some((radio_on, toggle_action)) = radio_toggle {
         let toggle_rect = RectF::new(right_edge - 64.0, content.y, 64.0, 32.0);
         right_edge = toggle_rect.x - 8.0;
-        let toggle_hover = interactive && state.hover_action == Some(toggle_action);
+        let toggle_hover = if interactive {
+            state.hover_t(toggle_action)
+        } else {
+            0.0
+        };
         push_hit(state, interactive, toggle_rect, toggle_action);
         renderer.draw_glass_card(
             toggle_rect,
             10.0,
             if radio_on {
                 tokens.accent_soft_top
-            } else if toggle_hover {
-                tokens.card_hover_top
             } else {
-                tokens.card_top
+                lerp_color(tokens.card_top, tokens.card_hover_top, toggle_hover)
             },
             if radio_on {
                 tokens.accent_soft_bottom
             } else {
-                tokens.card_bottom
+                lerp_color(tokens.card_bottom, tokens.card_hover_bottom, toggle_hover)
             },
             if radio_on {
                 tokens.accent_stroke
             } else {
-                tokens.card_rim_top
+                lerp_color(tokens.card_rim_top, tokens.accent_stroke, toggle_hover * 0.25)
             },
             tokens.card_rim_bottom,
         )?;
@@ -2268,22 +2365,18 @@ fn draw_picker_header(
     if let Some((label, extra_action)) = extra_btn {
         let extra_rect = RectF::new(right_edge - 68.0, content.y, 68.0, 32.0);
         right_edge = extra_rect.x - 8.0;
-        let extra_hover = interactive && state.hover_action == Some(extra_action);
+        let extra_hover = if interactive {
+            state.hover_t(extra_action)
+        } else {
+            0.0
+        };
         push_hit(state, interactive, extra_rect, extra_action);
         renderer.draw_glass_card(
             extra_rect,
             10.0,
-            if extra_hover {
-                tokens.card_hover_top
-            } else {
-                tokens.card_top
-            },
-            if extra_hover {
-                tokens.card_hover_bottom
-            } else {
-                tokens.card_bottom
-            },
-            tokens.card_rim_top,
+            lerp_color(tokens.card_top, tokens.card_hover_top, extra_hover),
+            lerp_color(tokens.card_bottom, tokens.card_hover_bottom, extra_hover),
+            lerp_color(tokens.card_rim_top, tokens.accent_stroke, extra_hover * 0.25),
             tokens.card_rim_bottom,
         )?;
         renderer.draw_text(
@@ -2296,22 +2389,18 @@ fn draw_picker_header(
     }
 
     let scan_rect = RectF::new(right_edge - 70.0, content.y, 70.0, 32.0);
-    let scan_hover = interactive && state.hover_action == Some(refresh_action);
+    let scan_hover = if interactive {
+        state.hover_t(refresh_action)
+    } else {
+        0.0
+    };
     push_hit(state, interactive, scan_rect, refresh_action);
     renderer.draw_glass_card(
         scan_rect,
         10.0,
-        if scan_hover {
-            tokens.card_hover_top
-        } else {
-            tokens.card_top
-        },
-        if scan_hover {
-            tokens.card_hover_bottom
-        } else {
-            tokens.card_bottom
-        },
-        tokens.card_rim_top,
+        lerp_color(tokens.card_top, tokens.card_hover_top, scan_hover),
+        lerp_color(tokens.card_bottom, tokens.card_hover_bottom, scan_hover),
+        lerp_color(tokens.card_rim_top, tokens.accent_stroke, scan_hover * 0.25),
         tokens.card_rim_bottom,
     )?;
     renderer.draw_text(
@@ -2392,21 +2481,26 @@ fn draw_slider_card(
     )?;
 
     let icon_hit = RectF::new(card.x + 4.0, card.y + 4.0, 28.0, card.h - 8.0);
-    let icon_hover = interactive && icon_action.is_some() && state.hover_action == icon_action;
+    let icon_hover = if interactive {
+        icon_action.map(|a| state.hover_t(a)).unwrap_or(0.0)
+    } else {
+        0.0
+    };
     if let Some(ia) = icon_action {
         push_hit(state, interactive, icon_hit, ia);
-        if icon_hover {
-            renderer.draw_rounded_card(icon_hit, 8.0, tokens.nav_pill_hover, None)?;
+        if icon_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= icon_hover;
+            renderer.draw_rounded_card(icon_hit, 8.0, bg, None)?;
         }
     }
 
-    let icon_color = if icon_hover {
-        tokens.text_primary
-    } else if enabled {
+    let base_icon_col = if enabled {
         tokens.text_secondary
     } else {
         tokens.text_muted
     };
+    let icon_color = lerp_color(base_icon_col, tokens.text_primary, icon_hover);
     match icon_kind {
         SliderIconKind::Sun => {
             icons::draw_sun(renderer, card.x + 19.0, card.y + card.h * 0.5, icon_color)?

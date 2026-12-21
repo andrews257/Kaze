@@ -180,20 +180,22 @@ pub fn draw_today_tab(
         )?;
 
         let ref_rect = RectF::new(dw_card.x + dw_card.w - 34.0, dw_card.y + 10.0, 24.0, 24.0);
-        let ref_hover = state.hover_action == Some(HitAction::RefreshWeather);
+        let ref_hover = state.hover_t(HitAction::RefreshWeather);
         state.hit_regions.push(HitRegion {
             rect: ref_rect,
             action: HitAction::RefreshWeather,
         });
-        if ref_hover {
-            renderer.draw_rounded_card(ref_rect, 7.0, tokens.nav_pill_hover, None)?;
+        if ref_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= ref_hover;
+            renderer.draw_rounded_card(ref_rect, 7.0, bg, None)?;
         }
         let ref_cx = ref_rect.x + ref_rect.w * 0.5;
         let ref_cy = ref_rect.y + ref_rect.h * 0.5;
-        let ref_color = if weather.loading || ref_hover {
+        let ref_color = if weather.loading {
             tokens.accent
         } else {
-            tokens.text_muted
+            lerp_color(tokens.text_muted, tokens.accent, ref_hover)
         };
         if weather.loading {
             let rad = state.weather_spin_angle.to_radians();
@@ -443,10 +445,11 @@ pub fn draw_today_tab(
         tokens.card_rim_bottom,
     )?;
 
-    if state.focus_running || finished_recent {
+    let glow_t = state.toggle_t(HitAction::ToggleFocusTimer, state.focus_running || finished_recent);
+    if glow_t > 0.005 {
         renderer.push_clip(foc_card);
         let mut inner = tokens.accent;
-        inner.a = if finished_recent { 0.22 } else { 0.13 };
+        inner.a = (if finished_recent { 0.22 } else { 0.13 }) * glow_t;
         let mut outer = tokens.accent;
         outer.a = 0.0;
         renderer.draw_radial_glow(
@@ -629,7 +632,7 @@ pub fn draw_today_tab(
 
     if has_done {
         let clr_rect = RectF::new(todo_card.x + todo_card.w - 86.0, todo_card.y + 9.0, 74.0, 22.0);
-        let clr_hover = state.hover_action == Some(HitAction::ClearDoneTodos);
+        let clr_hover = state.hover_t(HitAction::ClearDoneTodos);
         state.hit_regions.push(HitRegion {
             rect: clr_rect,
             action: HitAction::ClearDoneTodos,
@@ -637,22 +640,14 @@ pub fn draw_today_tab(
         renderer.draw_rounded_card(
             clr_rect,
             7.0,
-            if clr_hover {
-                rgba(242, 95, 92, 0.22)
-            } else {
-                tokens.nav_pill_hover
-            },
+            lerp_color(tokens.nav_pill_hover, rgba(242, 95, 92, 0.22), clr_hover),
             None,
         )?;
         renderer.draw_text(
             "Clear Done",
             &renderer.font_small,
             clr_rect,
-            if clr_hover {
-                tokens.danger
-            } else {
-                tokens.text_secondary
-            },
+            lerp_color(tokens.text_secondary, tokens.danger, clr_hover),
             TextAlign::Center,
         )?;
     }
@@ -769,15 +764,11 @@ pub fn draw_today_tab(
             });
         }
 
-        let row_hover = state.hover_action == Some(HitAction::ToggleTodo(*id));
+        let row_hover = state.hover_t(HitAction::ToggleTodo(*id));
         renderer.draw_rounded_card(
             row,
             9.0,
-            if row_hover {
-                rgba(255, 255, 255, 0.065)
-            } else {
-                rgba(255, 255, 255, 0.03)
-            },
+            lerp_color(rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.065), row_hover),
             Some(tokens.card_rim_bottom),
         )?;
 
@@ -830,20 +821,18 @@ pub fn draw_today_tab(
             TextAlign::LeftCenter,
         )?;
 
-        let del_hover = state.hover_action == Some(HitAction::DeleteTodo(*id));
-        if del_hover {
-            renderer.draw_rounded_card(del_rect, 6.0, rgba(242, 95, 92, 0.20), None)?;
+        let del_hover = state.hover_t(HitAction::DeleteTodo(*id));
+        if del_hover > 0.01 {
+            let mut bg = rgba(242, 95, 92, 0.20);
+            bg.a *= del_hover;
+            renderer.draw_rounded_card(del_rect, 6.0, bg, None)?;
         }
         icons::draw_close_x(
             renderer,
             del_rect.x + del_rect.w * 0.5,
             del_rect.y + del_rect.h * 0.5,
             3.4,
-            if del_hover {
-                tokens.danger
-            } else {
-                tokens.text_muted
-            },
+            lerp_color(tokens.text_muted, tokens.danger, del_hover),
         )?;
     }
 

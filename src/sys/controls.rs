@@ -1134,13 +1134,39 @@ fn set_lcd_brightness(percent: u8) -> bool {
     }
 }
 
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+static TARGET_BRIGHTNESS_HMONITOR: AtomicIsize = AtomicIsize::new(0);
+
+/// Sets the monitor handle targeted by DDC/CI brightness reads and writes.
+/// Passing a null handle falls back to the primary monitor.
+pub fn set_target_brightness_monitor(hmon_raw: isize) {
+    TARGET_BRIGHTNESS_HMONITOR.store(hmon_raw, Ordering::Relaxed);
+}
+
+fn target_brightness_hmonitor() -> windows::Win32::Graphics::Gdi::HMONITOR {
+    let raw = TARGET_BRIGHTNESS_HMONITOR.load(Ordering::Relaxed);
+    if raw != 0 {
+        windows::Win32::Graphics::Gdi::HMONITOR(raw as *mut _)
+    } else {
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+    }
+}
+
 fn read_ddc_brightness() -> Option<u8> {
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut hmon = target_brightness_hmonitor();
         let mut count = 0u32;
-        GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).ok()?;
-        if count == 0 {
-            return None;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
+            let fallback = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if fallback == hmon {
+                return None;
+            }
+            hmon = fallback;
+            GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).ok()?;
+            if count == 0 {
+                return None;
+            }
         }
         let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
         GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).ok()?;
@@ -1162,10 +1188,17 @@ fn read_ddc_brightness() -> Option<u8> {
 
 fn set_ddc_brightness(percent: u8) {
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut hmon = target_brightness_hmonitor();
         let mut count = 0u32;
         if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
-            return;
+            let fallback = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if fallback == hmon {
+                return;
+            }
+            hmon = fallback;
+            if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
+                return;
+            }
         }
         let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
         if GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).is_err() {

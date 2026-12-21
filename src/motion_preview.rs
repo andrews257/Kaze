@@ -3,6 +3,7 @@
 use crate::sys::fullscreen::primary_monitor_rect;
 use super::*;
 use crate::sys::{lyrics::LyricLine, media::DecodedThumb};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, w, l)

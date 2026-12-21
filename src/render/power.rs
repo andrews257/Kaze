@@ -66,27 +66,31 @@ pub fn draw_power_tab(
         };
         renderer.draw_glass_card(draw_card, 13.0, ft, fb, rt, rb)?;
 
+        let sel_t = state.toggle_t(hit_action, selected);
         let badge = RectF::new(card.x + (card.w - 36.0) * 0.5, card.y + 13.0, 36.0, 36.0);
-        let badge_fill = if selected {
-            if action.is_destructive() {
-                tokens.danger
-            } else {
-                tokens.accent
-            }
-        } else if *action == PowerAction::Shutdown {
+        let base_badge = if *action == PowerAction::Shutdown {
             rgba(242, 95, 92, 0.16)
         } else {
             tokens.nav_pill_hover
         };
-        renderer.draw_rounded_card(badge, 11.0, badge_fill, None)?;
+        let sel_badge = if action.is_destructive() {
+            tokens.danger
+        } else {
+            tokens.accent
+        };
+        renderer.draw_rounded_card(
+            badge,
+            11.0,
+            lerp_color(base_badge, sel_badge, sel_t),
+            None,
+        )?;
 
-        let icon_color = if selected {
-            tokens.accent_text_on
-        } else if *action == PowerAction::Shutdown {
+        let base_icon = if *action == PowerAction::Shutdown {
             tokens.danger
         } else {
             tokens.text_primary
         };
+        let icon_color = lerp_color(base_icon, tokens.accent_text_on, sel_t);
         let icx = badge.x + badge.w * 0.5;
         let icy = badge.y + badge.h * 0.5;
         match action {
@@ -103,19 +107,16 @@ pub fn draw_power_tab(
             tokens.text_primary,
             TextAlign::Center,
         )?;
+        let sel_sub = if action.is_destructive() {
+            tokens.danger
+        } else {
+            tokens.accent
+        };
         renderer.draw_text(
             action.subtitle(),
             &renderer.font_small,
             RectF::new(card.x + 8.0, card.y + 71.0, card.w - 16.0, 14.0),
-            if selected {
-                if action.is_destructive() {
-                    tokens.danger
-                } else {
-                    tokens.accent
-                }
-            } else {
-                tokens.text_muted
-            },
+            lerp_color(tokens.text_muted, sel_sub, sel_t),
             TextAlign::Center,
         )?;
     }

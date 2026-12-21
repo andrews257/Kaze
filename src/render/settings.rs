@@ -327,20 +327,23 @@ impl SettingsView<'_> {
             let hit = RectF::new(x + index as f32 * 35.0, panel.y + 34.0, 32.0, 34.0);
             let action = HitAction::SelectAccent(preset);
             let selected = !state.config.accent_from_wallpaper && state.config.accent == preset;
-            let hovered = state.hover_action == Some(action);
+            let hovered = state.hover_t(action);
             state.hit_regions.push(HitRegion { rect: hit, action });
-            if hovered {
+            if hovered > 0.5 {
                 (source, color) = (name, preset);
             }
-            let ring = if selected || hovered {
-                Some(t.text_primary)
+            let ring_t = if selected { 1.0 } else { hovered };
+            let ring = if ring_t > 0.01 {
+                let mut rc = t.text_primary;
+                rc.a *= ring_t;
+                Some(rc)
             } else {
                 None
             };
             self.disc(
                 hit.x + 16.0,
                 hit.y + 17.0,
-                10.0,
+                10.0 + hovered * 0.8,
                 rgb_with_alpha(preset, 1.0),
                 ring,
             )?;
@@ -433,7 +436,7 @@ impl SettingsView<'_> {
         let vis_h = 212.0;
         let startup_h = 158.0;
         let hk_h = 84.0;
-        let mon_rows = 1 + state.monitors.len();
+        let mon_rows = 2 + state.monitors.len();
         let mon_row_h = 40.0;
         let mon_stride = 45.0;
         let mon_h = 40.0 + (mon_rows as f32) * mon_stride;
@@ -582,16 +585,17 @@ impl SettingsView<'_> {
                 "Preferred monitor",
                 RectF::new(x, mon_card.y + 8.0, 160.0, 22.0),
             )?;
-            let pref_unplugged = state
-                .config
-                .preferred_monitor
-                .as_deref()
-                .is_some_and(|pref| {
-                    !state
-                        .monitors
-                        .iter()
-                        .any(|m| m.device_name.eq_ignore_ascii_case(pref))
-                });
+            let pref_unplugged = state.config.monitor_mode == crate::config::MonitorMode::Pinned
+                && state
+                    .config
+                    .preferred_monitor
+                    .as_deref()
+                    .is_some_and(|pref| {
+                        !state
+                            .monitors
+                            .iter()
+                            .any(|m| m.device_name.eq_ignore_ascii_case(pref))
+                    });
             if pref_unplugged {
                 r.draw_text(
                     "Saved display unplugged · using Primary",
@@ -649,11 +653,16 @@ impl SettingsView<'_> {
                 let text_col = lerp_color(t.text_secondary, t.text_primary, proximity);
                 let (title, detail) = if i == 0 {
                     (
+                        "Follow cursor & active monitor".to_string(),
+                        "Follows your active app and top-edge hover. Cycle: Ctrl+Alt+M.".to_string(),
+                    )
+                } else if i == 1 {
+                    (
                         "Primary display".to_string(),
                         "Follows your Windows primary monitor.".to_string(),
                     )
                 } else {
-                    let m = &state.monitors[i - 1];
+                    let m = &state.monitors[i - 2];
                     let detail = if m.is_primary {
                         "Pinned to this monitor (currently Primary)."
                     } else {

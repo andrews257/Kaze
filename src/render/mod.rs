@@ -2429,21 +2429,6 @@ impl GlassRenderer {
         Ok(())
     }
 
-    /// Draws single-line text input contents with a crisp blinking caret (including trailing spaces).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_input(
-        &self,
-        text: &str,
-        placeholder: &str,
-        focused: bool,
-        caret_visible: bool,
-        rect: RectF,
-        tokens: &ThemeTokens,
-    ) -> Result<()> {
-        let end = text.chars().count();
-        self.draw_text_input_edited(text, placeholder, focused, caret_visible, end, None, rect, tokens)
-    }
-
     /// Draws single-line text input contents with live cursor position and optional selection highlight.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_input_edited(

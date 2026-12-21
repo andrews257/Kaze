@@ -7,9 +7,10 @@ use crate::sys::audio::{
 };
 use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
 use crate::sys::controls::{
-    connect_wifi_network, pair_bluetooth_device, read_controls_snapshot, scan_bluetooth_devices,
-    scan_wifi_networks, set_brightness, set_keep_awake, toggle_bluetooth_device, toggle_dark_mode,
-    toggle_night_light, toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
+    connect_wifi_network, pair_bluetooth_device, read_brightness, read_controls_snapshot,
+    scan_bluetooth_devices, scan_wifi_networks, set_brightness, set_keep_awake,
+    set_target_brightness_monitor, toggle_bluetooth_device, toggle_dark_mode, toggle_night_light,
+    toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
 };
 use crate::sys::lyrics::{fetch_synced_lyrics_outcome, LyricLine, LyricsFetchOutcome, TrackLyrics};
 use crate::sys::media::{MediaController, MediaState};
@@ -175,6 +176,7 @@ pub enum SystemCommand {
     ToggleDarkMode,
     ToggleKeepAwake,
     SetBrightness(u8),
+    SetTargetMonitor(isize),
     ScanWifi(bool),
     ConnectWifi {
         ssid: String,
@@ -1125,6 +1127,12 @@ impl SystemWorker {
             SystemCommand::SetBrightness(b) => {
                 set_brightness(b);
                 controls.brightness = Some(b.min(100));
+            }
+            SystemCommand::SetTargetMonitor(hmon_raw) => {
+                set_target_brightness_monitor(hmon_raw);
+                if let Some(b) = read_brightness() {
+                    controls.brightness = Some(b);
+                }
             }
             SystemCommand::ScanWifi(rescan) => {
                 let gen = wifi_scan_gen.fetch_add(1, Ordering::SeqCst) + 1;

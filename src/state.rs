@@ -1,5 +1,6 @@
 use crate::config::{
-    AppConfig, AppearanceMode, LyricsLayout, Posture, RgbColor, ToggleHotkey, VisibilityMode,
+    AppConfig, AppearanceMode, LyricsLayout, MonitorMode, Posture, RgbColor, ToggleHotkey,
+    VisibilityMode,
 };
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::fullscreen::{resolve_monitor_index, MonitorEntry};
@@ -483,6 +484,7 @@ pub enum HitAction {
     VolumeSlider,
     MicVolumeSlider,
     BrightnessSlider,
+    CycleBrightnessMonitor(i8),
     MediaPlayPause,
     MediaNext,
     MediaPrev,
@@ -840,6 +842,7 @@ pub struct AppState {
     pub anim_w: f32,
     pub anim_h: f32,
     pub hide_progress: f32,
+    pub monitor_switching: bool,
     pub expand_progress: f32,
     pub spring_w: Spring,
     pub spring_h: Spring,
@@ -885,6 +888,8 @@ pub struct AppState {
     pub frost_anim: f32,
     pub volume_anim: f32,
     pub brightness_anim: f32,
+    pub active_monitor_device: String,
+    pub brightness_monitor_override: Option<String>,
     pub mic_volume_anim: f32,
     pub cpu_anim: f32,
     pub gpu_anim: f32,
@@ -1088,6 +1093,7 @@ impl AppState {
             anim_w: metrics::COMPACT_WIDTH,
             anim_h: metrics::COMPACT_HEIGHT,
             hide_progress: 0.0,
+            monitor_switching: false,
             expand_progress: 0.0,
             spring_w: Spring::new(metrics::COMPACT_WIDTH),
             spring_h: Spring::new(metrics::COMPACT_HEIGHT),
@@ -1127,6 +1133,8 @@ impl AppState {
             frost_anim: init_frost,
             volume_anim: 0.5,
             brightness_anim: 0.5,
+            active_monitor_device: String::new(),
+            brightness_monitor_override: None,
             mic_volume_anim: 0.8,
             cpu_anim: 0.0,
             gpu_anim: 0.0,
@@ -1819,13 +1827,34 @@ impl AppState {
         self.update_confirm_open = false;
     }
 
+    /// Returns the 0-based index in `self.monitors` currently targeted by the brightness slider.
+    pub fn brightness_monitor_index(&self) -> usize {
+        if self.monitors.is_empty() {
+            return 0;
+        }
+        let target = self
+            .brightness_monitor_override
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.active_monitor_device.as_str());
+        self.monitors
+            .iter()
+            .position(|m| m.device_name.eq_ignore_ascii_case(target))
+            .or_else(|| self.monitors.iter().position(|m| m.is_primary))
+            .unwrap_or(0)
+    }
+
     pub fn preferred_monitor_slot(&self) -> f32 {
-        match self.config.preferred_monitor.as_deref() {
-            None => 0.0,
-            Some(pref) => resolve_monitor_index(&self.monitors, Some(pref))
-                .filter(|&idx| self.monitors[idx].device_name.eq_ignore_ascii_case(pref))
-                .map(|idx| (idx + 1) as f32)
-                .unwrap_or(0.0),
+        match self.config.monitor_mode {
+            MonitorMode::FollowActive => 0.0,
+            MonitorMode::Primary => 1.0,
+            MonitorMode::Pinned => match self.config.preferred_monitor.as_deref() {
+                None => 1.0,
+                Some(pref) => resolve_monitor_index(&self.monitors, Some(pref))
+                    .filter(|&idx| self.monitors[idx].device_name.eq_ignore_ascii_case(pref))
+                    .map(|idx| (idx + 2) as f32)
+                    .unwrap_or(1.0),
+            },
         }
     }
 
@@ -2002,6 +2031,9 @@ impl AppState {
     }
 
     pub fn should_hide(&self) -> bool {
+        if self.monitor_switching {
+            return true;
+        }
         if self.expanded
             || self.is_lyrics_sticky()
             || self.is_battery_banner_active()

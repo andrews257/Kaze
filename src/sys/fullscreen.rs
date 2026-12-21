@@ -118,6 +118,86 @@ pub fn resolve_monitor_index(monitors: &[MonitorEntry], preferred: Option<&str>)
     monitors.iter().position(|m| m.is_primary).or(Some(0))
 }
 
+/// Resolves `(HMONITOR, rcMonitor, dpi_scale)` for a known monitor handle.
+pub fn resolve_monitor_by_hmon(hmon: HMONITOR) -> Option<(HMONITOR, RECT, f32)> {
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            Some((hmon, info.rcMonitor, monitor_dpi_scale(hmon)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the monitor currently containing the mouse cursor, without full enumeration.
+pub fn cursor_monitor() -> Option<(HMONITOR, RECT, f32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        resolve_monitor_by_hmon(hmon)
+    }
+}
+
+/// Returns the monitor hosting the current foreground window (ignoring Kaze itself).
+pub fn foreground_monitor(self_hwnd: HWND) -> Option<(HMONITOR, RECT, f32)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == self_hwnd {
+            return None;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        resolve_monitor_by_hmon(hmon)
+    }
+}
+
+/// Resolves the monitor handle for a Win32 device name (e.g. `\\.\DISPLAY2`).
+pub fn hmon_for_device(device_name: &str) -> Option<HMONITOR> {
+    enumerate_raw_monitors()
+        .into_iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(device_name))
+        .map(|m| m.hmon)
+}
+
+/// Returns the Win32 device name (e.g. `\\.\DISPLAY1`) for a monitor handle.
+pub fn device_name_for_hmon(hmon: HMONITOR) -> Option<String> {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, (&mut info.monitorInfo as *mut MONITORINFO).cast()).as_bool() {
+            let len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            Some(String::from_utf16_lossy(&info.szDevice[..len]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the next connected monitor after `current` in left-to-right (primary-first) order.
+pub fn next_monitor_after(current: HMONITOR) -> Option<(HMONITOR, RECT, f32, String)> {
+    let raw = enumerate_raw_monitors();
+    if raw.is_empty() {
+        return None;
+    }
+    let idx = raw
+        .iter()
+        .position(|m| m.hmon == current)
+        .map(|i| (i + 1) % raw.len())
+        .unwrap_or(0);
+    let m = &raw[idx];
+    Some((m.hmon, m.rect, monitor_dpi_scale(m.hmon), m.device_name.clone()))
+}
+
 /// Resolves the target monitor handle, bounds (`rcMonitor`), and effective DPI scale.
 /// Falls back to the primary monitor if `preferred` is `None` or unplugged.
 pub fn resolve_target_monitor(preferred: Option<&str>) -> (HMONITOR, RECT, f32) {
@@ -181,15 +261,6 @@ pub fn primary_monitor_rect() -> RECT {
 /// Desktop/home screen and floating/snapped windows return false.
 pub fn is_fullscreen_app_active(self_hwnd: HWND, target_hmon: HMONITOR) -> bool {
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_BUSY
-                || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_PRESENTATION_MODE
-            {
-                return true;
-            }
-        }
-
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == self_hwnd {
             return false;
@@ -217,9 +288,19 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND, target_hmon: HMONITOR) -> bool 
             }
         }
 
+        // Only consider fullscreen/busy state when the foreground app is on Kaze's target monitor.
         let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if hmon != target_hmon {
             return false;
+        }
+
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
         }
 
         let mut win_rect = RECT::default();
@@ -291,7 +372,7 @@ pub fn is_cursor_in_top_trigger(
                 && pt.y as f32 >= top
                 && pt.y as f32 <= top + h
         } else {
-            let half_trigger = ((trigger_width_dips * dpi_scale) * 0.5).max(140.0);
+            let half_trigger = ((trigger_width_dips * 0.5).max(140.0)) * dpi_scale;
             pt.x as f32 >= mon_cx - half_trigger
                 && pt.x as f32 <= mon_cx + half_trigger
                 && pt.y as f32 >= top

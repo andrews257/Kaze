@@ -82,24 +82,22 @@ pub fn draw_apps_tab(
 
     if has_query {
         let x_rect = RectF::new(search_rect.x + search_rect.w - 26.0, search_rect.y + 4.0, 22.0, 24.0);
-        let x_hover = state.hover_action == Some(HitAction::ClearAppsSearch);
+        let x_hover = state.hover_t(HitAction::ClearAppsSearch);
         state.hit_regions.push(HitRegion {
             rect: x_rect,
             action: HitAction::ClearAppsSearch,
         });
-        if x_hover {
-            renderer.draw_rounded_card(x_rect, 6.0, tokens.nav_pill_hover, None)?;
+        if x_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= x_hover;
+            renderer.draw_rounded_card(x_rect, 6.0, bg, None)?;
         }
         icons::draw_close_x(
             renderer,
             x_rect.x + x_rect.w * 0.5,
             x_rect.y + x_rect.h * 0.5,
             3.5,
-            if x_hover {
-                tokens.text_primary
-            } else {
-                tokens.text_muted
-            },
+            lerp_color(tokens.text_muted, tokens.text_primary, x_hover),
         )?;
     }
 

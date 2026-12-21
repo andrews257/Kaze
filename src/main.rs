@@ -9,11 +9,13 @@ mod theme;
 #[cfg(any(test, feature = "motion-preview"))]
 mod motion_preview;
 
-use crate::config::{AppConfig, LyricsLayout, RgbColor, VisibilityMode};
+use crate::config::{AppConfig, LyricsLayout, MonitorMode, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
 use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId, FEEDBACK_LIMIT};
 use crate::sys::fullscreen::{
-    is_cursor_in_top_trigger, is_fullscreen_app_active, list_monitors, resolve_target_monitor,
+    cursor_monitor, device_name_for_hmon, foreground_monitor, hmon_for_device,
+    is_cursor_in_top_trigger, is_fullscreen_app_active, list_monitors, next_monitor_after,
+    resolve_target_monitor,
 };
 use crate::sys::lyrics::LyricOffsetStore;
 use crate::sys::power::read_power_status;
@@ -24,8 +26,9 @@ use crate::sys::shelf::{
 use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::startup::sync_startup_registration;
 use crate::sys::tray::{
-    taskbar_created_message, TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND,
-    CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
+    taskbar_created_message, TrayIcon, CMD_MON_FOLLOW, CMD_MON_PIN_BASE, CMD_MON_PRIMARY,
+    CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
+    CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
 use crate::sys::feedback::{self, FeedbackStatus, WM_FEEDBACK_REPLIES, WM_FEEDBACK_RESULT};
 use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
@@ -42,7 +45,7 @@ use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HMONITOR, PAINTSTRUCT};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
@@ -52,7 +55,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
@@ -77,6 +80,7 @@ const TIMER_ANIM: usize = 1;
 const TIMER_MONITOR: usize = 2;
 const TIMER_CARET: usize = 3;
 const HOTKEY_TOGGLE_ID: i32 = 1;
+const HOTKEY_CYCLE_MONITOR_ID: i32 = 2;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -156,6 +160,8 @@ struct Runtime {
     taskbar_created_msg: u32,
     worker: SystemWorker,
     updater: UpdateService,
+    target_hmon: HMONITOR,
+    pending_monitor: Option<(HMONITOR, RECT, f32)>,
     dpi_scale: f32,
     monitor_rect: RECT,
     anim_timer_active: bool,
@@ -341,9 +347,10 @@ unsafe extern "system" fn wnd_proc(
             state.anim_h = init_ch;
             state.spring_w.set(init_cw);
             state.spring_h.set(init_ch);
-            let (target_hmon, mon, dpi_scale) =
-                resolve_target_monitor(state.config.preferred_monitor.as_deref());
+            let (target_hmon, mon, dpi_scale) = resolve_initial_monitor(hwnd, &state.config);
             state.monitors = list_monitors();
+            state.active_monitor_device =
+                device_name_for_hmon(target_hmon).unwrap_or_default();
             let monitor_slot = state.preferred_monitor_slot();
             state.monitor_pill.set(monitor_slot, monitor_slot + 1.0);
 
@@ -355,6 +362,9 @@ unsafe extern "system" fn wnd_proc(
             let tray = Some(TrayIcon::new(hwnd));
             let taskbar_created_msg = taskbar_created_message();
             let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
+            let _ = worker
+                .tx
+                .send(SystemCommand::SetTargetMonitor(target_hmon.0 as isize));
             let updater = UpdateService::start(hwnd, init_auto_updates);
             let _ = AddClipboardFormatListener(hwnd);
 
@@ -388,6 +398,8 @@ unsafe extern "system" fn wnd_proc(
                     taskbar_created_msg,
                     worker,
                     updater,
+                    target_hmon,
+                    pending_monitor: None,
                     dpi_scale,
                     monitor_rect: mon,
                     anim_timer_active: false,
@@ -904,17 +916,7 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
-                        let (target_hmon, mon, dpi_scale) =
-                            resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
-                        rt.monitor_rect = mon;
-                        rt.dpi_scale = dpi_scale;
-                        rt.state.monitors = list_monitors();
-                        rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
-                        rt.renderer.invalidate_surface();
-                        rt.render_retry_after = None;
-                        rt.state.dirty = true;
-                        sync_window_visibility(rt);
-                        ensure_anim_timer(rt);
+                        refresh_target_monitor(rt, true);
                     }
                     sync_live_power(rt);
                 }
@@ -1336,20 +1338,34 @@ unsafe extern "system" fn wnd_proc(
                     .is_ok()
                 {
                     let menu_args = RUNTIME.with(|cell| {
-                        let borrow = cell.borrow();
-                        let rt = borrow.as_ref()?;
+                        let mut borrow = cell.borrow_mut();
+                        let rt = borrow.as_mut()?;
                         rt.tray.as_ref()?;
+                        rt.state.monitors = list_monitors();
                         Some((
                             rt.hwnd,
                             rt.state.config.visibility_mode,
                             rt.state.expanded,
                             rt.state.config.launch_on_startup,
+                            rt.state.config.monitor_mode,
+                            rt.state.config.preferred_monitor.clone(),
+                            rt.state.monitors.clone(),
                         ))
                     });
                     // Drop the RUNTIME borrow before TrackPopupMenu pumps modal messages.
-                    let cmd = menu_args.and_then(|(hwnd, mode, expanded, startup)| {
-                        TrayIcon::show_context_menu_for_hwnd(hwnd, mode, expanded, startup)
-                    });
+                    let cmd = menu_args.and_then(
+                        |(hwnd, mode, expanded, startup, mon_mode, pref_mon, monitors)| {
+                            TrayIcon::show_context_menu_for_hwnd(
+                                hwnd,
+                                mode,
+                                expanded,
+                                startup,
+                                mon_mode,
+                                pref_mon.as_deref(),
+                                &monitors,
+                            )
+                        },
+                    );
                     TRAY_MENU_OPEN.store(false, Ordering::Release);
                     if let Some(cmd) = cmd {
                         handle_tray_command(cmd);
@@ -1362,17 +1378,7 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(rt) = borrow.as_mut() {
-                    let (target_hmon, mon, dpi_scale) =
-                        resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
-                    rt.dpi_scale = dpi_scale;
-                    rt.monitor_rect = mon;
-                    rt.state.monitors = list_monitors();
-                    rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
-                    rt.renderer.invalidate_surface();
-                    rt.render_retry_after = None;
-                    rt.state.dirty = true;
-                    sync_window_visibility(rt);
-                    ensure_anim_timer(rt);
+                    refresh_target_monitor(rt, true);
                 }
             });
             LRESULT(0)
@@ -1388,7 +1394,8 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
+            let id = wparam.0 as i32;
+            if id == HOTKEY_TOGGLE_ID {
                 RUNTIME.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(rt) = borrow.as_mut() else {
@@ -1397,6 +1404,15 @@ unsafe extern "system" fn wnd_proc(
                     if rt.state.expanded {
                         collapse_panel(rt);
                     } else {
+                        if rt.state.config.monitor_mode == MonitorMode::FollowActive {
+                            if let Some((hmon, mon, dpi)) =
+                                cursor_monitor().or_else(|| foreground_monitor(rt.hwnd))
+                            {
+                                if hmon != rt.target_hmon {
+                                    apply_target_monitor(rt, hmon, mon, dpi);
+                                }
+                            }
+                        }
                         if !rt.window_visible {
                             rt.state.peeking = true;
                             let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
@@ -1407,11 +1423,20 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ensure_anim_timer(rt);
                 });
+            } else if id == HOTKEY_CYCLE_MONITOR_ID {
+                RUNTIME.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else {
+                        return;
+                    };
+                    cycle_to_next_monitor(rt);
+                });
             }
             LRESULT(0)
         }
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_CYCLE_MONITOR_ID);
             RUNTIME.with(|cell| {
                 if let Ok(borrow) = cell.try_borrow() {
                     if let Some(rt) = borrow.as_ref() {
@@ -1567,6 +1592,14 @@ unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
 unsafe fn tick_animation(rt: &mut Runtime) {
     rt.renderer.sync_compact_lyric_width(&mut rt.state);
     rt.state.step_animations();
+    if rt.state.monitor_switching && rt.state.hide_progress >= 0.985 {
+        rt.state.monitor_switching = false;
+        if let Some((hmon, mon, dpi)) = rt.pending_monitor.take() {
+            rt.state.hide_progress = 1.0;
+            rt.state.spring_hide.set(1.0);
+            commit_target_monitor(rt, hmon, mon, dpi);
+        }
+    }
     sync_window_visibility(rt);
     if rt.window_visible {
         let ready = rt
@@ -1625,10 +1658,22 @@ fn maybe_check_feedback_replies(rt: &mut Runtime, force: bool) {
 }
 
 unsafe fn tick_monitor(rt: &mut Runtime) {
-    let (target_hmon, mon, dpi_scale) =
-        resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
-    rt.monitor_rect = mon;
-    rt.dpi_scale = dpi_scale;
+    // 0. In FollowActive mode, follow the active foreground monitor cheaply (no full enumeration).
+    if rt.state.config.monitor_mode == MonitorMode::FollowActive
+        && !rt.state.expanded
+        && rt.state.active_drag.is_none()
+        && !rt.shelf_dragging_out.load(Ordering::Relaxed)
+        && !rt.state.peeking
+    {
+        if let Some((hmon, mon, dpi_scale)) = foreground_monitor(rt.hwnd) {
+            if hmon != rt.target_hmon {
+                apply_target_monitor(rt, hmon, mon, dpi_scale);
+            }
+        }
+    }
+
+    let target_hmon = rt.target_hmon;
+    let mon = rt.monitor_rect;
 
     if rt.state.settings_open && rt.state.settings_section == SettingsSection::Feedback {
         let rem = feedback::cooldown_remaining(rt.state.feedback_cooldown_until, Instant::now());
@@ -1683,15 +1728,24 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     if needs_peek_check {
         let (cw, ch) = rt.state.compact_target_size();
+        let (probe_hmon, probe_mon, probe_dpi) =
+            if rt.state.config.monitor_mode == MonitorMode::FollowActive && !rt.state.peeking {
+                cursor_monitor().unwrap_or((target_hmon, mon, rt.dpi_scale))
+            } else {
+                (target_hmon, mon, rt.dpi_scale)
+            };
         let in_zone = is_cursor_in_top_trigger(
-            mon,
-            rt.dpi_scale,
+            probe_mon,
+            probe_dpi,
             rt.state.config.hover_trigger_width,
             cw,
             ch,
             rt.state.peeking,
         );
         if in_zone {
+            if probe_hmon != rt.target_hmon {
+                apply_target_monitor(rt, probe_hmon, probe_mon, probe_dpi);
+            }
             rt.state.peek_grace_until = Some(Instant::now() + Duration::from_millis(360));
             if !rt.state.peeking {
                 rt.state.peeking = true;
@@ -1819,6 +1873,84 @@ unsafe fn sync_live_power(rt: &mut Runtime) {
     }
 }
 
+fn resolve_initial_monitor(hwnd: HWND, config: &AppConfig) -> (HMONITOR, RECT, f32) {
+    match config.monitor_mode {
+        MonitorMode::FollowActive => foreground_monitor(hwnd)
+            .or_else(cursor_monitor)
+            .unwrap_or_else(|| resolve_target_monitor(None)),
+        MonitorMode::Primary => resolve_target_monitor(None),
+        MonitorMode::Pinned => resolve_target_monitor(config.preferred_monitor.as_deref()),
+    }
+}
+
+unsafe fn commit_target_monitor(
+    rt: &mut Runtime,
+    target_hmon: HMONITOR,
+    mon: RECT,
+    dpi_scale: f32,
+) {
+    let changed_hmon = rt.target_hmon != target_hmon;
+    rt.target_hmon = target_hmon;
+    rt.monitor_rect = mon;
+    rt.dpi_scale = dpi_scale;
+    rt.state.active_monitor_device = device_name_for_hmon(target_hmon).unwrap_or_default();
+    if changed_hmon && rt.state.brightness_monitor_override.is_none() {
+        let _ = rt
+            .worker
+            .tx
+            .send(SystemCommand::SetTargetMonitor(target_hmon.0 as isize));
+    }
+    rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
+    rt.renderer.invalidate_surface();
+    rt.render_retry_after = None;
+    rt.state.dirty = true;
+    sync_window_visibility(rt);
+    ensure_anim_timer(rt);
+}
+
+unsafe fn apply_target_monitor(
+    rt: &mut Runtime,
+    target_hmon: HMONITOR,
+    mon: RECT,
+    dpi_scale: f32,
+) {
+    if target_hmon == rt.target_hmon {
+        rt.pending_monitor = None;
+        rt.state.monitor_switching = false;
+        commit_target_monitor(rt, target_hmon, mon, dpi_scale);
+        return;
+    }
+    if rt.window_visible && rt.state.hide_progress < 0.92 {
+        rt.pending_monitor = Some((target_hmon, mon, dpi_scale));
+        rt.state.monitor_switching = true;
+        rt.state.dirty = true;
+        ensure_anim_timer(rt);
+    } else {
+        rt.pending_monitor = None;
+        rt.state.monitor_switching = false;
+        commit_target_monitor(rt, target_hmon, mon, dpi_scale);
+    }
+}
+
+unsafe fn refresh_target_monitor(rt: &mut Runtime, refresh_list: bool) {
+    if refresh_list {
+        rt.state.monitors = list_monitors();
+    }
+    let (target_hmon, mon, dpi_scale) = resolve_initial_monitor(rt.hwnd, &rt.state.config);
+    apply_target_monitor(rt, target_hmon, mon, dpi_scale);
+}
+
+unsafe fn cycle_to_next_monitor(rt: &mut Runtime) {
+    let Some((hmon, mon, dpi_scale, device_name)) = next_monitor_after(rt.target_hmon) else {
+        return;
+    };
+    rt.state.monitors = list_monitors();
+    rt.state.config.monitor_mode = MonitorMode::Pinned;
+    rt.state.config.preferred_monitor = Some(device_name);
+    rt.state.config.save();
+    apply_target_monitor(rt, hmon, mon, dpi_scale);
+}
+
 unsafe fn sync_global_hotkey(hwnd: HWND, state: &mut AppState) {
     let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
     if let Some((mods, vk)) = state.config.toggle_hotkey.registration() {
@@ -1832,6 +1964,18 @@ unsafe fn sync_global_hotkey(hwnd: HWND, state: &mut AppState) {
     } else {
         state.hotkey_error = None;
     }
+    // Register Ctrl+Alt+M to cycle Kaze to the next connected monitor.
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_M: u32 = 0x4D;
+    let _ = UnregisterHotKey(hwnd, HOTKEY_CYCLE_MONITOR_ID);
+    let _ = RegisterHotKey(
+        hwnd,
+        HOTKEY_CYCLE_MONITOR_ID,
+        HOT_KEY_MODIFIERS(MOD_CONTROL | MOD_ALT | MOD_NOREPEAT),
+        VK_M,
+    );
 }
 
 fn handle_common_text_keydown(
@@ -2236,26 +2380,27 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::SetPreferredMonitor(idx) => {
-            rt.state.monitors = list_monitors();
-            rt.state.config.preferred_monitor = if idx == 0 {
-                None
-            } else {
-                rt.state
-                    .monitors
-                    .get(idx - 1)
-                    .map(|m| m.device_name.clone())
-            };
+            // Use the snapshot shown when the row was clicked (avoids index mismatch on hot-plug).
+            match idx {
+                0 => {
+                    rt.state.config.monitor_mode = MonitorMode::FollowActive;
+                    rt.state.config.preferred_monitor = None;
+                }
+                1 => {
+                    rt.state.config.monitor_mode = MonitorMode::Primary;
+                    rt.state.config.preferred_monitor = None;
+                }
+                _ => {
+                    if let Some(m) = rt.state.monitors.get(idx - 2) {
+                        rt.state.config.monitor_mode = MonitorMode::Pinned;
+                        rt.state.config.preferred_monitor = Some(m.device_name.clone());
+                    } else {
+                        return;
+                    }
+                }
+            }
             rt.state.config.save();
-            let (target_hmon, mon, dpi_scale) =
-                resolve_target_monitor(rt.state.config.preferred_monitor.as_deref());
-            rt.monitor_rect = mon;
-            rt.dpi_scale = dpi_scale;
-            rt.state.fullscreen_active = is_fullscreen_app_active(rt.hwnd, target_hmon);
-            rt.renderer.invalidate_surface();
-            rt.render_retry_after = None;
-            rt.state.dirty = true;
-            sync_window_visibility(rt);
-            ensure_anim_timer(rt);
+            refresh_target_monitor(rt, true);
         }
         HitAction::SetPosture(posture) => {
             rt.state.config.posture = posture;
@@ -2313,6 +2458,27 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.live.controls.brightness = Some(pct);
                 rt.last_brightness_sent = Some(pct);
                 let _ = rt.worker.tx.send(SystemCommand::SetBrightness(pct));
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        }
+        HitAction::CycleBrightnessMonitor(dir) => {
+            let count = rt.state.monitors.len();
+            if count > 1 {
+                let cur = rt.state.brightness_monitor_index();
+                let next = (cur as isize + dir as isize).rem_euclid(count as isize) as usize;
+                let dev = rt.state.monitors[next].device_name.clone();
+                if dev.eq_ignore_ascii_case(&rt.state.active_monitor_device) {
+                    rt.state.brightness_monitor_override = None;
+                } else {
+                    rt.state.brightness_monitor_override = Some(dev.clone());
+                }
+                if let Some(hmon) = hmon_for_device(&dev) {
+                    let _ = rt
+                        .worker
+                        .tx
+                        .send(SystemCommand::SetTargetMonitor(hmon.0 as isize));
+                }
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
             }
@@ -3137,6 +3303,27 @@ unsafe fn handle_tray_command(cmd: u32) {
                 rt.state.config.save();
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
+            }
+            CMD_MON_FOLLOW => {
+                rt.state.config.monitor_mode = MonitorMode::FollowActive;
+                rt.state.config.preferred_monitor = None;
+                rt.state.config.save();
+                refresh_target_monitor(rt, true);
+            }
+            CMD_MON_PRIMARY => {
+                rt.state.config.monitor_mode = MonitorMode::Primary;
+                rt.state.config.preferred_monitor = None;
+                rt.state.config.save();
+                refresh_target_monitor(rt, true);
+            }
+            cmd if cmd >= CMD_MON_PIN_BASE && cmd < CMD_MON_PIN_BASE + 32 => {
+                let idx = (cmd - CMD_MON_PIN_BASE) as usize;
+                if let Some(m) = rt.state.monitors.get(idx) {
+                    rt.state.config.monitor_mode = MonitorMode::Pinned;
+                    rt.state.config.preferred_monitor = Some(m.device_name.clone());
+                    rt.state.config.save();
+                    refresh_target_monitor(rt, true);
+                }
             }
             CMD_TOGGLE_STARTUP => {
                 toggle_launch_on_startup(rt);

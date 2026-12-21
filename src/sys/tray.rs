@@ -1,4 +1,5 @@
-use crate::config::VisibilityMode;
+use crate::config::{MonitorMode, VisibilityMode};
+use crate::sys::fullscreen::MonitorEntry;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -8,8 +9,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
-    ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 use windows::core::{w, PCWSTR};
 
@@ -21,6 +22,9 @@ pub const CMD_VIS_SMART: u32 = 1003;
 pub const CMD_VIS_ALWAYS: u32 = 1004;
 pub const CMD_VIS_AUTOHIDE: u32 = 1005;
 pub const CMD_TOGGLE_STARTUP: u32 = 1006;
+pub const CMD_MON_FOLLOW: u32 = 1020;
+pub const CMD_MON_PRIMARY: u32 = 1021;
+pub const CMD_MON_PIN_BASE: u32 = 1030;
 pub const CMD_QUIT: u32 = 1099;
 
 pub fn taskbar_created_message() -> u32 {
@@ -71,6 +75,9 @@ impl TrayIcon {
         current_mode: VisibilityMode,
         expanded: bool,
         launch_on_startup: bool,
+        monitor_mode: MonitorMode,
+        preferred_monitor: Option<&str>,
+        monitors: &[MonitorEntry],
     ) -> Option<u32> {
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
@@ -117,6 +124,38 @@ impl TrayIcon {
                 "Auto-hide (top-edge hover)\0",
                 current_mode == VisibilityMode::AutoHideTopHover,
             );
+
+            if let Ok(mon_menu) = CreatePopupMenu() {
+                append_check_item(
+                    mon_menu,
+                    CMD_MON_FOLLOW,
+                    "Follow cursor & active monitor\0",
+                    monitor_mode == MonitorMode::FollowActive,
+                );
+                append_check_item(
+                    mon_menu,
+                    CMD_MON_PRIMARY,
+                    "Primary display\0",
+                    monitor_mode == MonitorMode::Primary,
+                );
+                if !monitors.is_empty() {
+                    let _ = AppendMenuW(mon_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    for (idx, m) in monitors.iter().enumerate() {
+                        let checked = monitor_mode == MonitorMode::Pinned
+                            && preferred_monitor
+                                .is_some_and(|p| m.device_name.eq_ignore_ascii_case(p));
+                        let label = format!("{}\0", m.label);
+                        append_check_item(mon_menu, CMD_MON_PIN_BASE + idx as u32, &label, checked);
+                    }
+                }
+                let mon_title: Vec<u16> = "Monitor\0".encode_utf16().collect();
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_POPUP,
+                    mon_menu.0 as usize,
+                    PCWSTR(mon_title.as_ptr()),
+                );
+            }
 
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 

@@ -212,24 +212,22 @@ fn draw_search_box(
 
     if has_query {
         let x_rect = RectF::new(rect.x + rect.w - 27.0, rect.y + 5.0, 22.0, 24.0);
-        let x_hover = state.hover_action == Some(HitAction::ClearClipSearch);
+        let x_hover = state.hover_t(HitAction::ClearClipSearch);
         state.hit_regions.push(HitRegion {
             rect: x_rect,
             action: HitAction::ClearClipSearch,
         });
-        if x_hover {
-            renderer.draw_rounded_card(x_rect, 6.0, tokens.nav_pill_hover, None)?;
+        if x_hover > 0.01 {
+            let mut bg = tokens.nav_pill_hover;
+            bg.a *= x_hover;
+            renderer.draw_rounded_card(x_rect, 6.0, bg, None)?;
         }
         icons::draw_close_x(
             renderer,
             x_rect.x + x_rect.w * 0.5,
             x_rect.y + x_rect.h * 0.5,
             3.4,
-            if x_hover {
-                tokens.text_primary
-            } else {
-                tokens.text_muted
-            },
+            lerp_color(tokens.text_muted, tokens.text_primary, x_hover),
         )?;
     }
 

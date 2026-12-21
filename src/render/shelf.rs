@@ -261,9 +261,10 @@ pub fn draw_shelf_tab(
                 });
             }
 
-            let hovered = state.hover_action == Some(drag_action);
-            let check_hover = state.hover_action == Some(check_action);
-            let rm_hover = state.hover_action == Some(rm_action);
+            let drag_t = state.hover_t(drag_action);
+            let check_t = state.hover_t(check_action);
+            let rm_t = state.hover_t(rm_action);
+            let hovered = drag_t > 0.5;
             renderer.draw_interactive_card(state, tile, 12.0, is_selected, drag_action, tokens)?;
 
             let icon_rect = RectF::new(tile.x + (tile.w - 34.0) * 0.5, tile.y + 10.0, 34.0, 34.0);
@@ -305,10 +306,10 @@ pub fn draw_shelf_tab(
                 &sub,
                 &renderer.font_small,
                 RectF::new(tile.x + 8.0, tile.y + 65.0, tile.w - 16.0, 14.0),
-                if hovered || is_selected {
+                if is_selected {
                     tokens.accent_text
                 } else {
-                    tokens.text_muted
+                    lerp_color(tokens.text_muted, tokens.accent_text, drag_t)
                 },
                 TextAlign::Center,
             )?;
@@ -316,17 +317,13 @@ pub fn draw_shelf_tab(
             // Top-right selection checkmark circle
             let check_bg = if is_selected {
                 tokens.accent
-            } else if check_hover {
-                tokens.nav_pill_hover
             } else {
-                tokens.surface_sunken
+                lerp_color(tokens.surface_sunken, tokens.nav_pill_hover, check_t)
             };
             let check_rim = if is_selected {
                 None
-            } else if check_hover {
-                Some(tokens.text_secondary)
             } else {
-                Some(tokens.surface_sunken_rim)
+                Some(lerp_color(tokens.surface_sunken_rim, tokens.text_secondary, check_t))
             };
             renderer.draw_rounded_card(check_rect, 9.0, check_bg, check_rim)?;
             if is_selected {
@@ -340,20 +337,21 @@ pub fn draw_shelf_tab(
             }
 
             // Top-left hover remove button (kept separate from the top-right checkmark)
-            if hovered || rm_hover || check_hover {
-                if rm_hover {
-                    renderer.draw_rounded_card(rm_rect, 6.0, rgba(242, 95, 92, 0.22), None)?;
+            let rm_show = drag_t.max(rm_t).max(check_t);
+            if rm_show > 0.01 {
+                if rm_t > 0.01 {
+                    let mut bg = rgba(242, 95, 92, 0.22);
+                    bg.a *= rm_t;
+                    renderer.draw_rounded_card(rm_rect, 6.0, bg, None)?;
                 }
+                let mut x_col = lerp_color(tokens.text_muted, tokens.danger, rm_t);
+                x_col.a *= rm_show;
                 icons::draw_close_x(
                     renderer,
                     rm_rect.x + rm_rect.w * 0.5,
                     rm_rect.y + rm_rect.h * 0.5,
                     3.2,
-                    if rm_hover {
-                        tokens.danger
-                    } else {
-                        tokens.text_muted
-                    },
+                    x_col,
                 )?;
             }
         }
