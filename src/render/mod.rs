@@ -11,7 +11,7 @@ pub mod stats;
 pub mod today;
 pub mod wallpaper;
 
-use crate::config::{AppearanceMode, Posture, RgbColor};
+use crate::config::{AppearanceMode, RgbColor};
 use crate::state::{AppState, HitAction, PanelView, RectF};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
@@ -691,7 +691,7 @@ impl GlassRenderer {
     // Allow four DIPs for spring overshoot and use an even width for centering.
     pub fn surface_size(scale: f32) -> (u32, u32) {
         let w = ((metrics::SPLIT_SIZE.0 + 4.0) * scale).ceil() as u32;
-        let h = ((metrics::SETTINGS_SIZE.1 + metrics::NOTCH_TOP_BLEED + 4.0) * scale).ceil();
+        let h = ((metrics::SETTINGS_SIZE.1 + metrics::NOTCH_TOP_BLEED + 6.0) * scale).ceil();
         ((w + 1) & !1, h as u32)
     }
 
@@ -720,13 +720,13 @@ impl GlassRenderer {
         Ok(())
     }
 
+    fn posture_top_bleed(state: &AppState) -> f32 {
+        (metrics::NOTCH_TOP_BLEED * (1.0 - state.posture_anim)).max(0.0)
+    }
+
     /// Visible shell size, including the portion above the monitor.
     pub fn canvas_size_dips(state: &AppState) -> (f32, f32) {
-        let top_bleed = match state.config.posture {
-            Posture::Notch => metrics::NOTCH_TOP_BLEED,
-            Posture::FloatingPill => 0.0,
-        };
-        (state.anim_w, state.anim_h + top_bleed)
+        (state.anim_w, state.anim_h + Self::posture_top_bleed(state))
     }
 
     /// Visible bounds used for outside clicks, independent of the larger backing surface.
@@ -742,14 +742,9 @@ impl GlassRenderer {
         let mon_cx = (monitor_rect.left + monitor_rect.right) / 2;
         let dst_x = mon_cx - px_w / 2;
 
-        let base_y = match state.config.posture {
-            Posture::Notch => {
-                monitor_rect.top - (metrics::NOTCH_TOP_BLEED * dpi_scale).round() as i32
-            }
-            Posture::FloatingPill => {
-                monitor_rect.top + (metrics::FLOATING_TOP_GAP * dpi_scale).round() as i32
-            }
-        };
+        let top_y_dips = -metrics::NOTCH_TOP_BLEED
+            + (metrics::NOTCH_TOP_BLEED + metrics::FLOATING_TOP_GAP) * state.posture_anim;
+        let base_y = monitor_rect.top + (top_y_dips * dpi_scale).round() as i32;
         let slide_px = (state.hide_progress * (px_h as f32 + 16.0 * dpi_scale)).round() as i32;
         (dst_x, base_y - slide_px, px_w, px_h)
     }
@@ -884,10 +879,7 @@ impl GlassRenderer {
         let (cw, ch) = Self::canvas_size_dips(state);
         // Keep the fractional center independent of the rounded Win32 region.
         self.content_left_px = (px_w as f32 - cw * dpi_scale) * 0.5;
-        let top_offset = match state.config.posture {
-            Posture::Notch => metrics::NOTCH_TOP_BLEED,
-            Posture::FloatingPill => 0.0,
-        };
+        let top_offset = Self::posture_top_bleed(state);
         let body_rect = RectF::new(0.0, top_offset, state.anim_w, state.anim_h);
 
         let tokens =
@@ -1226,6 +1218,20 @@ impl GlassRenderer {
                     radiusY: 7.0,
                 };
                 self.rt.DrawRoundedRectangle(&inner_rr, &inner_rim, 1.0, None);
+            }
+
+            // Subtle specular catchlight sweeping the top rim as Notch detaches into Floating Pill.
+            let detach_pulse = (state.posture_anim.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+            if glass_t > 0.005 && detach_pulse > 0.01 {
+                let mut sheen = tokens.card_catchlight;
+                sheen.a *= 0.85 * detach_pulse * glass_t;
+                let brush = self.solid_brush(sheen)?;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0)),
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                self.rt.DrawRoundedRectangle(&rr, &brush, 1.25, None);
             }
         }
         Ok(())

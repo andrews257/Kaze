@@ -218,7 +218,7 @@ pub(super) fn run() {
                 times.last().unwrap()
             );
         }
-        // Verify Floating Pill geometry and backdrop alignment for both appearances.
+        // Verify smooth Notch -> FloatingPill transition and settled backdrop alignment.
         state.config.posture = crate::config::Posture::FloatingPill;
         for (mode, label) in [
             (crate::config::AppearanceMode::LiquidGlass, "floating-glass"),
@@ -230,8 +230,10 @@ pub(super) fn run() {
             } else {
                 0.0
             };
-            let mut times = Vec::with_capacity(12);
-            for _ in 0..12 {
+            let mut times = Vec::with_capacity(48);
+            let mut prev_y = None;
+            let mut saw_mid = false;
+            for frame in 0..48 {
                 let start = Instant::now();
                 state.last_tick = start - Duration::from_secs_f32(1.0 / 60.0);
                 state.step_animations();
@@ -240,10 +242,13 @@ pub(super) fn run() {
                     .unwrap();
                 times.push(start.elapsed().as_secs_f64() * 1000.0);
                 let (x, y, w, h) = GlassRenderer::target_screen_bounds(&state, monitor, scale);
-                assert_eq!(
-                    y,
-                    monitor.top + (crate::theme::metrics::FLOATING_TOP_GAP * scale).round() as i32
-                );
+                let target_y =
+                    monitor.top + (crate::theme::metrics::FLOATING_TOP_GAP * scale).round() as i32;
+                if mode == crate::config::AppearanceMode::LiquidGlass && frame == 0 {
+                    assert!(y < target_y, "posture transition must animate from notch rather than teleport");
+                    saw_mid = true;
+                }
+                prev_y = Some(y);
                 let glass = renderer.backdrop_window();
                 let visible = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(glass);
                 assert_eq!(visible.as_bool(), mode == crate::config::AppearanceMode::LiquidGlass);
@@ -254,6 +259,12 @@ pub(super) fn run() {
                     assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (x, y, x + w, y + h));
                 }
                 let _ = DwmFlush();
+            }
+            let target_y =
+                monitor.top + (crate::theme::metrics::FLOATING_TOP_GAP * scale).round() as i32;
+            assert_eq!(prev_y, Some(target_y), "{label} did not settle at FloatingPill top gap");
+            if mode == crate::config::AppearanceMode::LiquidGlass {
+                assert!(saw_mid);
             }
             times.sort_by(f64::total_cmp);
             println!(

@@ -99,7 +99,7 @@ impl SettingsView<'_> {
 
         let span = state.settings_section_span();
         let pill = selection_rect(first, (0.0, row_step), rows.len(), span);
-        r.draw_selection_pill(pill, t)?;
+        r.draw_selection_pill_with_indicator(pill, t, SelectionIndicator::Right)?;
 
         let center = (span.0 + span.1 - 1.0) * 0.5;
         for (index, (section, row)) in SettingsSection::ALL.into_iter().zip(rows).enumerate() {
@@ -530,11 +530,15 @@ impl SettingsView<'_> {
         let field = RectF::new(x + 108.0, page.y + 88.0, w - 108.0 - clear_space, 34.0);
         self.field(state, field, HitAction::FocusCityInput, editing, false)?;
         let city = if editing {
-            format!("{}|", state.city_buffer)
+            if state.caret_visible() {
+                format!("{}|", state.city_buffer)
+            } else {
+                state.city_buffer.clone()
+            }
         } else if has_city {
             state.config.weather_city.clone()
         } else {
-            "Set city".into()
+            "Search city...".into()
         };
         let text_rect = RectF::new(field.x + 10.0, field.y, field.w - 20.0, field.h);
         let align = if editing && r.measure_text_width(&city, &r.font_label) > text_rect.w {
@@ -559,15 +563,17 @@ impl SettingsView<'_> {
         }
 
         let sharing = if editing {
-            "Enter to save and use the city  ·  Esc to cancel"
+            "Type to search Open-Meteo  ·  ↑/↓ choose  ·  Enter select  ·  Esc cancel"
         } else if !weather_on {
             "Weather is off. Kaze sends no weather or location requests."
         } else if auto_on {
             "ipwho.is receives your IP address. Open-Meteo receives your approximate coordinates."
+        } else if has_city && state.config.weather_lat.is_some() && state.config.weather_lon.is_some() {
+            "Open-Meteo receives your selected location’s coordinates for your forecast."
         } else if has_city {
             "Open-Meteo receives the city name you enter and its coordinates for your forecast."
         } else {
-            "Set a city to share its name with Open-Meteo for your forecast."
+            "Search and pick a city to share its coordinates with Open-Meteo for your forecast."
         };
         r.draw_text_wrapped(
             sharing,
@@ -622,7 +628,182 @@ impl SettingsView<'_> {
             HitAction::ClearUnpinnedClips,
             "Clear unpinned history",
             false,
-        )
+        )?;
+
+        if editing {
+            self.city_dropdown(state, field, page)?;
+        }
+        Ok(())
+    }
+
+    fn city_dropdown(&self, state: &mut AppState, field: RectF, page: RectF) -> Result<()> {
+        let r = self.renderer;
+        let t = self.tokens;
+        let query = state.city_buffer.trim();
+        let query_len = query.chars().count();
+        let results = &state.live.city_search.results;
+        let matches_query = state
+            .live
+            .city_search
+            .query
+            .eq_ignore_ascii_case(query);
+        let show_results = query_len >= 2 && matches_query && !results.is_empty();
+        let row_h = 40.0;
+        let visible_rows = results.len().min(5);
+        let pad = 6.0;
+        let drop_h = if show_results {
+            visible_rows as f32 * row_h + (visible_rows.saturating_sub(1) as f32) * 2.0 + pad * 2.0
+        } else {
+            42.0
+        };
+        let max_w = (page.x + page.w - INSET) - field.x;
+        let drop_rect = RectF::new(
+            field.x,
+            field.y + field.h + 5.0,
+            field.w.max(max_w.min(380.0)).min(max_w),
+            drop_h,
+        );
+
+        let bg_top = if t.oled_t > 0.5 {
+            rgba(10, 10, 13, 0.99)
+        } else {
+            rgba(22, 26, 36, 0.97)
+        };
+        let bg_bot = if t.oled_t > 0.5 {
+            rgba(4, 4, 7, 0.99)
+        } else {
+            rgba(11, 14, 21, 0.98)
+        };
+        r.draw_glass_card(
+            drop_rect,
+            10.0,
+            bg_top,
+            bg_bot,
+            t.accent_stroke,
+            t.card_rim_bottom,
+        )?;
+
+        if query_len < 2 {
+            return r.draw_text(
+                "Type at least 2 letters to search cities…",
+                &r.font_small,
+                RectF::new(drop_rect.x + 12.0, drop_rect.y, drop_rect.w - 24.0, drop_rect.h),
+                t.text_secondary,
+                TextAlign::LeftCenter,
+            );
+        }
+        if state.city_search_loading || (!matches_query && state.city_search_due.is_some()) {
+            return r.draw_text(
+                &format!("Searching “{query}”…"),
+                &r.font_small,
+                RectF::new(drop_rect.x + 12.0, drop_rect.y, drop_rect.w - 24.0, drop_rect.h),
+                t.text_secondary,
+                TextAlign::LeftCenter,
+            );
+        }
+        if let Some(err) = state.live.city_search.error.as_ref().filter(|_| matches_query) {
+            return r.draw_text(
+                &format!("{err}. Press Enter to retry."),
+                &r.font_small,
+                RectF::new(drop_rect.x + 12.0, drop_rect.y, drop_rect.w - 24.0, drop_rect.h),
+                t.danger,
+                TextAlign::LeftCenter,
+            );
+        }
+        if !show_results {
+            return r.draw_text(
+                if matches_query {
+                    "No matching cities found."
+                } else {
+                    "Press Enter to search cities."
+                },
+                &r.font_small,
+                RectF::new(drop_rect.x + 12.0, drop_rect.y, drop_rect.w - 24.0, drop_rect.h),
+                t.text_secondary,
+                TextAlign::LeftCenter,
+            );
+        }
+
+        let highlight = state.city_highlight_idx.min(visible_rows - 1);
+        for (idx, city) in results.iter().take(visible_rows).enumerate() {
+            let row = RectF::new(
+                drop_rect.x + pad,
+                drop_rect.y + pad + idx as f32 * (row_h + 2.0),
+                drop_rect.w - pad * 2.0,
+                row_h,
+            );
+            let action = HitAction::SelectCitySuggestion(idx);
+            state.hit_regions.push(HitRegion { rect: row, action });
+            let hover = state.hover_t(action);
+            let is_hl = idx == highlight;
+            let is_current = state
+                .config
+                .weather_lat
+                .zip(state.config.weather_lon)
+                .is_some_and(|(lat, lon)| {
+                    (lat - city.lat).abs() < 0.01 && (lon - city.lon).abs() < 0.01
+                });
+
+            if is_hl || hover > 0.01 {
+                let mut fill = if is_hl {
+                    t.nav_pill_active_top
+                } else {
+                    t.nav_pill_hover
+                };
+                if !is_hl {
+                    fill.a *= hover;
+                }
+                let rim = if is_hl { Some(t.card_rim_top) } else { None };
+                r.draw_rounded_card(row, 7.0, fill, rim)?;
+            }
+
+            let coords = city.coords_label();
+            let coord_w = 104.0;
+            let check_space = if is_current { 18.0 } else { 0.0 };
+            let text_w = (row.w - 20.0 - coord_w - check_space).max(80.0);
+            let sub = city.subtitle();
+            if sub.is_empty() {
+                r.draw_text(
+                    &city.name,
+                    &r.font_label,
+                    RectF::new(row.x + 10.0, row.y, text_w, row.h),
+                    t.text_primary,
+                    TextAlign::LeftCenter,
+                )?;
+            } else {
+                r.draw_text(
+                    &city.name,
+                    &r.font_label,
+                    RectF::new(row.x + 10.0, row.y + 4.0, text_w, 17.0),
+                    t.text_primary,
+                    TextAlign::LeftCenter,
+                )?;
+                r.draw_text(
+                    &sub,
+                    &r.font_small,
+                    RectF::new(row.x + 10.0, row.y + 21.0, text_w, 15.0),
+                    t.text_secondary,
+                    TextAlign::LeftCenter,
+                )?;
+            }
+            r.draw_text(
+                &coords,
+                &r.font_micro,
+                RectF::new(row.x + row.w - coord_w - 8.0 - check_space, row.y, coord_w, row.h),
+                if is_current { t.accent_text } else { t.text_muted },
+                TextAlign::RightCenter,
+            )?;
+            if is_current {
+                icons::draw_check(
+                    r,
+                    row.x + row.w - 14.0,
+                    row.y + row.h * 0.5,
+                    0.75,
+                    t.accent_text,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn updates(&self, state: &mut AppState, page: RectF) -> Result<()> {

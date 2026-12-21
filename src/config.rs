@@ -149,8 +149,12 @@ pub struct AppConfig {
     pub weather_enabled: bool,
     /// Whether automatic IP-based location detection (HTTPS via ipwho.is) is enabled when no manual city is set.
     pub weather_auto_location: bool,
-    /// Optional manual city/location name (geocoded over HTTPS via Open-Meteo).
+    /// Optional manual city/location label (geocoded over HTTPS via Open-Meteo).
     pub weather_city: String,
+    /// Optional exact latitude chosen from the city picker so duplicate city names resolve accurately.
+    pub weather_lat: Option<f64>,
+    /// Optional exact longitude chosen from the city picker.
+    pub weather_lon: Option<f64>,
     /// Whether local clipboard history capture is enabled (off by default on new installations).
     pub clipboard_enabled: bool,
     /// Whether the user has made/dismissed the first-run clipboard history choice.
@@ -173,6 +177,8 @@ impl Default for AppConfig {
             weather_enabled: true,
             weather_auto_location: false,
             weather_city: String::new(),
+            weather_lat: None,
+            weather_lon: None,
             clipboard_enabled: false,
             clipboard_prompt_dismissed: false,
             lyrics_layout: LyricsLayout::Stacked,

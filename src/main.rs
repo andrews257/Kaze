@@ -56,7 +56,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
+    TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -431,6 +431,17 @@ unsafe extern "system" fn wnd_proc(
                         if notice.id > rt.state.last_notice_id {
                             rt.state.last_notice_id = notice.id;
                             rt.state.show_toast(notice.message, notice.is_error);
+                        }
+                    }
+                    if next.city_search.seq != rt.state.city_search_seq_seen {
+                        rt.state.city_search_seq_seen = next.city_search.seq;
+                        rt.state.city_highlight_idx = 0;
+                        if next
+                            .city_search
+                            .query
+                            .eq_ignore_ascii_case(rt.state.city_buffer.trim())
+                        {
+                            rt.state.city_search_loading = false;
                         }
                     }
                     rt.state.live = next;
@@ -854,6 +865,7 @@ unsafe extern "system" fn wnd_proc(
                             | HitAction::ClearAppsSearch
                             | HitAction::OpenCustomHexPrompt
                             | HitAction::FocusCityInput
+                            | HitAction::SelectCitySuggestion(_)
                             | HitAction::FocusFeedbackMessage
                             | HitAction::FocusWifiPassword
                             | HitAction::ToggleWifiPasswordVisibility
@@ -979,6 +991,8 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(c) = ch {
                         if !c.is_control() && rt.state.city_buffer.chars().count() < 64 {
                             rt.state.city_buffer.push(c);
+                            rt.state.city_highlight_idx = 0;
+                            schedule_city_search(rt);
                             rt.state.dirty = true;
                         }
                     }
@@ -1078,22 +1092,52 @@ unsafe extern "system" fn wnd_proc(
                 } else if rt.state.city_input_active {
                     if vk == VK_BACK.0 {
                         rt.state.city_buffer.pop();
+                        rt.state.city_highlight_idx = 0;
+                        schedule_city_search(rt);
                         rt.state.dirty = true;
-                    } else if vk == VK_RETURN.0 {
-                        let city = rt.state.city_buffer.trim().to_string();
-                        rt.state.config.weather_city = city;
-                        if !rt.state.config.weather_city.is_empty() {
-                            rt.state.config.weather_auto_location = false;
+                    } else if vk == VK_DOWN.0 {
+                        let count = rt.state.live.city_search.results.len().min(5);
+                        if count > 0 {
+                            rt.state.city_highlight_idx = (rt.state.city_highlight_idx + 1) % count;
+                            rt.state.dirty = true;
                         }
-                        rt.state.config.save();
-                        rt.state.city_input_active = false;
-                        set_no_activate(rt.hwnd, true);
-                        let src = WeatherSource::from_config(&rt.state.config);
-                        let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
+                    } else if vk == VK_UP.0 {
+                        let count = rt.state.live.city_search.results.len().min(5);
+                        if count > 0 {
+                            rt.state.city_highlight_idx =
+                                (rt.state.city_highlight_idx + count - 1) % count;
+                            rt.state.dirty = true;
+                        }
+                    } else if vk == VK_RETURN.0 {
+                        let query = rt.state.city_buffer.trim().to_string();
+                        let matches = rt
+                            .state
+                            .live
+                            .city_search
+                            .query
+                            .eq_ignore_ascii_case(&query);
+                        if query.is_empty() {
+                            rt.state.city_input_active = false;
+                            rt.state.city_search_due = None;
+                            rt.state.city_search_loading = false;
+                            set_no_activate(rt.hwnd, true);
+                            sync_caret_timer(rt);
+                        } else if matches && !rt.state.live.city_search.results.is_empty() {
+                            let idx = rt
+                                .state
+                                .city_highlight_idx
+                                .min(rt.state.live.city_search.results.len().min(5) - 1);
+                            apply_city_suggestion(rt, idx);
+                        } else if query.chars().count() >= 2 {
+                            trigger_city_search_now(rt, query);
+                        }
                         rt.state.dirty = true;
                     } else if vk == VK_ESCAPE.0 {
                         rt.state.city_input_active = false;
+                        rt.state.city_search_due = None;
+                        rt.state.city_search_loading = false;
                         set_no_activate(rt.hwnd, true);
+                        sync_caret_timer(rt);
                         rt.state.dirty = true;
                     }
                 } else if rt.state.clip_search_active {
@@ -1502,6 +1546,59 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     if rt.state.focus_running && rt.state.step_focus_timer() {
         rt.state.dirty = true;
     }
+
+    if rt.state.city_input_active
+        && rt
+            .state
+            .city_search_due
+            .is_some_and(|due| Instant::now() >= due)
+    {
+        rt.state.city_search_due = None;
+        let query = rt.state.city_buffer.trim().to_string();
+        if query.chars().count() >= 2 {
+            trigger_city_search_now(rt, query);
+        }
+    }
+}
+
+fn schedule_city_search(rt: &mut Runtime) {
+    let query = rt.state.city_buffer.trim();
+    if query.chars().count() < 2 {
+        rt.state.city_search_due = None;
+        rt.state.city_search_loading = false;
+        rt.state.city_search_query_sent.clear();
+        return;
+    }
+    rt.state.city_search_due = Some(Instant::now() + Duration::from_millis(300));
+    rt.state.city_search_loading = true;
+}
+
+fn trigger_city_search_now(rt: &mut Runtime, query: String) {
+    rt.state.city_search_due = None;
+    rt.state.city_search_loading = true;
+    rt.state.city_search_query_sent = query.clone();
+    let _ = rt.worker.tx.send(SystemCommand::SearchCities(query));
+    rt.state.dirty = true;
+}
+
+unsafe fn apply_city_suggestion(rt: &mut Runtime, idx: usize) {
+    let Some(city) = rt.state.live.city_search.results.get(idx).cloned() else {
+        return;
+    };
+    rt.state.config.weather_city = city.display_label();
+    rt.state.config.weather_lat = Some(city.lat);
+    rt.state.config.weather_lon = Some(city.lon);
+    rt.state.config.weather_auto_location = false;
+    rt.state.config.save();
+    rt.state.city_input_active = false;
+    rt.state.city_search_due = None;
+    rt.state.city_search_loading = false;
+    set_no_activate(rt.hwnd, true);
+    sync_caret_timer(rt);
+    let src = WeatherSource::from_config(&rt.state.config);
+    let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
+    rt.state.dirty = true;
+    ensure_anim_timer(rt);
 }
 
 unsafe fn sync_live_power(rt: &mut Runtime) {
@@ -1532,6 +1629,8 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.todo_input_active = false;
     rt.state.apps_search_active = false;
     rt.state.city_input_active = false;
+    rt.state.city_search_due = None;
+    rt.state.city_search_loading = false;
     rt.state.feedback_input_active = false;
     rt.state.wifi_password.clear();
     rt.state.wifi_password_active = false;
@@ -1829,19 +1928,49 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::FocusCityInput => {
-            rt.state.hex_input_active = false;
+            rt.state.blur_text_inputs();
             rt.state.city_input_active = true;
-            rt.state.city_buffer = rt.state.config.weather_city.clone();
+            rt.state.city_buffer = rt
+                .state
+                .config
+                .weather_city
+                .split(',')
+                .next()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            rt.state.city_highlight_idx = 0;
+            rt.state.reset_caret_blink();
             set_no_activate(rt.hwnd, false);
+            sync_caret_timer(rt);
+            if rt.state.city_buffer.trim().chars().count() >= 2
+                && !rt
+                    .state
+                    .live
+                    .city_search
+                    .query
+                    .eq_ignore_ascii_case(rt.state.city_buffer.trim())
+            {
+                let q = rt.state.city_buffer.trim().to_string();
+                trigger_city_search_now(rt, q);
+            }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::SelectCitySuggestion(idx) => {
+            apply_city_suggestion(rt, idx);
+        }
         HitAction::ClearManualCity => {
             rt.state.config.weather_city.clear();
+            rt.state.config.weather_lat = None;
+            rt.state.config.weather_lon = None;
             rt.state.city_buffer.clear();
             rt.state.city_input_active = false;
+            rt.state.city_search_due = None;
+            rt.state.city_search_loading = false;
             rt.state.config.save();
             set_no_activate(rt.hwnd, true);
+            sync_caret_timer(rt);
             let src = WeatherSource::from_config(&rt.state.config);
             let _ = rt.worker.tx.send(SystemCommand::SetWeatherSource(src));
             rt.state.dirty = true;
@@ -2305,6 +2434,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::RefreshWeather => {
             let _ = rt.worker.tx.send(SystemCommand::RefreshWeather);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::ToggleWeatherInfo => {
             rt.state.weather_info_open = !rt.state.weather_info_open;

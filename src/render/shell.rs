@@ -156,11 +156,7 @@ fn draw_compact_idle_notch(
     let power = &state.live.power;
     // Optical vertical centering: -0.2 DIPs in Notch posture + -0.75 DIPs for DirectWrite
     // Segoe UI Variable Text digit cap-height (internal top leading > bottom descent).
-    let notch_bias = if state.config.posture == crate::config::Posture::Notch {
-        -0.2
-    } else {
-        0.0
-    };
+    let notch_bias = -0.2 * (1.0 - state.posture_anim.clamp(0.0, 1.0));
     let row_cy = ubody.y + ubody.h * 0.5 + notch_bias;
     let text_rect_y = ubody.y + notch_bias - 0.75;
 

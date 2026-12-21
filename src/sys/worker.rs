@@ -17,7 +17,8 @@ use crate::sys::power::{execute_power_action, read_power_status, PowerAction, Po
 use crate::sys::shelf::{pick_shelf_files_dialog, ShelfItem, ShelfStore};
 use crate::sys::stats::{SpeedTestHandle, SpeedTestPhase, StatsCollector, StatsSnapshot, StatsSort};
 use crate::sys::today::{
-    fetch_live_weather, TodaySnapshot, TodayStore, WeatherFetchOutcome, WeatherSource,
+    fetch_live_weather, search_cities, CitySuggestion, TodaySnapshot, TodayStore,
+    WeatherFetchOutcome, WeatherSource,
 };
 use crate::sys::wallpaper::{
     current_wallpaper_fingerprint, decode_active_wallpaper_thumb, pick_folder_dialog,
@@ -201,6 +202,7 @@ pub enum SystemCommand {
     ToggleTempUnit,
     RefreshWeather,
     SetWeatherSource(WeatherSource),
+    SearchCities(String),
     SetClipboardEnabled(bool),
     RefreshApps,
     LaunchApp(u64),
@@ -216,6 +218,14 @@ pub enum SystemCommand {
     RefreshNow,
     MediaWake,
     RadioStateUpdated { is_wifi: bool, on: bool },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CitySearchResult {
+    pub query: String,
+    pub seq: u64,
+    pub results: Arc<Vec<CitySuggestion>>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -237,6 +247,7 @@ pub struct LiveSnapshot {
     pub picker_scanning: bool,
     pub picker_feedback: Option<PickerFeedback>,
     pub notice: Option<UiNotice>,
+    pub city_search: CitySearchResult,
 }
 
 pub struct SystemWorker {
@@ -307,6 +318,7 @@ impl SystemWorker {
             let bt_scan_gen = Arc::new(AtomicU64::new(0));
             let wifi_op_busy = Arc::new(AtomicBool::new(false));
             let bt_op_busy = Arc::new(AtomicBool::new(false));
+            let city_search_gen = Arc::new(AtomicU64::new(0));
             let lyrics_slot: LyricsSlot = Arc::new(Mutex::new(None));
             let lyrics_gen = Arc::new(AtomicU64::new(0));
             let mut lyrics_cache: HashMap<String, LyricsCacheEntry> = HashMap::new();
@@ -425,6 +437,7 @@ impl SystemWorker {
                             &bt_scan_gen,
                             &wifi_op_busy,
                             &bt_op_busy,
+                            &city_search_gen,
                             &mut last_weather_fetch,
                             &mut last_manual_weather_refresh,
                             &snap_clone,
@@ -460,6 +473,7 @@ impl SystemWorker {
                                 &bt_scan_gen,
                                 &wifi_op_busy,
                                 &bt_op_busy,
+                                &city_search_gen,
                                 &mut last_weather_fetch,
                                 &mut last_manual_weather_refresh,
                                 &snap_clone,
@@ -936,6 +950,7 @@ impl SystemWorker {
         bt_scan_gen: &Arc<AtomicU64>,
         wifi_op_busy: &Arc<AtomicBool>,
         bt_op_busy: &Arc<AtomicBool>,
+        city_search_gen: &Arc<AtomicU64>,
         last_weather_fetch: &mut Instant,
         last_manual_weather_refresh: &mut Option<Instant>,
         snap: &Arc<Mutex<LiveSnapshot>>,
@@ -1521,6 +1536,42 @@ impl SystemWorker {
                 if let Ok(mut g) = snap.lock() {
                     g.today = today_store.snapshot();
                 }
+            }
+            SystemCommand::SearchCities(query) => {
+                let gen = city_search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let gen_c = Arc::clone(city_search_gen);
+                let snap_c = Arc::clone(snap);
+                let q = query.trim().to_string();
+                let _ = thread::Builder::new().name("kaze-geo".into()).spawn(move || {
+                    let res = search_cities(&q);
+                    if gen_c.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    if let Ok(mut g) = snap_c.lock() {
+                        match res {
+                            Ok(list) => {
+                                g.city_search = CitySearchResult {
+                                    query: q,
+                                    seq: gen,
+                                    results: Arc::new(list),
+                                    error: None,
+                                };
+                            }
+                            Err(err) => {
+                                g.city_search = CitySearchResult {
+                                    query: q,
+                                    seq: gen,
+                                    results: Arc::new(Vec::new()),
+                                    error: Some(err),
+                                };
+                            }
+                        }
+                    }
+                    unsafe {
+                        let target = HWND(hwnd_raw as *mut _);
+                        let _ = PostMessageW(target, WM_SYSTEM_UPDATE, WPARAM(0), LPARAM(0));
+                    }
+                });
             }
             SystemCommand::RefreshApps => {
                 apps_catalog.scan_start_menu();

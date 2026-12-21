@@ -424,6 +424,7 @@ pub enum HitAction {
     ToggleWeatherEnabled,
     ToggleWeatherAutoLocation,
     FocusCityInput,
+    SelectCitySuggestion(usize),
     ClearManualCity,
     OpenWeatherSettings,
     ToggleClipboardEnabled,
@@ -615,6 +616,8 @@ pub struct AppState {
     pub wallpaper_accent_seeded: bool,
     pub accent_rgb: [f32; 3],
     pub appearance_oled_anim: f32,
+    pub spring_posture: Spring,
+    pub posture_anim: f32,
 
     // Per-control hover, toggle & click-press micro-animations
     pub hover_anim: HashMap<u64, f32>,
@@ -665,6 +668,7 @@ pub struct AppState {
     pub focus_finished_flash: Option<Instant>,
     pub todo_input_active: bool,
     pub weather_info_open: bool,
+    pub weather_spin_angle: f32,
     pub caret_started: Instant,
     pub todo_buffer: String,
     pub todo_scroll_target: f32,
@@ -697,6 +701,11 @@ pub struct AppState {
     pub hex_error: bool,
     pub city_input_active: bool,
     pub city_buffer: String,
+    pub city_search_loading: bool,
+    pub city_search_due: Option<Instant>,
+    pub city_highlight_idx: usize,
+    pub city_search_seq_seen: u64,
+    pub city_search_query_sent: String,
 
     // Synced compact-notch lyrics & live timeline interpolation
     pub lyrics_mode: bool,
@@ -746,6 +755,11 @@ impl AppState {
             config.accent.b as f32,
         ];
         let init_oled = if config.appearance_mode == AppearanceMode::OledBlack {
+            1.0
+        } else {
+            0.0
+        };
+        let init_posture = if config.posture == Posture::FloatingPill {
             1.0
         } else {
             0.0
@@ -820,6 +834,8 @@ impl AppState {
             wallpaper_accent_seeded: false,
             accent_rgb: init_accent,
             appearance_oled_anim: init_oled,
+            spring_posture: Spring::new(init_posture),
+            posture_anim: init_posture,
             hover_anim: HashMap::with_capacity(16),
             toggle_anim: HashMap::with_capacity(16),
             toggle_targets: HashMap::with_capacity(16),
@@ -857,6 +873,7 @@ impl AppState {
             focus_finished_flash: None,
             todo_input_active: false,
             weather_info_open: false,
+            weather_spin_angle: 0.0,
             caret_started: Instant::now(),
             todo_buffer: String::new(),
             todo_scroll_target: 0.0,
@@ -881,6 +898,11 @@ impl AppState {
             hex_error: false,
             city_input_active: false,
             city_buffer: String::new(),
+            city_search_loading: false,
+            city_search_due: None,
+            city_highlight_idx: 0,
+            city_search_seq_seen: 0,
+            city_search_query_sent: String::new(),
             lyrics_mode: false,
             lyrics_hold_until: None,
             media_pos_anchor: 0.0,
@@ -1459,6 +1481,8 @@ impl AppState {
         self.hex_input_active = false;
         self.hex_error = false;
         self.city_input_active = false;
+        self.city_search_due = None;
+        self.city_search_loading = false;
         self.feedback_input_active = false;
         self.update_confirm_open = false;
         self.dirty = true;
@@ -1510,6 +1534,8 @@ impl AppState {
         self.hex_input_active = false;
         self.hex_error = false;
         self.city_input_active = false;
+        self.city_search_due = None;
+        self.city_search_loading = false;
         self.feedback_input_active = false;
         self.wifi_password_active = false;
         had
@@ -1583,6 +1609,8 @@ impl AppState {
         self.apps_search_active = false;
         self.hex_input_active = false;
         self.city_input_active = false;
+        self.city_search_due = None;
+        self.city_search_loading = false;
         self.feedback_input_active = false;
         self.update_confirm_open = false;
         self.dirty = true;
@@ -1722,9 +1750,20 @@ impl AppState {
             0.0
         };
         let oled_moving = (self.appearance_oled_anim - target_oled).abs() > 0.001;
+        let target_posture = if self.config.posture == Posture::FloatingPill {
+            1.0
+        } else {
+            0.0
+        };
+        let posture_moving = self.spring_posture.is_moving(target_posture, 0.002);
 
         let lyric_scrolling = self.lyrics_mode && self.has_synced_lyrics()
             && (self.lyric_scroll_pos - self.lyric_target()).abs() > 0.004;
+
+        let weather_loading = self.expanded
+            && !self.settings_open
+            && self.active_tab == TabId::Today
+            && self.live.today.weather.loading;
 
         self.spring_w.is_moving(tw, 0.35)
             || self.spring_h.is_moving(th, 0.35)
@@ -1756,6 +1795,7 @@ impl AppState {
             || self.press_anim.is_some()
             || accent_moving
             || oled_moving
+            || posture_moving
             || self.is_battery_banner_active()
             || self.shelf_drag_hover
             || self.clip_copied_flash.is_some()
@@ -1766,6 +1806,7 @@ impl AppState {
             || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.25
             || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.25
             || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
+            || weather_loading
     }
 
     /// Advances the Focus Timer using wall-clock `Instant` without requiring a 100Hz timer.
@@ -1833,6 +1874,15 @@ impl AppState {
         } else {
             self.appearance_oled_anim = target_oled;
         }
+        let target_posture = if self.config.posture == Posture::FloatingPill {
+            1.0
+        } else {
+            0.0
+        };
+        if self.spring_posture.step(target_posture, dt, 240.0, 22.0, 0.002) {
+            any_moved = true;
+        }
+        self.posture_anim = self.spring_posture.value.clamp(-0.15, 1.15);
 
         // Snappy organic spring physics for shell geometry & transitions
         if self.expanded && self.expand_progress == 0.0 {
@@ -1845,6 +1895,15 @@ impl AppState {
         any_moved |= self.spring_h.step(th, dt, k, damping, 0.35);
         if self.artwork_mix < 1.0 {
             self.artwork_mix = (self.artwork_mix + dt / 0.28).min(1.0);
+            any_moved = true;
+        }
+        if self.live.today.weather.loading {
+            self.weather_spin_angle = (self.weather_spin_angle + dt * 360.0) % 360.0;
+            if self.expanded && !self.settings_open && self.active_tab == TabId::Today {
+                any_moved = true;
+            }
+        } else if self.weather_spin_angle != 0.0 {
+            self.weather_spin_angle = 0.0;
             any_moved = true;
         }
         any_moved |= self.spring_hide.step(target_hide, dt, 320.0, 34.0, 0.004);
@@ -2773,5 +2832,52 @@ mod tests {
         assert!(st.active_toast().is_none());
         assert!(st.refresh_toast());
         assert!(st.toast.is_none());
+    }
+
+    #[test]
+    fn posture_spring_animates_smoothly_and_reverses_mid_flight() {
+        use crate::config::Posture;
+
+        let mut st = AppState::new(AppConfig {
+            posture: Posture::Notch,
+            ..Default::default()
+        });
+        assert_eq!(st.posture_anim, 0.0);
+
+        st.config.posture = Posture::FloatingPill;
+        assert!(st.is_animating());
+
+        let mut saw_mid = false;
+        let mut max_p = 0.0f32;
+        for _ in 0..10 {
+            st.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            st.step_animations();
+            if st.posture_anim > 0.1 && st.posture_anim < 0.9 {
+                saw_mid = true;
+            }
+            max_p = max_p.max(st.posture_anim);
+        }
+        assert!(saw_mid, "posture should travel smoothly through mid-values");
+
+        // Reverse mid-flight back to Notch.
+        st.config.posture = Posture::Notch;
+        for _ in 0..80 {
+            st.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            st.step_animations();
+            assert!(
+                st.posture_anim >= -0.15 && st.posture_anim <= 1.15,
+                "posture_anim out of safe range: {}",
+                st.posture_anim
+            );
+        }
+        assert!((st.posture_anim - 0.0).abs() < 0.005, "posture should settle back at Notch");
+
+        // Switch to FloatingPill and verify it settles cleanly at 1.0.
+        st.config.posture = Posture::FloatingPill;
+        for _ in 0..80 {
+            st.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            st.step_animations();
+        }
+        assert!((st.posture_anim - 1.0).abs() < 0.005, "posture should settle at FloatingPill");
     }
 }

@@ -1,6 +1,6 @@
 use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
-use crate::sys::today::read_local_calendar;
+use crate::sys::today::{format_last_updated, read_local_calendar};
 use crate::theme::{rgba, ThemeTokens};
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::core::Result;
@@ -188,16 +188,38 @@ pub fn draw_today_tab(
         if ref_hover {
             renderer.draw_rounded_card(ref_rect, 7.0, tokens.nav_pill_hover, None)?;
         }
-        icons::draw_restart(
-            renderer,
-            ref_rect.x + ref_rect.w * 0.5,
-            ref_rect.y + ref_rect.h * 0.5,
-            if weather.loading || ref_hover {
-                tokens.accent
-            } else {
-                tokens.text_muted
-            },
-        )?;
+        let ref_cx = ref_rect.x + ref_rect.w * 0.5;
+        let ref_cy = ref_rect.y + ref_rect.h * 0.5;
+        let ref_color = if weather.loading || ref_hover {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        };
+        if weather.loading {
+            let rad = state.weather_spin_angle.to_radians();
+            let (s, c) = rad.sin_cos();
+            let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+            unsafe {
+                renderer.rt.GetTransform(&mut prev);
+                let rot = windows::Foundation::Numerics::Matrix3x2 {
+                    M11: c,
+                    M12: s,
+                    M21: -s,
+                    M22: c,
+                    M31: ref_cx - ref_cx * c + ref_cy * s,
+                    M32: ref_cy - ref_cx * s - ref_cy * c,
+                };
+                let combined = rot * prev;
+                renderer.rt.SetTransform(&combined);
+            }
+            let draw_res = icons::draw_restart(renderer, ref_cx, ref_cy, ref_color);
+            unsafe {
+                renderer.rt.SetTransform(&prev);
+            }
+            draw_res?;
+        } else {
+            icons::draw_restart(renderer, ref_cx, ref_cy, ref_color)?;
+        }
 
         let cond_line = if weather.loading && weather.temp_c.is_none() {
             "Fetching weather...".to_string()
@@ -288,6 +310,30 @@ pub fn draw_today_tab(
                 tokens.text_secondary,
                 TextAlign::LeftCenter,
             )?;
+        } else {
+            let updated_label = if weather.loading {
+                "Syncing...".to_string()
+            } else {
+                let rel = format_last_updated(state.live.today.last_fetched_unix);
+                if rel.is_empty() {
+                    String::new()
+                } else {
+                    format!("Updated {}", rel)
+                }
+            };
+            if !updated_label.is_empty() {
+                renderer.draw_text(
+                    &updated_label,
+                    &renderer.font_micro,
+                    RectF::new(wx, dw_card.y + 74.0, (info_rect.x - wx - 4.0).max(60.0), 14.0),
+                    if weather.loading {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    },
+                    TextAlign::LeftCenter,
+                )?;
+            }
         }
     }
 

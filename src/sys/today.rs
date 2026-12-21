@@ -31,20 +31,77 @@ pub struct TodoItem {
     pub done: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CitySuggestion {
+    pub name: String,
+    pub admin1: String,
+    pub country: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl CitySuggestion {
+    pub fn subtitle(&self) -> String {
+        let mut parts = Vec::with_capacity(2);
+        let admin = self.admin1.trim();
+        let country = self.country.trim();
+        if !admin.is_empty() && !admin.eq_ignore_ascii_case(self.name.trim()) {
+            parts.push(admin);
+        }
+        if !country.is_empty() && !country.eq_ignore_ascii_case(admin) {
+            parts.push(country);
+        }
+        parts.join(", ")
+    }
+
+    pub fn display_label(&self) -> String {
+        let sub = self.subtitle();
+        if sub.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}, {}", self.name, sub)
+        }
+    }
+
+    pub fn coords_label(&self) -> String {
+        let ns = if self.lat >= 0.0 { "N" } else { "S" };
+        let ew = if self.lon >= 0.0 { "E" } else { "W" };
+        format!("{:.2}°{}, {:.2}°{}", self.lat.abs(), ns, self.lon.abs(), ew)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum WeatherSource {
     Disabled,
     Unconfigured,
     Manual { city: String },
+    ManualCoords { city: String, lat: f64, lon: f64 },
     AutoIp,
 }
 
 impl WeatherSource {
     pub fn from_config(cfg: &AppConfig) -> Self {
-        Self::from_parts(cfg.weather_enabled, cfg.weather_auto_location, &cfg.weather_city)
+        Self::from_parts_with_coords(
+            cfg.weather_enabled,
+            cfg.weather_auto_location,
+            &cfg.weather_city,
+            cfg.weather_lat,
+            cfg.weather_lon,
+        )
     }
 
+    #[allow(dead_code)]
     pub fn from_parts(enabled: bool, auto_location: bool, city: &str) -> Self {
+        Self::from_parts_with_coords(enabled, auto_location, city, None, None)
+    }
+
+    pub fn from_parts_with_coords(
+        enabled: bool,
+        auto_location: bool,
+        city: &str,
+        lat: Option<f64>,
+        lon: Option<f64>,
+    ) -> Self {
         if !enabled {
             Self::Disabled
         } else if auto_location {
@@ -53,6 +110,18 @@ impl WeatherSource {
             let trimmed = city.trim();
             if trimmed.is_empty() {
                 Self::Unconfigured
+            } else if let (Some(lat), Some(lon)) = (lat, lon) {
+                if lat.is_finite() && lon.is_finite() {
+                    Self::ManualCoords {
+                        city: trimmed.to_string(),
+                        lat,
+                        lon,
+                    }
+                } else {
+                    Self::Manual {
+                        city: trimmed.to_string(),
+                    }
+                }
             } else {
                 Self::Manual {
                     city: trimmed.to_string(),
@@ -66,6 +135,7 @@ impl WeatherSource {
             Self::Disabled => String::new(),
             Self::Unconfigured => String::new(),
             Self::Manual { city } => format!("manual:{}", city.to_ascii_lowercase()),
+            Self::ManualCoords { lat, lon, .. } => format!("coords:{:.3},{:.3}", lat, lon),
             Self::AutoIp => "auto".to_string(),
         }
     }
@@ -84,6 +154,8 @@ pub struct TodaySnapshot {
     pub todos: Vec<TodoItem>,
     pub temp_unit_f: bool,
     pub weather: WeatherInfo,
+    #[serde(default)]
+    pub last_fetched_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +237,7 @@ impl TodayStore {
             todos: self.todos.clone(),
             temp_unit_f: self.temp_unit_f,
             weather: self.weather.clone(),
+            last_fetched_unix: self.last_fetched_unix,
         }
     }
 
@@ -444,6 +517,23 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Formats a Unix timestamp as a compact relative label for the weather card footer.
+pub fn format_last_updated(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    let elapsed = now_unix().saturating_sub(unix_secs);
+    if elapsed < 60 {
+        "Just now".to_string()
+    } else if elapsed < 3600 {
+        format!("{}m ago", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{}h ago", elapsed / 3600)
+    } else {
+        format!("{}d ago", elapsed / 86_400)
+    }
+}
+
 pub(crate) enum HttpGetOutcome {
     Ok(String),
     NotFound,
@@ -614,6 +704,57 @@ pub(crate) fn https_get_bytes(
     }
 }
 
+pub fn search_cities(query: &str) -> Result<Vec<CitySuggestion>, String> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 {
+        return Ok(Vec::new());
+    }
+    let geo_url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=8&language=en&format=json",
+        url_encode(trimmed)
+    );
+    let raw = https_get_string(&geo_url).ok_or_else(|| "City search failed".to_string())?;
+    parse_city_search_results(&raw)
+}
+
+fn parse_city_search_results(raw: &str) -> Result<Vec<CitySuggestion>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "Invalid city response".to_string())?;
+    let Some(arr) = v["results"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len().min(8));
+    for item in arr {
+        let Some(name) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let (Some(lat), Some(lon)) = (item["latitude"].as_f64(), item["longitude"].as_f64()) else {
+            continue;
+        };
+        if !lat.is_finite() || !lon.is_finite() {
+            continue;
+        }
+        let admin1 = item["admin1"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let country = item["country"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        out.push(CitySuggestion {
+            name: name.to_string(),
+            admin1,
+            country,
+            lat,
+            lon,
+        });
+    }
+    Ok(out)
+}
+
 pub fn fetch_live_weather(
     source: &WeatherSource,
     cached_coords: Option<(String, f64, f64)>,
@@ -622,6 +763,16 @@ pub fn fetch_live_weather(
     let (city, lat, lon, resolved_coords) = match source {
         WeatherSource::Disabled => return Err("Weather disabled".to_string()),
         WeatherSource::Unconfigured => return Err("No location set".to_string()),
+        WeatherSource::ManualCoords { city, lat, lon } => {
+            let short = city
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(city.as_str())
+                .to_string();
+            (short.clone(), *lat, *lon, Some((short, *lat, *lon)))
+        }
         WeatherSource::Manual { city } => {
             if let Some((cached_city, clat, clon)) = cached_coords {
                 (cached_city.clone(), clat, clon, Some((cached_city, clat, clon)))
@@ -730,7 +881,30 @@ fn wmo_description(code: u16) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{https_get_string, WeatherSource};
+    use super::{https_get_string, parse_city_search_results, WeatherSource};
+
+    #[test]
+    fn parses_duplicate_city_names_with_region_country_and_coords() {
+        let json = r#"{
+            "results": [
+                {"name": "Springfield", "admin1": "Illinois", "country": "United States", "latitude": 39.8017, "longitude": -89.6436},
+                {"name": "Springfield", "admin1": "Missouri", "country": "United States", "latitude": 37.2153, "longitude": -93.2982},
+                {"name": "Singapore", "admin1": "Singapore", "country": "Singapore", "latitude": 1.2897, "longitude": 103.8501}
+            ]
+        }"#;
+        let list = parse_city_search_results(json).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].display_label(), "Springfield, Illinois, United States");
+        assert_eq!(list[1].display_label(), "Springfield, Missouri, United States");
+        assert_eq!(list[0].coords_label(), "39.80°N, 89.64°W");
+        assert_eq!(list[2].display_label(), "Singapore");
+        assert_eq!(list[2].subtitle(), "");
+
+        // Coordinates distinguish identical city names in cache keys.
+        let s1 = WeatherSource::from_parts_with_coords(true, false, &list[0].display_label(), Some(list[0].lat), Some(list[0].lon));
+        let s2 = WeatherSource::from_parts_with_coords(true, false, &list[1].display_label(), Some(list[1].lat), Some(list[1].lon));
+        assert_ne!(s1.cache_key(), s2.cache_key());
+    }
 
     #[test]
     fn rejects_insecure_http_urls() {
