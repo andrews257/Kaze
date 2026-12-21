@@ -2440,6 +2440,62 @@ impl GlassRenderer {
         rect: RectF,
         tokens: &ThemeTokens,
     ) -> Result<()> {
+        let end = text.chars().count();
+        self.draw_text_input_edited(text, placeholder, focused, caret_visible, end, None, rect, tokens)
+    }
+
+    /// Draws single-line text input contents with live cursor position and optional selection highlight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_input_edited(
+        &self,
+        text: &str,
+        placeholder: &str,
+        focused: bool,
+        caret_visible: bool,
+        cursor: usize,
+        selection: Option<(usize, usize)>,
+        rect: RectF,
+        tokens: &ThemeTokens,
+    ) -> Result<()> {
+        let measure_prefix = |char_idx: usize| -> f32 {
+            if char_idx == 0 || text.is_empty() {
+                return 0.0;
+            }
+            let prefix: String = text.chars().take(char_idx).collect();
+            let mut wide = self.utf16_scratch.borrow_mut();
+            wide.clear();
+            wide.extend(prefix.encode_utf16());
+            unsafe {
+                self.dwrite_factory
+                    .CreateTextLayout(&wide, &self.font_small, 1200.0, 40.0)
+                    .ok()
+                    .and_then(|layout| {
+                        let mut metrics = DWRITE_TEXT_METRICS::default();
+                        layout
+                            .GetMetrics(&mut metrics)
+                            .ok()
+                            .map(|_| metrics.widthIncludingTrailingWhitespace)
+                    })
+                    .unwrap_or(0.0)
+            }
+        };
+
+        if focused && !text.is_empty() {
+            if let Some((sel_s, sel_e)) = selection {
+                if sel_s < sel_e {
+                    let x0 = (rect.x + measure_prefix(sel_s)).clamp(rect.x, rect.x + rect.w);
+                    let x1 = (rect.x + measure_prefix(sel_e)).clamp(rect.x, rect.x + rect.w);
+                    if x1 > x0 + 0.5 {
+                        let sh = (rect.h * 0.62).clamp(14.0, 20.0);
+                        let sy = rect.y + (rect.h - sh) * 0.5;
+                        let mut sel_col = tokens.accent;
+                        sel_col.a = 0.34;
+                        self.draw_rounded_card(RectF::new(x0, sy, x1 - x0, sh), 3.0, sel_col, None)?;
+                    }
+                }
+            }
+        }
+
         let display = if !text.is_empty() {
             text
         } else {
@@ -2452,26 +2508,7 @@ impl GlassRenderer {
         };
         self.draw_text(display, &self.font_small, rect, color, TextAlign::LeftCenter)?;
         if focused && caret_visible {
-            let advance = if text.is_empty() {
-                0.0
-            } else {
-                let mut wide = self.utf16_scratch.borrow_mut();
-                wide.clear();
-                wide.extend(text.encode_utf16());
-                unsafe {
-                    self.dwrite_factory
-                        .CreateTextLayout(&wide, &self.font_small, 1200.0, 40.0)
-                        .ok()
-                        .and_then(|layout| {
-                            let mut metrics = DWRITE_TEXT_METRICS::default();
-                            layout
-                                .GetMetrics(&mut metrics)
-                                .ok()
-                                .map(|_| metrics.widthIncludingTrailingWhitespace)
-                        })
-                        .unwrap_or(0.0)
-                }
-            };
+            let advance = measure_prefix(cursor.min(text.chars().count()));
             let cx = (rect.x + advance + 1.0).min(rect.x + rect.w - 2.0);
             let ch = (rect.h * 0.50).clamp(12.0, 16.0);
             let cy = rect.y + (rect.h - ch) * 0.5;

@@ -678,6 +678,23 @@ fn fit_thumb_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     }
 }
 
+/// Reads plain Unicode text from the Windows clipboard without altering history.
+pub fn read_system_text() -> Option<String> {
+    if !open_clipboard_retry() {
+        return None;
+    }
+    let text = unsafe { read_unicode_text_from_open_clipboard() };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    text
+}
+
+/// Writes plain Unicode text to the Windows clipboard.
+pub fn write_system_text(text: &str) -> bool {
+    write_unicode_text_to_clipboard(text)
+}
+
 fn open_clipboard_retry() -> bool {
     for attempt in 0..4 {
         if unsafe { OpenClipboard(None) }.is_ok() {

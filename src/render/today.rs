@@ -689,11 +689,19 @@ pub fn draw_today_tab(
     } else {
         "+ Add a quick task..."
     };
-    renderer.draw_text_input(
+    let todo_len = state.todo_buffer.chars().count();
+    let (cursor, sel) = if state.todo_input_active && state.text_edit_field == 6 {
+        (state.text_edit.cursor.min(todo_len), state.text_edit.selection())
+    } else {
+        (todo_len, None)
+    };
+    renderer.draw_text_input_edited(
         &state.todo_buffer,
         placeholder,
         state.todo_input_active,
         state.caret_visible(),
+        cursor,
+        sel,
         RectF::new(input_rect.x + 12.0, input_rect.y, input_rect.w - 24.0, input_rect.h),
         tokens,
     )?;

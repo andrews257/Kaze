@@ -1288,48 +1288,67 @@ fn draw_wifi_details(
     let mut feedback_y = panel.y + 142.0;
     if needs_password && !unsupported {
         let focused = state.wifi_password_active;
+        let pw_hover = if interactive {
+            state.hover_t(HitAction::FocusWifiPassword)
+        } else {
+            0.0
+        };
         if interactive {
             state.hit_regions.push(HitRegion {
                 rect: password_rect,
                 action: HitAction::FocusWifiPassword,
             });
         }
-        renderer.draw_interactive_card(
-            state,
-            password_rect,
-            8.0,
-            focused,
-            HitAction::FocusWifiPassword,
-            &visual,
-        )?;
+        if focused {
+            renderer.draw_glass_card(
+                password_rect,
+                9.0,
+                visual.nav_pill_active_top,
+                visual.nav_pill_active_bottom,
+                visual.accent_stroke,
+                visual.card_rim_bottom,
+            )?;
+        } else if pw_hover > 0.01 {
+            renderer.draw_rounded_card(
+                password_rect,
+                9.0,
+                lerp_color(visual.surface_sunken, visual.card_hover_top, pw_hover * 0.45),
+                Some(lerp_color(visual.surface_sunken_rim, visual.card_rim_top, pw_hover)),
+            )?;
+        } else {
+            renderer.draw_sunken_field(password_rect, 9.0, &visual)?;
+        }
         let masked = "•".repeat(state.wifi_password.chars().count());
-        let password_is_empty = state.wifi_password.is_empty();
-        let password_label = if state.wifi_password_visible && !state.wifi_password.is_empty() {
+        let display_pw = if state.wifi_password_visible {
             state.wifi_password.as_str()
-        } else if password_is_empty {
-            if focused {
-                "Type network password"
-            } else {
-                "Network password"
-            }
         } else {
             masked.as_str()
         };
-        renderer.draw_text(
-            password_label,
-            &renderer.font_small,
+        let placeholder = if focused {
+            "Type network password"
+        } else {
+            "Network password"
+        };
+        let pw_len = state.wifi_password.chars().count();
+        let (cursor, sel) = if focused && state.text_edit_field == 3 {
+            (state.text_edit.cursor.min(pw_len), state.text_edit.selection())
+        } else {
+            (pw_len, None)
+        };
+        renderer.draw_text_input_edited(
+            display_pw,
+            placeholder,
+            focused,
+            state.caret_visible(),
+            cursor,
+            sel,
             RectF::new(
                 password_rect.x + 12.0,
                 password_rect.y,
                 password_rect.w - 54.0,
                 password_rect.h,
             ),
-            if password_is_empty {
-                visual.text_muted
-            } else {
-                visual.text_primary
-            },
-            TextAlign::LeftCenter,
+            &visual,
         )?;
         let eye_rect = RectF::new(
             password_rect.x + password_rect.w - 36.0,

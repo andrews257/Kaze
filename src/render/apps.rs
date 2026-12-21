@@ -63,11 +63,19 @@ pub fn draw_apps_tab(
     } else {
         "Search installed apps..."
     };
-    renderer.draw_text_input(
+    let apps_len = state.apps_search.chars().count();
+    let (cursor, sel) = if state.apps_search_active && state.text_edit_field == 7 {
+        (state.text_edit.cursor.min(apps_len), state.text_edit.selection())
+    } else {
+        (apps_len, None)
+    };
+    renderer.draw_text_input_edited(
         &state.apps_search,
         placeholder,
         state.apps_search_active,
         state.caret_visible(),
+        cursor,
+        sel,
         RectF::new(search_rect.x + 28.0, search_rect.y, query_w, bar_h),
         tokens,
     )?;

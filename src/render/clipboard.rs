@@ -193,11 +193,19 @@ fn draw_search_box(
     } else {
         "Search clipboard history..."
     };
-    renderer.draw_text_input(
+    let clip_len = state.clip_search.chars().count();
+    let (cursor, sel) = if state.clip_search_active && state.text_edit_field == 5 {
+        (state.text_edit.cursor.min(clip_len), state.text_edit.selection())
+    } else {
+        (clip_len, None)
+    };
+    renderer.draw_text_input_edited(
         &state.clip_search,
         placeholder,
         state.clip_search_active,
         state.caret_visible(),
+        cursor,
+        sel,
         RectF::new(rect.x + 29.0, rect.y, query_w, rect.h),
         tokens,
     )?;

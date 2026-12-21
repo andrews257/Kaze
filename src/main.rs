@@ -56,8 +56,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    UnregisterHotKey, HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE,
-    VK_LBUTTON, VK_RETURN, VK_UP,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -1089,80 +1090,74 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                if rt.state.has_text_focus() {
-                    rt.state.reset_caret_blink();
+                if !rt.state.has_text_focus() {
+                    return;
                 }
-                if rt.state.feedback_input_active {
+                rt.state.reset_caret_blink();
+                let (field_id, _) = rt.state.sync_text_edit();
+                let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 } != 0;
+                if ctrl_down {
+                    return;
+                }
+                if field_id == 1 {
                     let unit = wparam.0 as u16;
-                    let message = &mut rt.state.feedback_message;
-                    let before = message.len();
-                    if message.len() < FEEDBACK_LIMIT {
-                        if unit == 13 {
-                            message.push(10);
-                        } else if (0xD800..=0xDBFF).contains(&unit) {
-                            if message.len() + 1 < FEEDBACK_LIMIT {
-                                message.push(unit);
+                    if unit == 13 {
+                        if rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &[10], FEEDBACK_LIMIT) {
+                            rt.state.feedback_status = FeedbackStatus::Idle;
+                            rt.state.dirty = true;
+                        }
+                    } else if ch.is_some_and(|c| !c.is_control()) || (0xD800..=0xDFFF).contains(&unit) {
+                        if rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &[unit], FEEDBACK_LIMIT) {
+                            rt.state.feedback_status = FeedbackStatus::Idle;
+                            rt.state.dirty = true;
+                        }
+                    }
+                } else if let Some(c) = ch {
+                    if c.is_control() {
+                        return;
+                    }
+                    let mut buf = [0u8; 4];
+                    let s = c.encode_utf8(&mut buf);
+                    match field_id {
+                        2 if c.is_ascii_hexdigit() => {
+                            let upper = c.to_ascii_uppercase().to_string();
+                            if rt.state.text_edit.insert_str(&mut rt.state.hex_buffer, &upper, 6) {
+                                rt.state.hex_error = false;
+                                rt.state.dirty = true;
                             }
-                        } else if (0xDC00..=0xDFFF).contains(&unit) {
-                            if message.last().is_some_and(|prev| (0xD800..=0xDBFF).contains(prev)) {
-                                message.push(unit);
+                        }
+                        3 => {
+                            if rt.state.text_edit.insert_str(&mut rt.state.wifi_password, s, 64) {
+                                rt.state.dirty = true;
                             }
-                        } else if ch.is_some_and(|ch| !ch.is_control()) {
-                            message.push(unit);
                         }
-                    }
-                    if message.len() != before {
-                        rt.state.feedback_status = FeedbackStatus::Idle;
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.hex_input_active {
-                    if let Some(c) = ch {
-                        if c.is_ascii_hexdigit() && rt.state.hex_buffer.len() < 6 {
-                            rt.state.hex_buffer.push(c.to_ascii_uppercase());
-                            rt.state.hex_error = false;
-                            rt.state.dirty = true;
+                        4 => {
+                            if rt.state.text_edit.insert_str(&mut rt.state.city_buffer, s, 64) {
+                                rt.state.city_highlight_idx = 0;
+                                schedule_city_search(rt);
+                                rt.state.dirty = true;
+                            }
                         }
-                    }
-                } else if rt.state.wifi_password_active {
-                    if let Some(c) = ch {
-                        if !c.is_control() && rt.state.wifi_password.chars().count() < 64 {
-                            rt.state.wifi_password.push(c);
-                            rt.state.dirty = true;
+                        5 => {
+                            if rt.state.text_edit.insert_str(&mut rt.state.clip_search, s, 64) {
+                                rt.state.clip_scroll_target = 0.0;
+                                rt.state.clip_scroll_anim = 0.0;
+                                rt.state.dirty = true;
+                            }
                         }
-                    }
-                } else if rt.state.city_input_active {
-                    if let Some(c) = ch {
-                        if !c.is_control() && rt.state.city_buffer.chars().count() < 64 {
-                            rt.state.city_buffer.push(c);
-                            rt.state.city_highlight_idx = 0;
-                            schedule_city_search(rt);
-                            rt.state.dirty = true;
+                        6 => {
+                            if rt.state.text_edit.insert_str(&mut rt.state.todo_buffer, s, 96) {
+                                rt.state.dirty = true;
+                            }
                         }
-                    }
-                } else if rt.state.clip_search_active {
-                    if let Some(c) = ch {
-                        if !c.is_control() && rt.state.clip_search.chars().count() < 64 {
-                            rt.state.clip_search.push(c);
-                            rt.state.clip_scroll_target = 0.0;
-                            rt.state.clip_scroll_anim = 0.0;
-                            rt.state.dirty = true;
+                        7 => {
+                            if rt.state.text_edit.insert_str(&mut rt.state.apps_search, s, 48) {
+                                rt.state.apps_scroll_target = 0.0;
+                                rt.state.apps_scroll_anim = 0.0;
+                                rt.state.dirty = true;
+                            }
                         }
-                    }
-                } else if rt.state.todo_input_active {
-                    if let Some(c) = ch {
-                        if !c.is_control() && rt.state.todo_buffer.chars().count() < 96 {
-                            rt.state.todo_buffer.push(c);
-                            rt.state.dirty = true;
-                        }
-                    }
-                } else if rt.state.apps_search_active {
-                    if let Some(c) = ch {
-                        if !c.is_control() && rt.state.apps_search.chars().count() < 48 {
-                            rt.state.apps_search.push(c);
-                            rt.state.apps_scroll_target = 0.0;
-                            rt.state.apps_scroll_anim = 0.0;
-                            rt.state.dirty = true;
-                        }
+                        _ => {}
                     }
                 }
             });
@@ -1170,6 +1165,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 } != 0;
+            let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 } != 0;
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(rt) = borrow.as_mut() else {
@@ -1177,29 +1174,20 @@ unsafe extern "system" fn wnd_proc(
                 };
                 if rt.state.has_text_focus() {
                     rt.state.reset_caret_blink();
+                    let (field_id, len) = rt.state.sync_text_edit();
+                    if handle_common_text_keydown(rt, field_id, len, vk, ctrl, shift) {
+                        return;
+                    }
                 }
                 if rt.state.feedback_input_active {
-                    if vk == VK_BACK.0 {
-                        let message = &mut rt.state.feedback_message;
-                        if message.pop().is_some_and(|unit| (0xDC00..=0xDFFF).contains(&unit))
-                            && message.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
-                        {
-                            message.pop();
-                        }
-                        rt.state.feedback_status = FeedbackStatus::Idle;
-                        rt.state.dirty = true;
-                    } else if vk == VK_ESCAPE.0 {
+                    if vk == VK_ESCAPE.0 {
                         rt.state.feedback_input_active = false;
                         set_no_activate(rt.hwnd, true);
                         sync_caret_timer(rt);
                         rt.state.dirty = true;
                     }
                 } else if rt.state.hex_input_active {
-                    if vk == VK_BACK.0 {
-                        rt.state.hex_buffer.pop();
-                        rt.state.hex_error = false;
-                        rt.state.dirty = true;
-                    } else if vk == VK_RETURN.0 {
+                    if vk == VK_RETURN.0 {
                         if let Some(color) = RgbColor::from_hex(&rt.state.hex_buffer) {
                             rt.state.config.accent = color;
                             rt.state.config.accent_from_wallpaper = false;
@@ -1218,10 +1206,7 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.dirty = true;
                     }
                 } else if rt.state.wifi_password_active {
-                    if vk == VK_BACK.0 {
-                        rt.state.wifi_password.pop();
-                        rt.state.dirty = true;
-                    } else if vk == VK_RETURN.0 {
+                    if vk == VK_RETURN.0 {
                         rt.state.wifi_password_active = false;
                         set_no_activate(rt.hwnd, true);
                         handle_hit_action(rt, HitAction::ConnectSelectedWifi, 0.0, 0.0);
@@ -1233,12 +1218,7 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.dirty = true;
                     }
                 } else if rt.state.city_input_active {
-                    if vk == VK_BACK.0 {
-                        rt.state.city_buffer.pop();
-                        rt.state.city_highlight_idx = 0;
-                        schedule_city_search(rt);
-                        rt.state.dirty = true;
-                    } else if vk == VK_DOWN.0 {
+                    if vk == VK_DOWN.0 {
                         let count = rt.state.live.city_search.results.len().min(5);
                         if count > 0 {
                             rt.state.city_highlight_idx = (rt.state.city_highlight_idx + 1) % count;
@@ -1284,22 +1264,15 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.dirty = true;
                     }
                 } else if rt.state.clip_search_active {
-                    if vk == VK_BACK.0 {
-                        rt.state.clip_search.pop();
-                        rt.state.clip_scroll_target = 0.0;
-                        rt.state.clip_scroll_anim = 0.0;
-                        rt.state.dirty = true;
-                    } else if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                    if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
                         rt.state.clip_search_active = false;
                         set_no_activate(rt.hwnd, true);
                         rt.state.dirty = true;
                     }
                 } else if rt.state.todo_input_active {
-                    if vk == VK_BACK.0 {
-                        rt.state.todo_buffer.pop();
-                        rt.state.dirty = true;
-                    } else if vk == VK_RETURN.0 {
+                    if vk == VK_RETURN.0 {
                         let text = std::mem::take(&mut rt.state.todo_buffer);
+                        rt.state.text_edit.reset_to(0);
                         if !text.trim().is_empty() {
                             rt.state.todo_scroll_target = 0.0;
                             rt.state.todo_scroll_anim = 0.0;
@@ -1312,12 +1285,7 @@ unsafe extern "system" fn wnd_proc(
                         rt.state.dirty = true;
                     }
                 } else if rt.state.apps_search_active {
-                    if vk == VK_BACK.0 {
-                        rt.state.apps_search.pop();
-                        rt.state.apps_scroll_target = 0.0;
-                        rt.state.apps_scroll_anim = 0.0;
-                        rt.state.dirty = true;
-                    } else if vk == VK_RETURN.0 {
+                    if vk == VK_RETURN.0 {
                         let q = rt.state.apps_search.trim().to_ascii_lowercase();
                         let top_id = rt
                             .state
@@ -1864,6 +1832,158 @@ unsafe fn sync_global_hotkey(hwnd: HWND, state: &mut AppState) {
     } else {
         state.hotkey_error = None;
     }
+}
+
+fn handle_common_text_keydown(
+    rt: &mut Runtime,
+    field_id: u8,
+    len: usize,
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+) -> bool {
+    let mut handled = true;
+    let mut changed = false;
+
+    if ctrl {
+        const VK_A: u16 = b'A' as u16;
+        const VK_C: u16 = b'C' as u16;
+        const VK_X: u16 = b'X' as u16;
+        const VK_V: u16 = b'V' as u16;
+        match vk {
+            VK_A => {
+                rt.state.text_edit.select_all(len);
+                rt.state.dirty = true;
+                return true;
+            }
+            VK_C | VK_X => {
+                let is_cut = vk == VK_X;
+                // Do not leak hidden Wi-Fi passwords to the clipboard.
+                if field_id == 3 && !rt.state.wifi_password_visible {
+                    return true;
+                }
+                let copied = match field_id {
+                    1 => rt.state.text_edit.selection().map(|(s, e)| {
+                        let s = s.min(rt.state.feedback_message.len());
+                        let e = e.min(rt.state.feedback_message.len());
+                        String::from_utf16_lossy(&rt.state.feedback_message[s..e])
+                    }),
+                    2 => rt.state.text_edit.selected_text(&rt.state.hex_buffer).map(str::to_string),
+                    3 => rt.state.text_edit.selected_text(&rt.state.wifi_password).map(str::to_string),
+                    4 => rt.state.text_edit.selected_text(&rt.state.city_buffer).map(str::to_string),
+                    5 => rt.state.text_edit.selected_text(&rt.state.clip_search).map(str::to_string),
+                    6 => rt.state.text_edit.selected_text(&rt.state.todo_buffer).map(str::to_string),
+                    7 => rt.state.text_edit.selected_text(&rt.state.apps_search).map(str::to_string),
+                    _ => None,
+                };
+                if let Some(text) = copied {
+                    let _ = crate::sys::clipboard::write_system_text(&text);
+                    if is_cut {
+                        changed = match field_id {
+                            1 => rt.state.text_edit.delete_selection_u16(&mut rt.state.feedback_message),
+                            2 => rt.state.text_edit.delete_selection(&mut rt.state.hex_buffer),
+                            3 => rt.state.text_edit.delete_selection(&mut rt.state.wifi_password),
+                            4 => rt.state.text_edit.delete_selection(&mut rt.state.city_buffer),
+                            5 => rt.state.text_edit.delete_selection(&mut rt.state.clip_search),
+                            6 => rt.state.text_edit.delete_selection(&mut rt.state.todo_buffer),
+                            7 => rt.state.text_edit.delete_selection(&mut rt.state.apps_search),
+                            _ => false,
+                        };
+                    }
+                }
+            }
+            VK_V => {
+                if let Some(raw) = crate::sys::clipboard::read_system_text() {
+                    let single_line: String = raw
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == ' ')
+                        .collect();
+                    changed = match field_id {
+                        1 => {
+                            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+                            let units: Vec<u16> = normalized.encode_utf16().collect();
+                            rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &units, FEEDBACK_LIMIT)
+                        }
+                        2 => {
+                            let hex: String = raw
+                                .trim()
+                                .trim_start_matches('#')
+                                .chars()
+                                .filter(|c| c.is_ascii_hexdigit())
+                                .map(|c| c.to_ascii_uppercase())
+                                .collect();
+                            rt.state.text_edit.insert_str(&mut rt.state.hex_buffer, &hex, 6)
+                        }
+                        3 => rt.state.text_edit.insert_str(&mut rt.state.wifi_password, &single_line, 64),
+                        4 => rt.state.text_edit.insert_str(&mut rt.state.city_buffer, &single_line, 64),
+                        5 => rt.state.text_edit.insert_str(&mut rt.state.clip_search, &single_line, 64),
+                        6 => rt.state.text_edit.insert_str(&mut rt.state.todo_buffer, &single_line, 96),
+                        7 => rt.state.text_edit.insert_str(&mut rt.state.apps_search, &single_line, 48),
+                        _ => false,
+                    };
+                }
+            }
+            _ => handled = false,
+        }
+    } else if vk == VK_LEFT.0 {
+        rt.state.text_edit.move_left(shift);
+        rt.state.dirty = true;
+    } else if vk == VK_RIGHT.0 {
+        rt.state.text_edit.move_right(len, shift);
+        rt.state.dirty = true;
+    } else if vk == VK_HOME.0 {
+        rt.state.text_edit.move_home(shift);
+        rt.state.dirty = true;
+    } else if vk == VK_END.0 {
+        rt.state.text_edit.move_end(len, shift);
+        rt.state.dirty = true;
+    } else if vk == VK_BACK.0 {
+        changed = match field_id {
+            1 => rt.state.text_edit.backspace_u16(&mut rt.state.feedback_message),
+            2 => rt.state.text_edit.backspace(&mut rt.state.hex_buffer),
+            3 => rt.state.text_edit.backspace(&mut rt.state.wifi_password),
+            4 => rt.state.text_edit.backspace(&mut rt.state.city_buffer),
+            5 => rt.state.text_edit.backspace(&mut rt.state.clip_search),
+            6 => rt.state.text_edit.backspace(&mut rt.state.todo_buffer),
+            7 => rt.state.text_edit.backspace(&mut rt.state.apps_search),
+            _ => false,
+        };
+    } else if vk == VK_DELETE.0 {
+        changed = match field_id {
+            1 => rt.state.text_edit.delete_forward_u16(&mut rt.state.feedback_message),
+            2 => rt.state.text_edit.delete_forward(&mut rt.state.hex_buffer),
+            3 => rt.state.text_edit.delete_forward(&mut rt.state.wifi_password),
+            4 => rt.state.text_edit.delete_forward(&mut rt.state.city_buffer),
+            5 => rt.state.text_edit.delete_forward(&mut rt.state.clip_search),
+            6 => rt.state.text_edit.delete_forward(&mut rt.state.todo_buffer),
+            7 => rt.state.text_edit.delete_forward(&mut rt.state.apps_search),
+            _ => false,
+        };
+    } else {
+        handled = false;
+    }
+
+    if changed {
+        rt.state.dirty = true;
+        match field_id {
+            1 => rt.state.feedback_status = FeedbackStatus::Idle,
+            2 => rt.state.hex_error = false,
+            4 => {
+                rt.state.city_highlight_idx = 0;
+                schedule_city_search(rt);
+            }
+            5 => {
+                rt.state.clip_scroll_target = 0.0;
+                rt.state.clip_scroll_anim = 0.0;
+            }
+            7 => {
+                rt.state.apps_scroll_target = 0.0;
+                rt.state.apps_scroll_anim = 0.0;
+            }
+            _ => {}
+        }
+    }
+    handled
 }
 
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
