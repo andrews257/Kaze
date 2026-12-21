@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **v0.2.0 is out.** Bug reports and feedback are very welcome.
+> **v0.3.0 is out.** Bug reports and feedback are very welcome.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -205,7 +205,7 @@ Kaze checks GitHub Releases for new versions on startup and every 12 hours. You 
 
 **Quit:** right-click the tray icon → **Quit Kaze**.
 
-**Tray menu:** Expand/Collapse, Customize & Settings, visibility mode (Smart / Always visible / Auto-hide), Launch on Windows startup, Quit.
+**Tray menu:** Expand/Collapse, Customize & Settings, visibility mode (Smart / Always visible / Auto-hide), Monitor (Follow cursor & active monitor / Primary / pinned display), Launch on Windows startup, Quit.
 
 ### Visibility modes
 
@@ -217,7 +217,7 @@ Kaze checks GitHub Releases for new versions on startup and every 12 hours. You 
 
 Kaze never auto-hides while expanded, while a battery banner is showing, or while lyrics mode is active.
 
-> There are currently **no global keyboard shortcuts**.
+> **Global hotkey:** press `Ctrl+Shift+Space` (default) from anywhere to expand or collapse Kaze. Change it to `Ctrl+Shift+K`, `Ctrl+Shift+U`, or `Off` in **Settings → Behavior**.
 
 ---
 
@@ -226,10 +226,10 @@ Kaze never auto-hides while expanded, while a battery banner is showing, or whil
 Open Settings from the gear icon or the tray menu.
 
 - **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
-- **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, and the Windows startup toggle.
+- **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, Windows startup toggle, lyric lookups toggle, focus timer completion sound toggle, global toggle hotkey, and multi-monitor placement (*Follow cursor & active monitor*, *Primary*, or pinned to a specific display).
 - **Privacy** contains the weather master toggle, IP-based location (off by default), city search with autocomplete, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
-- **Feedback** lets you send bug reports, feedback, or feature requests (only when feedback delivery is configured in the build and you explicitly submit a report).
-- **Updates** shows the installed version and lets you check for updates, install a release, or postpone it.
+- **Feedback** lets you send bug reports, feedback, or feature requests and view replies (only when feedback delivery is configured in the build and you explicitly submit a report).
+- **Updates** shows the installed version, lets you toggle automatic update checks, check manually, install a release, or postpone it.
 
 | Preset | Color |
 |---|---|
@@ -255,6 +255,7 @@ Everything is stored locally in `%APPDATA%\Kaze\`:
 | `today.json` | To-dos, temperature unit, cached weather and location |
 | `clipboard\` | Clipboard history and saved images |
 | `shelf.json` | Paths of items on the Shelf |
+| `timer.json` | Focus timer duration and remaining time |
 | `lyric_offsets.json` | Per-track lyric timing nudges (max 500) |
 | `wallpaper_folder.txt` | Your custom wallpaper folder |
 
@@ -311,23 +312,18 @@ The output is `target\release\kaze.exe`.
 .\installer\build_installer.ps1
 ```
 
-The output is `dist\Kaze-Setup-<tag>.exe`.
+The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`.
 
 ---
 
 ## Known limitations
 
 - Windows only, and x64 only.
-- Works on the **primary monitor** only.
-- No global hotkey to summon Kaze.
 - Executables are **unsigned**, so expect a SmartScreen warning. The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
 - Brightness control depends on your display hardware.
 - Wi-Fi networks using enterprise (802.1X), WEP or unknown security can't be joined inside Kaze.
-- The focus timer isn't saved across restarts and has no completion sound.
-- The media progress bar is display-only (no click to seek).
-- Lyric lookups run whenever media is playing, and there is no setting to turn them off yet.
-- There is no setting to disable update checks or to ignore pre-releases yet.
+- Pre-releases are included when automatic update checks are enabled.
 
 ---
 
