@@ -13,6 +13,7 @@ pub mod startup;
 pub mod stats;
 pub mod today;
 pub mod tray;
+pub mod tray_glyphs;
 pub mod updater;
 pub mod wallpaper;
 pub mod worker;

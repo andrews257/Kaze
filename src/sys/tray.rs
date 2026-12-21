@@ -2,15 +2,16 @@ use crate::config::{MonitorMode, VisibilityMode};
 use crate::sys::fullscreen::MonitorEntry;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
-    ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+    ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 use windows::core::{w, PCWSTR};
 
@@ -34,20 +35,107 @@ pub fn taskbar_created_message() -> u32 {
 pub struct TrayIcon {
     hwnd: HWND,
     hicon: HICON,
+    christmas_hicon: Option<HICON>,
+    seasonal: bool,
+    light_taskbar: bool,
     added: bool,
 }
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let hicon = load_embedded_tray_icon().unwrap_or_else(create_kaze_tray_icon);
+        let light_taskbar = is_windows_taskbar_light();
+        let hicon = create_kaze_tray_icon(light_taskbar);
         let nid = Self::build_nid(hwnd, hicon);
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-        Self { hwnd, hicon, added }
+        Self {
+            hwnd,
+            hicon,
+            christmas_hicon: None,
+            seasonal: false,
+            light_taskbar,
+            added,
+        }
+    }
+
+    fn current_hicon(&self) -> HICON {
+        if self.seasonal {
+            self.christmas_hicon.unwrap_or(self.hicon)
+        } else {
+            self.hicon
+        }
+    }
+
+    /// Re-reads the Windows taskbar light/dark theme and updates the transparent tray glyph live.
+    pub fn refresh_theme(&mut self) {
+        let light = is_windows_taskbar_light();
+        if light == self.light_taskbar {
+            return;
+        }
+        self.light_taskbar = light;
+        let old_std = self.hicon;
+        self.hicon = create_kaze_tray_icon(light);
+        let old_xmas = self.christmas_hicon.take();
+        if self.seasonal {
+            let icon = create_kaze_christmas_tray_icon(light);
+            if !icon.0.is_null() {
+                self.christmas_hicon = Some(icon);
+            }
+        }
+        self.push_icon();
+        unsafe {
+            if !old_std.0.is_null() {
+                let _ = DestroyIcon(old_std);
+            }
+            if let Some(icon) = old_xmas {
+                if !icon.0.is_null() {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
+    }
+
+    fn push_icon(&self) {
+        if self.added {
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_ICON,
+                hIcon: self.current_hicon(),
+                ..Default::default()
+            };
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        }
+    }
+
+    /// Swaps between the standard Kaze tray icon and the transparent 32x32 Christmas icon live.
+    /// The Christmas icon is created lazily and destroyed as soon as seasonal mode turns off.
+    pub fn set_seasonal(&mut self, active: bool) {
+        if self.seasonal == active {
+            return;
+        }
+        self.seasonal = active;
+        if active && self.christmas_hicon.is_none() {
+            let icon = create_kaze_christmas_tray_icon(self.light_taskbar);
+            if !icon.0.is_null() {
+                self.christmas_hicon = Some(icon);
+            }
+        }
+        self.push_icon();
+        if !active {
+            if let Some(icon) = self.christmas_hicon.take() {
+                unsafe {
+                    if !icon.0.is_null() {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
+            }
+        }
     }
 
     /// Re-registers the tray icon after Explorer restarts and broadcasts `TaskbarCreated`.
     pub fn re_add(&mut self) {
-        let nid = Self::build_nid(self.hwnd, self.hicon);
+        let nid = Self::build_nid(self.hwnd, self.current_hicon());
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
@@ -207,6 +295,11 @@ impl Drop for TrayIcon {
                 };
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
+            if let Some(icon) = self.christmas_hicon.take() {
+                if !icon.0.is_null() {
+                    let _ = DestroyIcon(icon);
+                }
+            }
             if !self.hicon.0.is_null() {
                 let _ = DestroyIcon(self.hicon);
             }
@@ -225,67 +318,29 @@ unsafe fn append_check_item(
     let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(wide.as_ptr()));
 }
 
-fn load_embedded_tray_icon() -> Option<HICON> {
-    unsafe {
-        let hmod = GetModuleHandleW(None).ok()?;
-        let handle = LoadImageW(
-            hmod,
-            PCWSTR(1 as *const u16),
-            IMAGE_ICON,
-            32,
-            32,
-            LR_DEFAULTCOLOR,
+/// Returns true when the Windows taskbar/system shell uses Light mode (`SystemUsesLightTheme == 1`).
+pub fn is_windows_taskbar_light() -> bool {
+    let mut val: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut size),
         )
-        .ok()?;
-        if handle.0.is_null() {
-            None
-        } else {
-            Some(HICON(handle.0))
-        }
-    }
+    };
+    status.is_ok() && val != 0
 }
 
-/// Fallback: generates a crisp 32x32 ARGB tray icon for Kaze.
-fn create_kaze_tray_icon() -> HICON {
+fn build_hicon_from_argb(pixels: &[u32; 32 * 32]) -> HICON {
     const SIZE: i32 = 32;
-    let mut pixels = vec![0u32; (SIZE * SIZE) as usize];
-
-    let cx = 15.5f32;
-    let cy = 15.5f32;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let d = (dx * dx + dy * dy).sqrt();
-
-            // Dark circular badge with subtle mint ring
-            let bg_alpha = (14.5 - d).clamp(0.0, 1.0);
-            let ring = (1.0 - (d - 9.2).abs() / 1.4).clamp(0.0, 1.0);
-            let inner_dot = (3.4 - d).clamp(0.0, 1.0);
-
-            if bg_alpha > 0.0 {
-                let mut r = 16.0f32;
-                let mut g = 20.0f32;
-                let mut b = 27.0f32;
-
-                let highlight = ring.max(inner_dot * 0.9);
-                r += (92.0 - r) * highlight;
-                g += (224.0 - g) * highlight;
-                b += (168.0 - b) * highlight;
-
-                let a = (bg_alpha * 245.0).round() as u32;
-                let pr = ((r * bg_alpha).round() as u32).min(255);
-                let pg = ((g * bg_alpha).round() as u32).min(255);
-                let pb = ((b * bg_alpha).round() as u32).min(255);
-
-                pixels[(y * SIZE + x) as usize] = (a << 24) | (pr << 16) | (pg << 8) | pb;
-            }
-        }
-    }
-
     unsafe {
         let color_bmp = CreateBitmap(SIZE, SIZE, 1, 32, Some(pixels.as_ptr() as *const _));
-        let mask_bits = vec![0u8; ((SIZE * SIZE) / 8) as usize];
+        let mask_bits = [0u8; ((SIZE * SIZE) / 8) as usize];
         let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
 
         let ii = ICONINFO {
@@ -304,4 +359,44 @@ fn create_kaze_tray_icon() -> HICON {
         }
         icon
     }
+}
+
+/// Transparent 32x32 ARGB Kaze tray glyph: white on dark taskbar, black on light taskbar.
+fn create_kaze_tray_icon(light_taskbar: bool) -> HICON {
+    let mut pixels = [0u32; 32 * 32];
+    let fg: f32 = if light_taskbar { 14.0 } else { 250.0 };
+    for (i, &alpha) in crate::sys::tray_glyphs::KAZE_GLYPH_ALPHA.iter().enumerate() {
+        if alpha == 0 {
+            continue;
+        }
+        let a = alpha as f32 / 255.0;
+        let ch = (fg * a).round() as u32;
+        pixels[i] = ((alpha as u32) << 24) | (ch << 16) | (ch << 8) | ch;
+    }
+    build_hicon_from_argb(&pixels)
+}
+
+/// Lazily builds a transparent 32x32 ARGB Christmas tray icon matching `assets/kaze-christmas.png`.
+/// Body flips white/black with Windows taskbar theme while Santa hat, brim, and lights stay vivid.
+fn create_kaze_christmas_tray_icon(light_taskbar: bool) -> HICON {
+    let mut pixels = [0u32; 32 * 32];
+    for (i, &(mut r, mut g, mut b, alpha, flip)) in
+        crate::sys::tray_glyphs::KAZE_XMAS_GLYPH.iter().enumerate()
+    {
+        if alpha == 0 {
+            continue;
+        }
+        if flip {
+            let fg = if light_taskbar { 14 } else { 248 };
+            r = fg;
+            g = fg;
+            b = fg;
+        }
+        let a = alpha as f32 / 255.0;
+        let pr = (r as f32 * a).round() as u32;
+        let pg = (g as f32 * a).round() as u32;
+        let pb = (b as f32 * a).round() as u32;
+        pixels[i] = ((alpha as u32) << 24) | (pr << 16) | (pg << 8) | pb;
+    }
+    build_hicon_from_argb(&pixels)
 }

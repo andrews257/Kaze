@@ -15,6 +15,26 @@ pub fn draw_kaze_logo(
     cy: f32,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
+    draw_kaze_logo_scaled(renderer, cx, cy, 1.0, color, false)
+}
+
+pub fn draw_kaze_christmas_logo(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    draw_kaze_logo_scaled(renderer, cx, cy, 1.0, color, true)
+}
+
+pub fn draw_kaze_logo_scaled(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    zoom: f32,
+    color: D2D1_COLOR_F,
+    seasonal: bool,
+) -> Result<()> {
     // Trace the mark in assets/kaze.png in source-image coordinates.
     const OUTLINE: &[[(f32, f32); 3]] = &[
         [(737.0, 249.0), (794.0, 330.0), (890.0, 375.0)],
@@ -39,7 +59,7 @@ pub fn draw_kaze_logo(
         [(679.0, 452.0), (678.0, 412.0), (695.0, 383.0)],
         [(707.0, 362.0), (725.0, 351.0), (746.0, 351.0)],
     ];
-    let scale = 16.5 / 614.0;
+    let scale = (16.5 / 614.0) * zoom;
     let point = |(x, y): (f32, f32)| D2D_POINT_2F {
         x: cx + (x - 766.0) * scale,
         y: cy + (y - 499.0) * scale,
@@ -63,6 +83,115 @@ pub fn draw_kaze_logo(
         renderer
             .rt
             .FillGeometry(&geom, &renderer.solid_brush(color)?, None);
+
+        if seasonal {
+            let a = color.a.clamp(0.0, 1.0);
+            // Red Santa hat tucked onto the upper-left ear of the Kaze mark.
+            let hat_geom = renderer.d2d_factory.CreatePathGeometry()?;
+            let hs = hat_geom.Open()?;
+            hs.BeginFigure(point((580.0, 272.0)), D2D1_FIGURE_BEGIN_FILLED);
+            hs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point((578.0, 178.0)),
+                point2: point((645.0, 145.0)),
+                point3: point((710.0, 212.0)),
+            });
+            hs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point((718.0, 224.0)),
+                point2: point((728.0, 244.0)),
+                point3: point((730.0, 256.0)),
+            });
+            hs.AddLine(point((580.0, 315.0)));
+            hs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point((552.0, 290.0)),
+                point2: point((525.0, 260.0)),
+                point3: point((500.0, 304.0)),
+            });
+            hs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point((522.0, 215.0)),
+                point2: point((555.0, 200.0)),
+                point3: point((580.0, 272.0)),
+            });
+            hs.EndFigure(D2D1_FIGURE_END_CLOSED);
+            hs.Close()?;
+            let hat_red = renderer.solid_brush(D2D1_COLOR_F {
+                r: 0.86,
+                g: 0.17,
+                b: 0.18,
+                a,
+            })?;
+            renderer.rt.FillGeometry(&hat_geom, &hat_red, None);
+
+            // Soft white brim along the hat base.
+            let brim_brush = renderer.solid_brush(D2D1_COLOR_F {
+                r: 0.96,
+                g: 0.95,
+                b: 0.92,
+                a,
+            })?;
+            renderer.rt.DrawLine(
+                point((575.0, 308.0)),
+                point((728.0, 250.0)),
+                &brim_brush,
+                (62.0 * scale).max(1.8),
+                Some(&renderer.round_stroke),
+            );
+
+            // White pom-pom at the drooping left tip.
+            let pom = point((495.0, 312.0));
+            let pom_r = (34.0 * scale).max(1.1);
+            renderer.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pom,
+                    radiusX: pom_r,
+                    radiusY: pom_r,
+                },
+                &brim_brush,
+            );
+
+            // Subtle cord and 5 tiny string lights along the top ridge.
+            let cord_brush = renderer.solid_brush(D2D1_COLOR_F {
+                r: 0.16,
+                g: 0.10,
+                b: 0.08,
+                a: a * 0.78,
+            })?;
+            let cord = renderer.d2d_factory.CreatePathGeometry()?;
+            let cs = cord.Open()?;
+            cs.BeginFigure(
+                point((742.0, 258.0)),
+                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            cs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point((828.0, 326.0)),
+                point2: point((942.0, 382.0)),
+                point3: point((1058.0, 424.0)),
+            });
+            cs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            cs.Close()?;
+            renderer
+                .rt
+                .DrawGeometry(&cord, &cord_brush, (16.0 * scale).max(0.6), None);
+
+            let bulb_r = (20.0 * scale).max(0.85);
+            let bulbs: [((f32, f32), (f32, f32, f32)); 5] = [
+                ((796.0, 312.0), (0.96, 0.68, 0.24)), // amber
+                ((858.0, 352.0), (0.90, 0.24, 0.24)), // red
+                ((922.0, 386.0), (0.22, 0.68, 0.42)), // green
+                ((984.0, 412.0), (0.96, 0.68, 0.24)), // amber
+                ((1042.0, 434.0), (0.90, 0.24, 0.24)), // red
+            ];
+            for ((bx, by), (r, g, b)) in bulbs {
+                let b_brush = renderer.solid_brush(D2D1_COLOR_F { r, g, b, a })?;
+                renderer.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: point((bx, by)),
+                        radiusX: bulb_r,
+                        radiusY: bulb_r * 1.18,
+                    },
+                    &b_brush,
+                );
+            }
+        }
     }
     Ok(())
 }

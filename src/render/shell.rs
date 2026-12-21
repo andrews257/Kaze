@@ -1000,16 +1000,29 @@ fn draw_navigation(
         let rt = lerp_color(tokens.card_rim_top, tokens.accent_stroke, settings_t);
         renderer.draw_glass_card(pressed_rect, 8.0, ft, fb, rt, tokens.card_rim_bottom)?;
     }
-    icons::draw_kaze_logo(
-        renderer,
-        settings_rect.x + settings_rect.w * 0.5,
-        settings_rect.y + settings_rect.h * 0.5,
-        lerp_color(
-            lerp_color(tokens.text_secondary, tokens.text_primary, settings_hover),
-            tokens.accent,
-            settings_t,
-        ),
-    )?;
+    if state.is_christmas_window {
+        icons::draw_kaze_christmas_logo(
+            renderer,
+            settings_rect.x + settings_rect.w * 0.5,
+            settings_rect.y + settings_rect.h * 0.5,
+            lerp_color(
+                lerp_color(tokens.text_secondary, tokens.text_primary, settings_hover),
+                tokens.accent,
+                settings_t,
+            ),
+        )?;
+    } else {
+        icons::draw_kaze_logo(
+            renderer,
+            settings_rect.x + settings_rect.w * 0.5,
+            settings_rect.y + settings_rect.h * 0.5,
+            lerp_color(
+                lerp_color(tokens.text_secondary, tokens.text_primary, settings_hover),
+                tokens.accent,
+                settings_t,
+            ),
+        )?;
+    }
     if state.feedback_store.has_unread_reply() {
         renderer.draw_rounded_card(
             RectF::new(settings_rect.x + settings_rect.w - 8.5, settings_rect.y + 3.5, 6.0, 6.0),

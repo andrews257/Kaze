@@ -879,6 +879,17 @@ fn wmo_description(code: u16) -> &'static str {
     }
 }
 
+pub fn is_christmas_date(month: u16, day: u16) -> bool {
+    month == 12 && (22..=25).contains(&day)
+}
+
+pub fn is_christmas_window() -> bool {
+    unsafe {
+        let st = GetLocalTime();
+        is_christmas_date(st.wMonth, st.wDay)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{https_get_string, parse_city_search_results, WeatherSource};
@@ -934,5 +945,17 @@ mod tests {
             WeatherSource::from_parts(true, true, "London"),
             WeatherSource::AutoIp
         );
+    }
+
+    #[test]
+    fn christmas_window_matches_dec_22_through_25_only() {
+        assert!(!super::is_christmas_date(12, 21));
+        assert!(super::is_christmas_date(12, 22));
+        assert!(super::is_christmas_date(12, 23));
+        assert!(super::is_christmas_date(12, 24));
+        assert!(super::is_christmas_date(12, 25));
+        assert!(!super::is_christmas_date(12, 26));
+        assert!(!super::is_christmas_date(1, 22));
+        assert!(!super::is_christmas_date(11, 25));
     }
 }

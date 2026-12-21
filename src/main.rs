@@ -179,6 +179,7 @@ struct Runtime {
     hwheel_gate: HWheelSwipeGate,
     last_feedback_cooldown_shown: u64,
     last_reply_check: Option<Instant>,
+    last_seasonal_check: Instant,
 }
 
 thread_local! {
@@ -359,7 +360,10 @@ unsafe extern "system" fn wnd_proc(
                 PostQuitMessage(1);
                 return LRESULT(-1);
             };
-            let tray = Some(TrayIcon::new(hwnd));
+            let mut tray = Some(TrayIcon::new(hwnd));
+            if let Some(t) = tray.as_mut() {
+                t.set_seasonal(state.is_christmas_window);
+            }
             let taskbar_created_msg = taskbar_created_message();
             let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
             let init_primary = state
@@ -434,6 +438,7 @@ unsafe extern "system" fn wnd_proc(
                     hwheel_gate: HWheelSwipeGate::new(),
                     last_feedback_cooldown_shown: 0,
                     last_reply_check,
+                    last_seasonal_check: Instant::now(),
                 });
             });
             LRESULT(0)
@@ -1408,6 +1413,13 @@ unsafe extern "system" fn wnd_proc(
                     }
                 });
             }
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if let Some(t) = rt.tray.as_mut() {
+                        t.refresh_theme();
+                    }
+                }
+            });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HOTKEY => {
@@ -1720,6 +1732,20 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     }
 
     // 1b. Expire temporary lyrics-loading hold, battery event banner, or toast; refresh clock & power
+    if rt.last_seasonal_check.elapsed() >= Duration::from_secs(60) {
+        rt.last_seasonal_check = Instant::now();
+        let active_window = crate::sys::today::is_christmas_window();
+        if active_window != rt.state.is_christmas_window {
+            rt.state.is_christmas_window = active_window;
+            if let Some(t) = rt.tray.as_mut() {
+                t.set_seasonal(active_window);
+            }
+            rt.state.dirty = true;
+            if rt.window_visible {
+                ensure_anim_timer(rt);
+            }
+        }
+    }
     if rt.state.refresh_lyrics_hold() || rt.state.refresh_battery_banner() || rt.state.refresh_toast() {
         rt.state.dirty = true;
         ensure_anim_timer(rt);
