@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/kaze.png" alt="Kaze logo" width="360">
+<img src="assets/kaze-icon.png" alt="Kaze icon" width="128">
 
 # Kaze
 
