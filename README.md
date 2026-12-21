@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **v0.2.0 is in development.** Bug reports and feedback are very welcome.
+> **v0.2.0 is out.** Bug reports and feedback are very welcome.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -47,7 +47,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 ## Highlights
 
 - **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
-- **Tiny.** The release executable is about 1.2 MB and the installer about 2.5 MB. Only a handful of crates (`serde`, `serde_json`, `semver`, `windows`) are used.
+- **Tiny.** The release executable is small and the installer is about 2.5 MB. Only a handful of crates (`serde`, `serde_json`, `semver`, `windows`, `windows-core`) are used.
 - **Light on memory.** RAM use stayed under 80 MB in testing on the author's laptop.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
 - **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or pure OLED Black.
@@ -151,13 +151,13 @@ Kaze checks GitHub Releases for new versions on startup and every 12 hours. You 
 
 ### Today
 
-- Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind. Refreshes every 30 minutes.
+- Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind, with city search autocomplete, a reload sync animation, a last-updated timestamp, and an Open-Meteo attribution toggle. Refreshes every 30 minutes.
 - Focus timer with 5, 15, 25 and 45 minute presets.
 - To-dos saved locally.
 
 ### Stats
 
-- CPU, GPU and RAM ring gauges, updated about once per second **only while the tab is open**.
+- CPU, GPU and RAM ring gauges with live temperatures, updated about once per second **only while the tab is open**.
 - Top 5 apps by CPU or RAM, grouped by executable.
 - A speed test (latency, download, upload) that runs only when you click **Run Test**.
 
@@ -175,7 +175,7 @@ Kaze checks GitHub Releases for new versions on startup and every 12 hours. You 
 ### Shelf
 
 - Drag files or folders onto Kaze and it jumps to the Shelf tab.
-- Drag them back out into Explorer, browsers or any other app. **Drag All** moves everything at once.
+- Multi-select items and drag them back out into Explorer, browsers or any other app. **Drag All** moves everything at once.
 - Stores **paths only**. Files are never copied.
 
 ### Wallpaper
@@ -227,7 +227,8 @@ Open Settings from the gear icon or the tray menu.
 
 - **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
 - **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, and the Windows startup toggle.
-- **Privacy** contains the weather master toggle, IP-based location (off by default), manual city, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
+- **Privacy** contains the weather master toggle, IP-based location (off by default), city search with autocomplete, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
+- **Feedback** lets you send bug reports, feedback, or feature requests (only when feedback delivery is configured in the build and you explicitly submit a report).
 - **Updates** shows the installed version and lets you check for updates, install a release, or postpone it.
 
 | Preset | Color |
@@ -272,8 +273,9 @@ Kaze has **no telemetry, analytics, tracking or crash reporting**. All network t
 | **[Open-Meteo](https://open-meteo.com)** (forecast and geocoding) | Only if weather is enabled and a location is set. | Coordinates, or your manual city name. |
 | **[ipwho.is](https://ipwho.is)** | Only if you turn on **Auto IP Location** (off by default). | Your IP address, as with any web request. |
 | **Cloudflare** (`speed.cloudflare.com`, plus ping to `1.1.1.1` and `8.8.8.8`) | Only when you click **Run Test**. | Test traffic. |
+| **Feedback relay** *(optional, build-time configured)* | Only when you explicitly click **Send** in **Settings → Feedback**. | Report type, your message, and app version. |
 
-Everything else stays on your machine: settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, the audio visualizer, lyric offsets, and Wi-Fi and Bluetooth control (handled through Windows APIs). Wi-Fi passwords you type are held only briefly in memory and wiped afterwards.
+Everything else stays on your machine: settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, the audio visualizer, lyric offsets, and Wi-Fi and Bluetooth control (handled through Windows APIs). Wi-Fi passwords you type are held only briefly in memory and wiped afterwards. Feedback reports are only sent when you explicitly submit them.
 
 ---
 

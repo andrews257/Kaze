@@ -668,7 +668,7 @@ unsafe extern "system" fn wnd_proc(
                     && rt.state.active_tab == TabId::Wallpaper
                     && rt.state.wp_max_scroll > 0.5
                 {
-                    rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 120.0)
+                    rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 60.0)
                         .clamp(0.0, rt.state.wp_max_scroll);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
@@ -706,7 +706,7 @@ unsafe extern "system" fn wnd_proc(
                     rt.hwheel_gate.reset();
                     if rt.state.wp_max_scroll > 0.5 {
                         let notches = delta / 120.0;
-                        rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 140.0)
+                        rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 56.0)
                             .clamp(0.0, rt.state.wp_max_scroll);
                         rt.state.dirty = true;
                         ensure_anim_timer(rt);

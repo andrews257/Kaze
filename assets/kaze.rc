@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Kaze"
             VALUE "FileDescription", "Kaze - Glass Dynamic Notch & Control Hub"
-            VALUE "FileVersion", "0.1.1.0"
+            VALUE "FileVersion", "0.2.0.0"
             VALUE "InternalName", "kaze.exe"
             VALUE "OriginalFilename", "kaze.exe"
             VALUE "ProductName", "Kaze"
-            VALUE "ProductVersion", "0.1.1.0"
+            VALUE "ProductVersion", "0.2.0.0"
         END
     END
     BLOCK "VarFileInfo"
