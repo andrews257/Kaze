@@ -857,6 +857,17 @@ impl SettingsView<'_> {
                 "Kaze will close when the installer starts.".into(),
                 t.text_secondary,
             ),
+            UpdateStatus::InstallFailed {
+                message, corrupted, ..
+            } => (
+                if *corrupted {
+                    "Installer verification failed".into()
+                } else {
+                    "Update download failed".into()
+                },
+                message.clone(),
+                t.danger,
+            ),
             UpdateStatus::Failed(error) => ("Update failed".into(), error.clone(), t.danger),
         };
         r.draw_text(
@@ -891,6 +902,18 @@ impl SettingsView<'_> {
                     self.button(state, install, HitAction::InstallUpdate, "Install", true)?;
                     self.button(state, later, HitAction::DismissUpdate, "Later", false)?;
                 }
+            }
+            UpdateStatus::InstallFailed { .. } => {
+                let retry = RectF::new(x, y + 123.0, 196.0, 35.0);
+                let check = RectF::new(x + 206.0, retry.y, 108.0, retry.h);
+                self.button(
+                    state,
+                    retry,
+                    HitAction::ConfirmInstallUpdate,
+                    "Download & install again",
+                    true,
+                )?;
+                self.button(state, check, HitAction::CheckForUpdates, "Check again", false)?;
             }
             UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Failed(_) => {
                 let label = if matches!(state.update_status, UpdateStatus::Failed(_)) {

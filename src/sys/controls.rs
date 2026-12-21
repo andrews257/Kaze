@@ -160,7 +160,6 @@ pub struct BluetoothDeviceItem {
     pub address: u64,
     pub connected: bool,
     pub paired: bool,
-    pub class_of_device: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -590,7 +589,6 @@ pub fn scan_bluetooth_devices(issue_inquiry: bool) -> Vec<BluetoothDeviceItem> {
                         address: addr,
                         connected: info.fConnected.as_bool(),
                         paired: info.fAuthenticated.as_bool() || info.fRemembered.as_bool(),
-                        class_of_device: info.ulClassofDevice,
                     });
                 }
             }

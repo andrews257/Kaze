@@ -51,4 +51,10 @@ $appExe = (Resolve-Path -LiteralPath (Join-Path $targetDir "release\kaze.exe")).
 & $iscc "/DMyAppVersion=$appVersion" "/DMyAppTag=$releaseTag" "/DMyAppExePath=$appExe" (Join-Path $PSScriptRoot "kaze.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Get-Item -LiteralPath (Join-Path $root "dist\Kaze-Setup-$releaseTag.exe") | Select-Object Name, Length, FullName
+$installerPath = Join-Path $root "dist\Kaze-Setup-$releaseTag.exe"
+$checksumPath = "$installerPath.sha256"
+$hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$installerName = Split-Path -Leaf $installerPath
+[System.IO.File]::WriteAllText($checksumPath, "$hash  $installerName`n", [System.Text.UTF8Encoding]::new($false))
+
+Get-Item -LiteralPath $installerPath, $checksumPath | Select-Object Name, Length, FullName

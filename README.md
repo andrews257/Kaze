@@ -320,7 +320,7 @@ The output is `dist\Kaze-Setup-<tag>.exe`.
 - Windows only, and x64 only.
 - Works on the **primary monitor** only.
 - No global hotkey to summon Kaze.
-- Executables are **unsigned**, so expect a SmartScreen warning. The updater also doesn't verify a signature or checksum, though it validates the asset name, the GitHub download URL and the file header.
+- Executables are **unsigned**, so expect a SmartScreen warning. The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
 - Brightness control depends on your display hardware.
 - Wi-Fi networks using enterprise (802.1X), WEP or unknown security can't be joined inside Kaze.

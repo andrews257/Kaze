@@ -9,6 +9,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Security::Cryptography::{
+    BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
+    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_UPDATE_STATE: u32 = WM_APP + 5;
@@ -17,8 +21,10 @@ const RELEASES_URL: &str = "https://api.github.com/repos/andrews257/Kaze/release
 const ASSET_URL_PREFIX: &str = "https://github.com/andrews257/Kaze/releases/download/";
 const RELEASE_PAGE_SIZE: usize = 100;
 const MAX_RELEASES_BODY: usize = 8 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
 const MAX_INSTALLER_BYTES: usize = 100 * 1024 * 1024;
 const UPDATE_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_millis(800);
 const GITHUB_HEADERS: &str =
     "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
 const ASSET_HEADERS: &str = "Accept: application/octet-stream\r\n";
@@ -28,6 +34,7 @@ pub struct UpdateCandidate {
     pub version: Version,
     pub asset_name: String,
     asset_url: String,
+    checksum_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +44,11 @@ pub enum UpdateStatus {
     UpToDate,
     Available(UpdateCandidate),
     Installing,
+    InstallFailed {
+        candidate: UpdateCandidate,
+        message: String,
+        corrupted: bool,
+    },
     Failed(String),
 }
 
@@ -107,9 +119,18 @@ impl UpdateService {
                     Ok(UpdaterCommand::Install(candidate)) => {
                         set_status(&status_worker, UpdateStatus::Installing);
                         post_update_message(hwnd_raw, WM_UPDATE_STATE);
-                        if let Err(error) = download_and_install(&candidate, hwnd_raw) {
-                            log_updater_issue(&error);
-                            set_status(&status_worker, UpdateStatus::Failed(error));
+                        if let Err((message, corrupted)) =
+                            download_and_install(&candidate, hwnd_raw)
+                        {
+                            log_updater_issue(&message);
+                            set_status(
+                                &status_worker,
+                                UpdateStatus::InstallFailed {
+                                    candidate,
+                                    message,
+                                    corrupted,
+                                },
+                            );
                             post_update_message(hwnd_raw, WM_UPDATE_STATE);
                         } else {
                             return;
@@ -145,7 +166,10 @@ impl UpdateService {
     }
 
     pub fn dismiss_update(&self) {
-        if matches!(self.status().ok(), Some(UpdateStatus::Available(_))) {
+        if matches!(
+            self.status().ok(),
+            Some(UpdateStatus::Available(_) | UpdateStatus::InstallFailed { .. })
+        ) {
             self.set_status(UpdateStatus::Idle);
         }
     }
@@ -158,8 +182,10 @@ impl UpdateService {
     }
 
     fn queue_install(&self) {
-        let Some(UpdateStatus::Available(candidate)) = self.status().ok() else {
-            return;
+        let candidate = match self.status().ok() {
+            Some(UpdateStatus::Available(candidate))
+            | Some(UpdateStatus::InstallFailed { candidate, .. }) => candidate,
+            _ => return,
         };
         self.set_status(UpdateStatus::Installing);
         if self
@@ -233,7 +259,10 @@ fn check_for_update(current_version: &str) -> Result<Option<UpdateCandidate>, St
         Some(candidate) => Ok(Some(candidate)),
         None => {
             if highest_release_version(&releases).is_some_and(|version| version > current) {
-                Err("A newer release exists, but its matching installer was not found.".to_string())
+                Err(
+                    "A newer release exists, but its installer or SHA-256 checksum file was not found."
+                        .to_string(),
+                )
             } else {
                 Ok(None)
             }
@@ -248,27 +277,31 @@ fn select_update_candidate(releases: &[Value], current: &Version) -> Option<Upda
     }
 
     let asset_name = format!("Kaze-Setup-{tag}.exe");
-    let asset = release
-        .get("assets")?
-        .as_array()?
-        .iter()
-        .find(|asset| asset.get("name").and_then(Value::as_str) == Some(asset_name.as_str()))?;
-    let asset_url = asset
-        .get("browser_download_url")
-        .and_then(Value::as_str)?
-        .to_string();
+    let checksum_asset_name = format!("{asset_name}.sha256");
+    let assets = release.get("assets")?.as_array()?;
     let release_url_prefix = format!("{ASSET_URL_PREFIX}{tag}/");
-    if !asset_url.starts_with(&release_url_prefix)
-        || !asset_url.ends_with(&format!("/{asset_name}"))
-    {
-        return None;
-    }
+    let asset_url = find_trusted_asset_url(assets, &asset_name, &release_url_prefix)?;
+    let checksum_url = find_trusted_asset_url(assets, &checksum_asset_name, &release_url_prefix)?;
 
     Some(UpdateCandidate {
         version,
         asset_name,
         asset_url,
+        checksum_url,
     })
+}
+
+fn find_trusted_asset_url(assets: &[Value], name: &str, prefix: &str) -> Option<String> {
+    let url = assets
+        .iter()
+        .find(|asset| asset.get("name").and_then(Value::as_str) == Some(name))?
+        .get("browser_download_url")
+        .and_then(Value::as_str)?
+        .to_string();
+    if !url.starts_with(prefix) || !url.ends_with(&format!("/{name}")) {
+        return None;
+    }
+    Some(url)
 }
 
 fn highest_release(releases: &[Value]) -> Option<(Version, String, &Value)> {
@@ -301,8 +334,113 @@ fn parse_tag_version(tag: &str) -> Option<Version> {
     Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
-fn download_and_install(candidate: &UpdateCandidate, hwnd_raw: isize) -> Result<(), String> {
-    let body = match https_get_bytes(
+fn download_with_retry(
+    url: &str,
+    headers: Option<&str>,
+    max_bytes: usize,
+    timeout_ms: u32,
+) -> HttpGetBytesOutcome {
+    let first = https_get_bytes(url, headers, max_bytes, timeout_ms);
+    if matches!(first, HttpGetBytesOutcome::TransientError) {
+        thread::sleep(DOWNLOAD_RETRY_DELAY);
+        https_get_bytes(url, headers, max_bytes, timeout_ms)
+    } else {
+        first
+    }
+}
+
+fn parse_sha256_file(bytes: &[u8], expected_asset_name: &str) -> Option<[u8; 32]> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut parts = line.split_whitespace();
+    let hex = parts.next()?;
+    if let Some(filename) = parts.next() {
+        let filename = filename.trim_start_matches('*');
+        if filename != expected_asset_name {
+            return None;
+        }
+    }
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (i, slot) in digest.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+fn sha256_bytes(data: &[u8]) -> Result<[u8; 32], String> {
+    let mut algorithm = BCRYPT_ALG_HANDLE::default();
+    let mut digest = [0u8; 32];
+    unsafe {
+        let status = BCryptOpenAlgorithmProvider(
+            &mut algorithm,
+            BCRYPT_SHA256_ALGORITHM,
+            None,
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        );
+        if status.is_err() {
+            return Err("Could not initialize Windows SHA-256 verification.".to_string());
+        }
+        let hash_status = BCryptHash(algorithm, None, data, &mut digest);
+        let _ = BCryptCloseAlgorithmProvider(algorithm, 0);
+        if hash_status.is_err() {
+            return Err("Could not compute the installer SHA-256 checksum.".to_string());
+        }
+    }
+    Ok(digest)
+}
+
+fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn remove_staged_installer(asset_name: &str) {
+    let temp_dir = std::env::temp_dir();
+    let _ = fs::remove_file(temp_dir.join(format!("{asset_name}.download")));
+    let _ = fs::remove_file(temp_dir.join(asset_name));
+}
+
+fn download_and_install(
+    candidate: &UpdateCandidate,
+    hwnd_raw: isize,
+) -> Result<(), (String, bool)> {
+    let checksum_body = match download_with_retry(
+        &candidate.checksum_url,
+        Some(ASSET_HEADERS),
+        MAX_CHECKSUM_BYTES,
+        15_000,
+    ) {
+        HttpGetBytesOutcome::Ok(body) => body,
+        HttpGetBytesOutcome::NotFound => {
+            return Err((
+                "The release checksum file could not be downloaded. Try again later.".to_string(),
+                false,
+            ));
+        }
+        HttpGetBytesOutcome::TransientError => {
+            return Err((
+                "Could not reach GitHub to verify the update. Check your internet connection and try again."
+                    .to_string(),
+                false,
+            ));
+        }
+    };
+    let expected_digest = parse_sha256_file(&checksum_body, &candidate.asset_name).ok_or_else(
+        || {
+            (
+                "The release checksum file could not be read. Try downloading again.".to_string(),
+                true,
+            )
+        },
+    )?;
+
+    let body = match download_with_retry(
         &candidate.asset_url,
         Some(ASSET_HEADERS),
         MAX_INSTALLER_BYTES,
@@ -310,14 +448,36 @@ fn download_and_install(candidate: &UpdateCandidate, hwnd_raw: isize) -> Result<
     ) {
         HttpGetBytesOutcome::Ok(body) => body,
         HttpGetBytesOutcome::NotFound => {
-            return Err("The release installer could not be downloaded.".to_string());
+            return Err((
+                "The release installer could not be downloaded.".to_string(),
+                false,
+            ));
         }
         HttpGetBytesOutcome::TransientError => {
-            return Err("The release installer download failed or timed out.".to_string());
+            return Err((
+                "The release installer download failed or timed out. Check your internet connection and try again."
+                    .to_string(),
+                false,
+            ));
         }
     };
     if body.len() < 2 || !body.starts_with(b"MZ") {
-        return Err("The downloaded release asset is not a Windows executable.".to_string());
+        remove_staged_installer(&candidate.asset_name);
+        return Err((
+            "The downloaded file is not a valid Windows installer. It may be corrupted."
+                .to_string(),
+            true,
+        ));
+    }
+
+    let actual_digest = sha256_bytes(&body).map_err(|error| (error, false))?;
+    if !constant_time_eq(&actual_digest, &expected_digest) {
+        remove_staged_installer(&candidate.asset_name);
+        return Err((
+            "The downloaded installer is corrupted or failed SHA-256 verification. Download a fresh copy to try again."
+                .to_string(),
+            true,
+        ));
     }
 
     let temp_dir = std::env::temp_dir();
@@ -329,14 +489,25 @@ fn download_and_install(candidate: &UpdateCandidate, hwnd_raw: isize) -> Result<
             .write(true)
             .create_new(true)
             .open(&partial_path)
-            .map_err(|_| "Could not stage the downloaded installer.".to_string())?;
-        file.write_all(&body)
+            .map_err(|_| ("Could not stage the downloaded installer.".to_string(), false))?;
+        if file
+            .write_all(&body)
             .and_then(|_| file.sync_all())
-            .map_err(|_| "Could not write the downloaded installer.".to_string())?;
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&partial_path);
+            return Err(("Could not write the downloaded installer.".to_string(), false));
+        }
     }
     let _ = fs::remove_file(&installer_path);
-    fs::rename(&partial_path, &installer_path)
-        .map_err(|_| "Could not prepare the downloaded installer.".to_string())?;
+    if fs::rename(&partial_path, &installer_path).is_err() {
+        let _ = fs::remove_file(&partial_path);
+        return Err((
+            "Could not prepare the downloaded installer.".to_string(),
+            false,
+        ));
+    }
 
     let mut command = Command::new(&installer_path);
     command
@@ -356,7 +527,7 @@ fn download_and_install(candidate: &UpdateCandidate, hwnd_raw: isize) -> Result<
     }
     command
         .spawn()
-        .map_err(|_| "Could not launch the downloaded installer.".to_string())?;
+        .map_err(|_| ("Could not launch the downloaded installer.".to_string(), false))?;
 
     unsafe {
         let _ = PostMessageW(
@@ -392,28 +563,36 @@ fn log_updater_issue(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_tag_version, select_update_candidate, Version};
-    use serde_json::json;
+    use super::{
+        constant_time_eq, parse_sha256_file, parse_tag_version, select_update_candidate,
+        sha256_bytes, Version,
+    };
+    use serde_json::{json, Value};
+
+    fn release_with_checksum(tag: &str) -> Value {
+        let exe = format!("Kaze-Setup-{tag}.exe");
+        let sha = format!("{exe}.sha256");
+        json!({
+            "draft": false,
+            "tag_name": tag,
+            "assets": [
+                {
+                    "name": exe,
+                    "browser_download_url": format!("https://github.com/andrews257/Kaze/releases/download/{tag}/{exe}")
+                },
+                {
+                    "name": sha,
+                    "browser_download_url": format!("https://github.com/andrews257/Kaze/releases/download/{tag}/{sha}")
+                }
+            ]
+        })
+    }
 
     #[test]
     fn selects_highest_semver_not_first_published_release() {
         let releases = vec![
-            json!({
-                "draft": false,
-                "tag_name": "v0.9.0",
-                "assets": [{
-                    "name": "Kaze-Setup-v0.9.0.exe",
-                    "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.9.0/Kaze-Setup-v0.9.0.exe"
-                }]
-            }),
-            json!({
-                "draft": false,
-                "tag_name": "v0.10.0-beta.2",
-                "assets": [{
-                    "name": "Kaze-Setup-v0.10.0-beta.2.exe",
-                    "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.10.0-beta.2/Kaze-Setup-v0.10.0-beta.2.exe"
-                }]
-            }),
+            release_with_checksum("v0.9.0"),
+            release_with_checksum("v0.10.0-beta.2"),
         ];
         let current = Version::parse("0.8.0").unwrap();
         let candidate = select_update_candidate(&releases, &current).expect("newer update");
@@ -428,22 +607,8 @@ mod tests {
                 "tag_name": "v9.0.0",
                 "assets": []
             }),
-            json!({
-                "draft": false,
-                "tag_name": "v0.2.0-beta",
-                "assets": [{
-                    "name": "Kaze-Setup-v0.2.0-beta.exe",
-                    "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.2.0-beta/Kaze-Setup-v0.2.0-beta.exe"
-                }]
-            }),
-            json!({
-                "draft": false,
-                "tag_name": "0.2.0",
-                "assets": [{
-                    "name": "Kaze-Setup-0.2.0.exe",
-                    "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/0.2.0/Kaze-Setup-0.2.0.exe"
-                }]
-            }),
+            release_with_checksum("v0.2.0-beta"),
+            release_with_checksum("0.2.0"),
         ];
         let current = Version::parse("0.1.0").unwrap();
         let candidate = select_update_candidate(&releases, &current).expect("newer update");
@@ -451,7 +616,8 @@ mod tests {
     }
 
     #[test]
-    fn requires_exact_tag_based_installer_name_and_trusted_release_url() {
+    fn requires_exact_tag_based_installer_name_checksum_and_trusted_release_url() {
+        let current = Version::parse("0.1.0").unwrap();
         let releases = vec![json!({
             "draft": false,
             "tag_name": "v0.2.0",
@@ -460,7 +626,6 @@ mod tests {
                 "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.2.0/Kaze-Setup-0.2.0.exe"
             }]
         })];
-        let current = Version::parse("0.1.0").unwrap();
         assert!(select_update_candidate(&releases, &current).is_none());
 
         let releases = vec![json!({
@@ -472,11 +637,8 @@ mod tests {
             }]
         })];
         assert!(select_update_candidate(&releases, &current).is_none());
-    }
 
-    #[test]
-    fn stable_update_is_newer_than_an_older_prerelease() {
-        let releases = vec![json!({
+        let missing_checksum = vec![json!({
             "draft": false,
             "tag_name": "v0.2.0",
             "assets": [{
@@ -484,6 +646,28 @@ mod tests {
                 "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.2.0/Kaze-Setup-v0.2.0.exe"
             }]
         })];
+        assert!(select_update_candidate(&missing_checksum, &current).is_none());
+
+        let untrusted_checksum = vec![json!({
+            "draft": false,
+            "tag_name": "v0.2.0",
+            "assets": [
+                {
+                    "name": "Kaze-Setup-v0.2.0.exe",
+                    "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.2.0/Kaze-Setup-v0.2.0.exe"
+                },
+                {
+                    "name": "Kaze-Setup-v0.2.0.exe.sha256",
+                    "browser_download_url": "https://github.com/andrews257/Kaze/releases/download/v0.1.0/Kaze-Setup-v0.2.0.exe.sha256"
+                }
+            ]
+        })];
+        assert!(select_update_candidate(&untrusted_checksum, &current).is_none());
+    }
+
+    #[test]
+    fn stable_update_is_newer_than_an_older_prerelease() {
+        let releases = vec![release_with_checksum("v0.2.0")];
         let current = Version::parse("0.1.0-beta").unwrap();
         let candidate = select_update_candidate(&releases, &current).expect("stable update");
         assert_eq!(candidate.version, Version::new(0, 2, 0));
@@ -497,5 +681,43 @@ mod tests {
             Version::parse("0.2.0-beta.1").ok()
         );
         assert_eq!(parse_tag_version("release-0.2.0"), None);
+    }
+
+    #[test]
+    fn parses_valid_sha256_formats_and_rejects_bad_entries() {
+        let expected_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let expected = sha256_bytes(b"abc").expect("sha256 of abc");
+        let name = "Kaze-Setup-v0.3.0.exe";
+
+        assert_eq!(
+            parse_sha256_file(format!("{expected_hex}  {name}\n").as_bytes(), name),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_sha256_file(
+                format!("{} *{name}\r\n", expected_hex.to_uppercase()).as_bytes(),
+                name
+            ),
+            Some(expected)
+        );
+        assert_eq!(parse_sha256_file(expected_hex.as_bytes(), name), Some(expected));
+        assert!(parse_sha256_file(format!("{expected_hex}  other.exe").as_bytes(), name).is_none());
+        assert!(parse_sha256_file(b"not-a-hash  Kaze-Setup-v0.3.0.exe", name).is_none());
+        assert!(parse_sha256_file(b"", name).is_none());
+    }
+
+    #[test]
+    fn sha256_matches_standard_vectors_and_detects_mismatch() {
+        let empty = sha256_bytes(b"").expect("sha256 empty");
+        let expected_empty = [
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+            0x78, 0x52, 0xb8, 0x55,
+        ];
+        assert!(constant_time_eq(&empty, &expected_empty));
+
+        let mut tampered = expected_empty;
+        tampered[31] ^= 1;
+        assert!(!constant_time_eq(&empty, &tampered));
     }
 }
