@@ -24,7 +24,8 @@ pub fn draw_controls_tab(
     content: RectF,
 ) -> Result<()> {
     let t = state.subview_anim.clamp(0.0, 1.0);
-    renderer.push_clip(content);
+    let clip = RectF::new(content.x - 2.0, content.y - 2.0, content.w + 4.0, content.h + 4.0);
+    renderer.push_clip(clip);
 
     let result = (|| {
         let ease = t * t * (3.0 - 2.0 * t);

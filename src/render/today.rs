@@ -521,20 +521,40 @@ pub fn draw_today_tab(
     let start_hover = state.hover_t(HitAction::ToggleFocusTimer);
     let start_press = state.press_t(HitAction::ToggleFocusTimer);
     let sp = start_press * 1.1;
+    let start_draw = RectF::new(
+        start_rect.x + sp,
+        start_rect.y + sp,
+        start_rect.w - sp * 2.0,
+        start_rect.h - sp * 2.0,
+    );
     state.hit_regions.push(HitRegion {
         rect: start_rect,
         action: HitAction::ToggleFocusTimer,
     });
+    let mut g_in = tokens.accent;
+    g_in.a = 0.14 + start_hover * 0.28;
+    let mut g_out = tokens.accent;
+    g_out.a = 0.0;
+    renderer.draw_radial_glow(
+        start_rect.x + start_rect.w * 0.5,
+        start_rect.y + start_rect.h * 0.5,
+        start_rect.w * 0.62 + start_hover * 8.0,
+        start_rect.h * 0.72 + start_hover * 6.0,
+        g_in,
+        g_out,
+    )?;
+    let hover_rim = if start_hover > 0.01 {
+        let mut r = tokens.card_catchlight;
+        r.a *= start_hover * 0.9;
+        Some(r)
+    } else {
+        None
+    };
     renderer.draw_rounded_card(
-        RectF::new(
-            start_rect.x + sp,
-            start_rect.y + sp,
-            start_rect.w - sp * 2.0,
-            start_rect.h - sp * 2.0,
-        ),
+        start_draw,
         9.0,
-        lerp_color(tokens.accent, tokens.text_primary, start_hover),
-        None,
+        lerp_color(tokens.accent, tokens.text_primary, start_hover * 0.12),
+        hover_rim,
     )?;
     renderer.draw_text(
         if state.focus_running {
@@ -545,7 +565,7 @@ pub fn draw_today_tab(
             "Start"
         },
         &renderer.font_small,
-        start_rect,
+        start_draw,
         tokens.accent_text_on,
         TextAlign::Center,
     )?;

@@ -800,7 +800,8 @@ pub fn draw_expanded_shell(
     let content = content_rect(body);
     let t = crate::render::smooth(0.0, 1.0, state.spring_tab.value);
     let current = state.panel_view();
-    renderer.push_clip(content);
+    let content_clip = RectF::new(content.x - 2.0, content.y - 2.0, content.w + 4.0, content.h + 4.0);
+    renderer.push_clip(content_clip);
     let result = (|| {
         if let Some(old) = state.previous_view.filter(|_| t < 0.999) {
             let start = state.hit_regions.len();
