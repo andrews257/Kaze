@@ -138,14 +138,15 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 - **Wi-Fi picker:** scan networks, see signal and security, connect to saved networks, and join Open, Enhanced Open, WPA, WPA2 and WPA3 Personal networks with a password. Enterprise and WEP networks hand off to Windows Settings.
 - **Bluetooth picker:** see connected, paired and nearby devices, then pair, connect or disconnect.
 - **Audio picker:** output and mic volume, mute, and switching the default input and output devices.
-- **Brightness:** laptop panels and external monitors via WMI, LCD IOCTL or DDC/CI. Shows `N/A` where the hardware doesn't support it.
+- **Brightness:** laptop panels and external monitors via WMI, LCD IOCTL or DDC/CI, with a `D1`/`D2` display selector on multi-monitor setups. Shows `N/A` where the hardware doesn't support it.
 - **Night Light and Dark Mode** toggles.
 
 ### Lyrics
 
 - Synced `.lrc` lyrics fetched from [LRCLIB](https://lrclib.net) for whatever is playing.
 - **Two layouts:** *Stacked* (centered lyrics plus a compact player bar) and *Split* (album art and controls on the left, lyrics on the right).
-- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT, driving the equalizer and a pulsing color backdrop derived from the album art.
+- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT, driving the equalizer, reactive wavy progress bars, and a pulsing color backdrop derived from the album art.
+- **Interactive playback:** seek with the progress bar (with drag preview), click any synced lyric line to jump to it, or scroll lyrics manually with a smooth return to the active line.
 - **Per-track timing nudge** in 0.5 s steps (up to ±10 s), remembered for each track.
 - Skipping tracks while in lyrics mode keeps the notch visible for 12 seconds while the next lyrics load.
 
