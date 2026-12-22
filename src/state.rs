@@ -519,6 +519,15 @@ pub enum HitAction {
     SetFocusPreset(u32),
     ToggleFocusTimer,
     ResetFocusTimer,
+    OpenFocusSubView,
+    CloseFocusSubView,
+    FocusBreakCountDelta(i32),
+    FocusBreakMinsDelta(i32),
+    SkipFocusPhase,
+    FocusWheelStep(i32),
+    FocusWheelDrag,
+    FocusHourWheelStep(i32),
+    FocusHourWheelDrag,
     FocusTodoInput,
     ToggleTodo(u64),
     DeleteTodo(u64),
@@ -554,6 +563,37 @@ pub enum ControlsSubView {
     AudioPicker,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodaySubView {
+    Main,
+    FocusTimer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPhase {
+    Focus { segment: u32 },
+    Break { index: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusBannerKind {
+    BreakStarted {
+        elapsed_mins: u32,
+        break_mins: u32,
+        break_num: u32,
+        total_breaks: u32,
+    },
+    BreakEnded {
+        next_part: u32,
+        total_parts: u32,
+        segment_mins: u32,
+    },
+    SessionComplete {
+        focus_mins: u32,
+        breaks_taken: u32,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HitRegion {
     pub rect: RectF,
@@ -567,6 +607,8 @@ pub enum ActiveDrag {
     MicVolume,
     Brightness,
     MediaSeek,
+    FocusWheel,
+    FocusHourWheel,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -810,6 +852,8 @@ pub struct AppState {
     settings_choice_pills: [StretchyPill; SettingsChoice::ALL.len()],
     pub update_status: UpdateStatus,
     pub update_confirm_open: bool,
+    pub update_prompt_pending: bool,
+    pub update_prompt_active: bool,
     pub hotkey_error: Option<String>,
     pub monitors: Vec<MonitorEntry>,
     pub monitor_pill: StretchyPill,
@@ -821,9 +865,6 @@ pub struct AppState {
     // Live hardware/media state synced from background SystemWorker
     pub live: LiveSnapshot,
     pub controls_view: ControlsSubView,
-    pub active_picker: ControlsSubView,
-    pub subview_anim: f32,
-    pub subview_target: f32,
     pub picker_scroll_target: f32,
     pub picker_scroll_anim: f32,
     pub picker_max_scroll: f32,
@@ -849,7 +890,6 @@ pub struct AppState {
     pub spring_h: Spring,
     pub spring_hide: Spring,
     pub spring_expand: Spring,
-    pub spring_subview: Spring,
     pub spring_settings: Spring,
     pub spring_media: Spring,
     pub spring_tab: Spring,
@@ -925,12 +965,43 @@ pub struct AppState {
     pub clip_copied_flash: Option<(u64, Instant)>,
 
     // Section 6: Today (Focus Timer & Quick To-Dos)
+    pub today_view: TodaySubView,
     pub focus_duration_secs: u32,
     pub focus_remaining_secs: f32,
     pub focus_running: bool,
+    pub focus_has_started: bool,
+    pub focus_break_count: u32,
+    pub focus_break_duration_secs: u32,
+    pub focus_phase: FocusPhase,
+    pub focus_phase_duration_secs: u32,
+    pub focus_phase_remaining_secs: f32,
+    pub focus_progress_anim: f32,
+    pub focus_wheel_pos: f32,
+    pub focus_wheel_target: f32,
+    pub focus_wheel_drag_start_y: f32,
+    pub focus_wheel_drag_start_val: f32,
+    pub focus_wheel_rect: Option<RectF>,
+    pub focus_hour_wheel_pos: f32,
+    pub focus_hour_wheel_target: f32,
+    pub focus_hour_wheel_drag_start_y: f32,
+    pub focus_hour_wheel_drag_start_val: f32,
+    pub focus_hour_wheel_rect: Option<RectF>,
+    pub focus_wheel_accum: f32,
+    pub focus_wheel_accum_is_hour: bool,
+    pub focus_wheel_accum_at: Instant,
+    pub spring_focus_breaks_num: Spring,
+    pub focus_breaks_prev: Option<String>,
+    pub focus_breaks_dir: f32,
+    pub spring_focus_break_dur_num: Spring,
+    pub focus_break_dur_prev: Option<String>,
+    pub focus_break_dur_dir: f32,
     pub focus_last_tick: Instant,
     pub focus_finished_flash: Option<Instant>,
-    pub focus_completed_sound_pending: bool,
+    pub focus_sound_pending: Option<crate::sys::timer_sound::FocusSoundKind>,
+    pub focus_banner: Option<FocusBannerKind>,
+    pub focus_banner_started: Option<Instant>,
+    pub focus_banner_until: Option<Instant>,
+    pub focus_banner_phase: f32,
     pub todo_input_active: bool,
     pub weather_info_open: bool,
     pub weather_spin_angle: f32,
@@ -1013,8 +1084,11 @@ pub struct AppState {
 
 #[derive(Clone, Copy, Debug)]
 pub enum PanelView {
+    UpdatePrompt,
     Settings(SettingsSection),
     Lyrics(LyricsLayout),
+    ControlsPicker(ControlsSubView),
+    FocusTimer,
     Tab(TabId),
 }
 
@@ -1068,6 +1142,8 @@ impl AppState {
             settings_choice_pills,
             update_status: UpdateStatus::Idle,
             update_confirm_open: false,
+            update_prompt_pending: false,
+            update_prompt_active: false,
             hotkey_error: None,
             monitors: Vec::new(),
             monitor_pill: StretchyPill::new(0.0, 1.0),
@@ -1077,9 +1153,6 @@ impl AppState {
             last_notice_id: 0,
             live: LiveSnapshot::default(),
             controls_view: ControlsSubView::Main,
-            active_picker: ControlsSubView::WifiPicker,
-            subview_anim: 0.0,
-            subview_target: 0.0,
             picker_scroll_target: 0.0,
             picker_scroll_anim: 0.0,
             picker_max_scroll: 0.0,
@@ -1101,7 +1174,6 @@ impl AppState {
             spring_h: Spring::new(metrics::COMPACT_HEIGHT),
             spring_hide: Spring::new(0.0),
             spring_expand: Spring::new(0.0),
-            spring_subview: Spring::new(0.0),
             spring_settings: Spring::new(0.0),
             spring_media: Spring::new(0.0),
             spring_tab: Spring::new(1.0),
@@ -1160,12 +1232,43 @@ impl AppState {
             clip_scroll_anim: 0.0,
             clip_max_scroll: 0.0,
             clip_copied_flash: None,
+            today_view: TodaySubView::Main,
             focus_duration_secs: 25 * 60,
             focus_remaining_secs: (25 * 60) as f32,
             focus_running: false,
+            focus_has_started: false,
+            focus_break_count: 0,
+            focus_break_duration_secs: 2 * 60,
+            focus_phase: FocusPhase::Focus { segment: 0 },
+            focus_phase_duration_secs: 25 * 60,
+            focus_phase_remaining_secs: (25 * 60) as f32,
+            focus_progress_anim: 0.0,
+            focus_wheel_pos: 25.0,
+            focus_wheel_target: 25.0,
+            focus_wheel_drag_start_y: 0.0,
+            focus_wheel_drag_start_val: 25.0,
+            focus_wheel_rect: None,
+            focus_hour_wheel_pos: 0.0,
+            focus_hour_wheel_target: 0.0,
+            focus_hour_wheel_drag_start_y: 0.0,
+            focus_hour_wheel_drag_start_val: 0.0,
+            focus_hour_wheel_rect: None,
+            focus_wheel_accum: 0.0,
+            focus_wheel_accum_is_hour: false,
+            focus_wheel_accum_at: Instant::now(),
+            spring_focus_breaks_num: Spring::new(1.0),
+            focus_breaks_prev: None,
+            focus_breaks_dir: 1.0,
+            spring_focus_break_dur_num: Spring::new(1.0),
+            focus_break_dur_prev: None,
+            focus_break_dur_dir: 1.0,
             focus_last_tick: Instant::now(),
             focus_finished_flash: None,
-            focus_completed_sound_pending: false,
+            focus_sound_pending: None,
+            focus_banner: None,
+            focus_banner_started: None,
+            focus_banner_until: None,
+            focus_banner_phase: 0.0,
             todo_input_active: false,
             weather_info_open: false,
             weather_spin_angle: 0.0,
@@ -1716,6 +1819,12 @@ impl AppState {
     }
 
     pub fn compact_target_size(&self) -> (f32, f32) {
+        if self.is_focus_banner_active() {
+            return (
+                metrics::COMPACT_FOCUS_BANNER_WIDTH,
+                metrics::COMPACT_FOCUS_BANNER_HEIGHT,
+            );
+        }
         if self.is_battery_banner_active() || self.is_dev_msg_banner_active() {
             return (
                 metrics::COMPACT_BATTERY_BANNER_WIDTH,
@@ -1767,6 +1876,26 @@ impl AppState {
 
     pub fn begin_expansion(&mut self, settings: bool) {
         self.reset_anim_clock();
+        if !settings
+            && !self.expanded
+            && !self.shelf_drag_hover
+            && self.update_prompt_pending
+            && matches!(self.update_status, UpdateStatus::Available(_))
+        {
+            self.update_prompt_pending = false;
+            self.update_prompt_active = true;
+            self.expanded = true;
+            self.settings_open = false;
+            self.peeking = false;
+            self.battery_banner = None;
+            self.battery_banner_started = None;
+            self.battery_banner_until = None;
+            self.dirty = true;
+            return;
+        }
+        if settings {
+            self.update_prompt_active = false;
+        }
         let auto_lyrics = !settings
             && !self.shelf_drag_hover
             && self.is_lyrics_sticky();
@@ -1819,14 +1948,13 @@ impl AppState {
         }
         self.settings_open = false;
         self.controls_view = ControlsSubView::Main;
-        self.subview_anim = 0.0;
-        self.subview_target = 0.0;
-        self.spring_subview.set(0.0);
+        self.today_view = TodaySubView::Main;
         self.picker_scroll_target = 0.0;
         self.picker_scroll_anim = 0.0;
         self.wp_carousel_rect = None;
         self.weather_info_open = false;
         self.update_confirm_open = false;
+        self.update_prompt_active = false;
     }
 
     /// Connected monitors verified to support brightness control (WMI/LCD or DDC/CI).
@@ -1877,10 +2005,18 @@ impl AppState {
     }
 
     pub fn panel_view(&self) -> PanelView {
-        if self.settings_open {
+        if self.update_prompt_active {
+            PanelView::UpdatePrompt
+        } else if self.settings_open {
             PanelView::Settings(self.settings_section)
         } else if self.active_tab == TabId::Lyrics {
             PanelView::Lyrics(self.config.lyrics_layout)
+        } else if self.active_tab == TabId::Controls
+            && self.controls_view != ControlsSubView::Main
+        {
+            PanelView::ControlsPicker(self.controls_view)
+        } else if self.active_tab == TabId::Today && self.today_view == TodaySubView::FocusTimer {
+            PanelView::FocusTimer
         } else {
             PanelView::Tab(self.active_tab)
         }
@@ -2030,13 +2166,20 @@ impl AppState {
     }
 
     pub fn panel_size(&self) -> (f32, f32) {
-        if self.settings_open {
+        if self.update_prompt_active {
+            (460.0, 152.0)
+        } else if self.settings_open {
             metrics::SETTINGS_SIZE
         } else if self.active_tab == TabId::Controls {
             match self.controls_view {
                 ControlsSubView::Main => TabId::Controls.expanded_size(),
                 ControlsSubView::WifiPicker | ControlsSubView::BluetoothPicker => (720.0, 428.0),
                 ControlsSubView::AudioPicker => (720.0, 452.0),
+            }
+        } else if self.active_tab == TabId::Today {
+            match self.today_view {
+                TodaySubView::Main => TabId::Today.expanded_size(),
+                TodaySubView::FocusTimer => metrics::FOCUS_SUBVIEW_SIZE,
             }
         } else if self.active_tab == TabId::Lyrics {
             match self.config.lyrics_layout {
@@ -2056,6 +2199,7 @@ impl AppState {
             || self.is_lyrics_sticky()
             || self.is_battery_banner_active()
             || self.is_dev_msg_banner_active()
+            || self.is_focus_banner_active()
         {
             return false;
         }
@@ -2078,9 +2222,9 @@ impl AppState {
         }
         self.settings_open = false;
         self.controls_view = ControlsSubView::Main;
-        self.subview_anim = 0.0;
-        self.subview_target = 0.0;
-        self.spring_subview.set(0.0);
+        if tab != TabId::Today {
+            self.today_view = TodaySubView::Main;
+        }
         self.picker_scroll_target = 0.0;
         self.picker_scroll_anim = 0.0;
         self.pending_power = None;
@@ -2261,12 +2405,22 @@ impl AppState {
             && !self.settings_open
             && self.active_tab == TabId::Today
             && self.live.today.weather.loading;
+        let picker_scanning = self.is_picker_scanning_visible();
 
         self.spring_w.is_moving(tw, 0.35)
             || self.spring_h.is_moving(th, 0.35)
             || self.spring_hide.is_moving(target_hide, 0.004)
             || self.spring_expand.is_moving(target_exp, 0.0005)
-            || self.spring_subview.is_moving(self.subview_target, 0.004)
+            || (self.focus_wheel_pos - self.focus_wheel_target).abs() > 0.004
+            || (self.focus_hour_wheel_pos - self.focus_hour_wheel_target).abs() > 0.004
+            || self.spring_focus_breaks_num.is_moving(1.0, 0.004)
+            || self.spring_focus_break_dur_num.is_moving(1.0, 0.004)
+            || self.is_focus_banner_active()
+            || (self.focus_running
+                && self.expanded
+                && !self.settings_open
+                && self.active_tab == TabId::Today
+                && (self.today_view == TodaySubView::FocusTimer || self.focus_is_on_break()))
             || self.spring_settings.is_moving(target_settings, 0.004)
             || self.spring_media.is_moving(target_media, 0.004)
             || self.spring_tab.is_moving(1.0, 0.004)
@@ -2308,6 +2462,302 @@ impl AppState {
             || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.25
             || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
             || weather_loading
+            || picker_scanning
+    }
+
+    pub fn is_picker_scanning_visible(&self) -> bool {
+        self.expanded
+            && !self.settings_open
+            && self.active_tab == TabId::Controls
+            && self.controls_view != ControlsSubView::Main
+            && self.live.picker_scanning
+    }
+
+    pub fn is_focus_banner_active(&self) -> bool {
+        self.focus_banner.is_some()
+            && self
+                .focus_banner_until
+                .map(|u| Instant::now() < u)
+                .unwrap_or(false)
+    }
+
+    pub fn trigger_focus_banner(&mut self, kind: FocusBannerKind, duration_ms: u64) {
+        let now = Instant::now();
+        self.focus_banner = Some(kind);
+        self.focus_banner_started = Some(now);
+        self.focus_banner_until = Some(now + Duration::from_millis(duration_ms));
+        self.focus_banner_phase = 0.0;
+        self.dirty = true;
+    }
+
+    pub fn refresh_focus_banner(&mut self) -> bool {
+        if self.focus_banner.is_some() && !self.is_focus_banner_active() {
+            self.focus_banner = None;
+            self.focus_banner_started = None;
+            self.focus_banner_until = None;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn focus_segment_secs(focus_total_secs: u32, break_count: u32, idx: u32) -> u32 {
+        let parts = break_count.saturating_add(1).max(1);
+        let base = focus_total_secs / parts;
+        let rem = focus_total_secs % parts;
+        if idx + 1 == parts {
+            base + rem
+        } else {
+            base
+        }
+    }
+
+    pub fn focus_is_on_break(&self) -> bool {
+        matches!(self.focus_phase, FocusPhase::Break { .. })
+    }
+
+    pub fn focus_current_part_info(&self) -> (u32, u32) {
+        let total_parts = self.focus_break_count + 1;
+        match self.focus_phase {
+            FocusPhase::Focus { segment } => ((segment + 1).min(total_parts), total_parts),
+            FocusPhase::Break { index } => ((index + 1).min(self.focus_break_count.max(1)), self.focus_break_count.max(1)),
+        }
+    }
+
+    pub fn focus_total_session_secs(&self) -> u32 {
+        self.focus_duration_secs
+            .saturating_add(self.focus_break_count.saturating_mul(self.focus_break_duration_secs))
+    }
+
+    pub fn focus_phase_progress(&self) -> f32 {
+        let dur = (self.focus_phase_duration_secs as f32).max(1.0);
+        (1.0 - self.focus_phase_remaining_secs / dur).clamp(0.0, 1.0)
+    }
+
+    pub fn focus_display_remaining_secs(&self) -> f32 {
+        if self.focus_has_started || self.focus_running {
+            self.focus_phase_remaining_secs.max(0.0)
+        } else {
+            self.focus_duration_secs as f32
+        }
+    }
+
+    pub fn sync_focus_remaining_total(&mut self) {
+        match self.focus_phase {
+            FocusPhase::Focus { segment } => {
+                let mut rem = self.focus_phase_remaining_secs.max(0.0);
+                for idx in (segment + 1)..=self.focus_break_count {
+                    rem += Self::focus_segment_secs(
+                        self.focus_duration_secs,
+                        self.focus_break_count,
+                        idx,
+                    ) as f32;
+                }
+                self.focus_remaining_secs = rem.clamp(0.0, self.focus_duration_secs as f32);
+            }
+            FocusPhase::Break { index } => {
+                let mut rem = 0.0;
+                for idx in (index + 1)..=self.focus_break_count {
+                    rem += Self::focus_segment_secs(
+                        self.focus_duration_secs,
+                        self.focus_break_count,
+                        idx,
+                    ) as f32;
+                }
+                self.focus_remaining_secs = rem.clamp(0.0, self.focus_duration_secs as f32);
+            }
+        }
+    }
+
+    pub fn set_focus_duration_secs(&mut self, secs: u32) {
+        let clamped = secs.clamp(60, 6 * 3600 + 59 * 60);
+        self.focus_duration_secs = clamped;
+        let total_mins = (clamped as f32 / 60.0).round() as u32;
+        self.focus_hour_wheel_target = (total_mins / 60).clamp(0, 6) as f32;
+        self.focus_wheel_target = (total_mins % 60) as f32;
+        self.reset_focus_timer();
+    }
+
+    pub fn sync_focus_wheels_instant(&mut self) {
+        let total_mins = (self.focus_duration_secs as f32 / 60.0).round() as u32;
+        let h = (total_mins / 60).clamp(0, 6) as f32;
+        let m = (total_mins % 60) as f32;
+        self.focus_hour_wheel_pos = h;
+        self.focus_hour_wheel_target = h;
+        self.focus_wheel_pos = m;
+        self.focus_wheel_target = m;
+    }
+
+    pub fn set_focus_hours_mins(&mut self, hours: u32, mins: u32) {
+        let h = hours.clamp(0, 6);
+        let m = mins.clamp(0, 59);
+        let total_mins = (h * 60 + m).max(1);
+        self.set_focus_duration_secs(total_mins * 60);
+    }
+
+    pub fn set_focus_break_count(&mut self, count: u32) {
+        let clamped = count.clamp(0, 6);
+        if self.focus_break_count != clamped {
+            self.focus_breaks_prev = Some(self.focus_break_count.to_string());
+            self.focus_breaks_dir = if clamped > self.focus_break_count { 1.0 } else { -1.0 };
+            self.spring_focus_breaks_num.set(0.0);
+            self.focus_break_count = clamped;
+            if !self.focus_running && !self.focus_has_started {
+                let seg0 = Self::focus_segment_secs(self.focus_duration_secs, clamped, 0);
+                self.focus_phase = FocusPhase::Focus { segment: 0 };
+                self.focus_phase_duration_secs = seg0;
+                self.focus_phase_remaining_secs = seg0 as f32;
+            }
+            self.save_focus_timer_state();
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_focus_break_mins(&mut self, mins: u32) {
+        let clamped = mins.clamp(1, 30);
+        let secs = clamped * 60;
+        if self.focus_break_duration_secs != secs {
+            let old_mins = (self.focus_break_duration_secs / 60).max(1);
+            self.focus_break_dur_prev = Some(format!("{old_mins}m"));
+            self.focus_break_dur_dir = if clamped > old_mins { 1.0 } else { -1.0 };
+            self.spring_focus_break_dur_num.set(0.0);
+            self.focus_break_duration_secs = secs;
+            self.save_focus_timer_state();
+            self.dirty = true;
+        }
+    }
+
+    pub fn reset_focus_timer(&mut self) {
+        let seg0 = Self::focus_segment_secs(self.focus_duration_secs, self.focus_break_count, 0);
+        self.focus_running = false;
+        self.focus_has_started = false;
+        self.focus_phase = FocusPhase::Focus { segment: 0 };
+        self.focus_phase_duration_secs = seg0;
+        self.focus_phase_remaining_secs = seg0 as f32;
+        self.focus_remaining_secs = self.focus_duration_secs as f32;
+        self.focus_progress_anim = 0.0;
+        self.focus_finished_flash = None;
+        self.focus_sound_pending = None;
+        self.save_focus_timer_state();
+        self.dirty = true;
+    }
+
+    pub fn toggle_focus_timer(&mut self) {
+        if self.focus_running {
+            self.focus_running = false;
+            self.save_focus_timer_state();
+        } else {
+            if !self.focus_has_started && self.focus_remaining_secs <= 0.0 {
+                self.reset_focus_timer();
+            }
+            if !self.focus_has_started {
+                let seg0 = Self::focus_segment_secs(
+                    self.focus_duration_secs,
+                    self.focus_break_count,
+                    0,
+                );
+                self.focus_phase = FocusPhase::Focus { segment: 0 };
+                self.focus_phase_duration_secs = seg0;
+                self.focus_phase_remaining_secs = seg0 as f32;
+                self.focus_remaining_secs = self.focus_duration_secs as f32;
+                self.focus_progress_anim = 0.0;
+                self.focus_has_started = true;
+            }
+            self.focus_running = true;
+            self.focus_last_tick = Instant::now();
+            self.focus_finished_flash = None;
+        }
+        self.dirty = true;
+    }
+
+    pub fn skip_focus_phase(&mut self) {
+        if !self.focus_has_started && !self.focus_running {
+            return;
+        }
+        let now = Instant::now();
+        self.advance_focus_phase(now, false);
+        self.save_focus_timer_state();
+        self.dirty = true;
+    }
+
+    fn advance_focus_phase(&mut self, now: Instant, play_alerts: bool) {
+        use crate::sys::timer_sound::FocusSoundKind;
+        match self.focus_phase {
+            FocusPhase::Focus { segment } => {
+                if segment < self.focus_break_count {
+                    let break_secs = self.focus_break_duration_secs.max(60);
+                    let elapsed_mins = (Self::focus_segment_secs(
+                        self.focus_duration_secs,
+                        self.focus_break_count,
+                        segment,
+                    ) as f32
+                        / 60.0)
+                        .round()
+                        .max(1.0) as u32;
+                    let break_mins = (break_secs / 60).max(1);
+                    self.focus_phase = FocusPhase::Break { index: segment };
+                    self.focus_phase_duration_secs = break_secs;
+                    self.focus_phase_remaining_secs = break_secs as f32;
+                    self.focus_progress_anim = 0.0;
+                    self.sync_focus_remaining_total();
+                    if play_alerts {
+                        self.focus_sound_pending = Some(FocusSoundKind::BreakStart);
+                        self.trigger_focus_banner(
+                            FocusBannerKind::BreakStarted {
+                                elapsed_mins,
+                                break_mins,
+                                break_num: segment + 1,
+                                total_breaks: self.focus_break_count,
+                            },
+                            5200,
+                        );
+                    }
+                } else {
+                    self.focus_phase = FocusPhase::Focus { segment };
+                    self.focus_phase_remaining_secs = 0.0;
+                    self.focus_remaining_secs = 0.0;
+                    self.focus_progress_anim = 1.0;
+                    self.focus_running = false;
+                    self.focus_has_started = false;
+                    self.focus_finished_flash = Some(now);
+                    if play_alerts {
+                        self.focus_sound_pending = Some(FocusSoundKind::SessionComplete);
+                        self.trigger_focus_banner(
+                            FocusBannerKind::SessionComplete {
+                                focus_mins: (self.focus_duration_secs / 60).max(1),
+                                breaks_taken: self.focus_break_count,
+                            },
+                            5800,
+                        );
+                    }
+                }
+            }
+            FocusPhase::Break { index } => {
+                let next_seg = index + 1;
+                let seg_secs = Self::focus_segment_secs(
+                    self.focus_duration_secs,
+                    self.focus_break_count,
+                    next_seg,
+                );
+                let seg_mins = (seg_secs as f32 / 60.0).round().max(1.0) as u32;
+                self.focus_phase = FocusPhase::Focus { segment: next_seg };
+                self.focus_phase_duration_secs = seg_secs;
+                self.focus_phase_remaining_secs = seg_secs as f32;
+                self.focus_progress_anim = 0.0;
+                self.sync_focus_remaining_total();
+                if play_alerts {
+                    self.focus_sound_pending = Some(FocusSoundKind::BreakEnd);
+                    self.trigger_focus_banner(
+                        FocusBannerKind::BreakEnded {
+                            next_part: next_seg + 1,
+                            total_parts: self.focus_break_count + 1,
+                            segment_mins: seg_mins,
+                        },
+                        4600,
+                    );
+                }
+            }
+        }
     }
 
     pub fn load_focus_timer_state(&mut self) {
@@ -2317,9 +2767,17 @@ impl AppState {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return;
         };
-        if let Some((duration, remaining)) = parse_timer_snapshot(&raw) {
+        if let Some((duration, remaining, break_count, break_dur)) = parse_timer_snapshot(&raw) {
             self.focus_duration_secs = duration;
+            self.focus_break_count = break_count;
+            self.focus_break_duration_secs = break_dur;
+            self.sync_focus_wheels_instant();
+            let seg0 = Self::focus_segment_secs(duration, break_count, 0);
+            self.focus_phase = FocusPhase::Focus { segment: 0 };
+            self.focus_phase_duration_secs = seg0;
+            self.focus_phase_remaining_secs = remaining.min(seg0 as f32);
             self.focus_remaining_secs = remaining;
+            self.focus_has_started = remaining < duration as f32 && remaining > 0.0;
             self.focus_running = false;
             self.focus_finished_flash = None;
         }
@@ -2335,12 +2793,14 @@ impl AppState {
         let json = serde_json::json!({
             "duration_secs": self.focus_duration_secs,
             "remaining_secs": self.focus_remaining_secs.max(0.0),
+            "break_count": self.focus_break_count,
+            "break_duration_secs": self.focus_break_duration_secs,
         });
         let _ = std::fs::write(path, json.to_string());
     }
 
     /// Advances the Focus Timer using wall-clock `Instant` without requiring a 100Hz timer.
-    /// Returns true if the displayed second changed or session just completed.
+    /// Returns true if the displayed second changed, phase transitioned, or session completed.
     pub fn step_focus_timer(&mut self) -> bool {
         if !self.focus_running {
             return false;
@@ -2349,19 +2809,17 @@ impl AppState {
         let dt = (now - self.focus_last_tick).as_secs_f32().max(0.0);
         self.focus_last_tick = now;
 
-        let prev_sec = self.focus_remaining_secs.ceil() as u32;
-        self.focus_remaining_secs = (self.focus_remaining_secs - dt).max(0.0);
-        let next_sec = self.focus_remaining_secs.ceil() as u32;
+        let prev_sec = self.focus_phase_remaining_secs.ceil() as u32;
+        self.focus_phase_remaining_secs = (self.focus_phase_remaining_secs - dt).max(0.0);
+        let next_sec = self.focus_phase_remaining_secs.ceil() as u32;
+        self.sync_focus_remaining_total();
 
-        if self.focus_remaining_secs <= 0.0 {
-            self.focus_remaining_secs = 0.0;
-            self.focus_running = false;
-            self.focus_finished_flash = Some(now);
-            self.focus_completed_sound_pending = true;
+        if self.focus_phase_remaining_secs <= 0.0 {
+            self.advance_focus_phase(now, true);
             self.dirty = true;
             return true;
         }
-        if next_sec != prev_sec {
+        if next_sec != prev_sec || (self.expanded && self.active_tab == TabId::Today) {
             self.dirty = true;
             return true;
         }
@@ -2375,10 +2833,15 @@ impl AppState {
 
         let hold_expired = self.refresh_lyrics_hold();
         let banner_expired = self.refresh_battery_banner();
+        let focus_banner_expired = self.refresh_focus_banner();
         let dev_banner_expired = self.refresh_dev_msg_banner();
-        let mut any_moved = hold_expired || banner_expired || dev_banner_expired;
+        let mut any_moved = hold_expired || banner_expired || focus_banner_expired || dev_banner_expired;
         if self.is_battery_banner_active() {
             self.battery_anim_phase = (self.battery_anim_phase + dt * 4.2) % std::f32::consts::TAU;
+            any_moved = true;
+        }
+        if self.is_focus_banner_active() || (self.focus_is_on_break() && self.focus_running) {
+            self.focus_banner_phase = (self.focus_banner_phase + dt * 4.0) % std::f32::consts::TAU;
             any_moved = true;
         }
 
@@ -2440,9 +2903,60 @@ impl AppState {
         }
         any_moved |= self.spring_hide.step(target_hide, dt, 320.0, 34.0, 0.004);
         any_moved |= self.spring_expand.step(target_exp, dt, k, damping, 0.0005);
-        any_moved |= self
-            .spring_subview
-            .step(self.subview_target, dt, 380.0, 38.0, 0.004);
+        if self.active_drag != Some(ActiveDrag::FocusWheel) {
+            let diff = self.focus_wheel_target - self.focus_wheel_pos;
+            if diff.abs() > 0.002 {
+                self.focus_wheel_pos += diff * (1.0 - (-18.0 * dt).exp());
+                if (self.focus_wheel_target - self.focus_wheel_pos).abs() <= 0.004 {
+                    self.focus_wheel_pos = self.focus_wheel_target;
+                } else {
+                    any_moved = true;
+                }
+            } else {
+                self.focus_wheel_pos = self.focus_wheel_target;
+            }
+        }
+        if self.active_drag != Some(ActiveDrag::FocusHourWheel) {
+            let diff = self.focus_hour_wheel_target - self.focus_hour_wheel_pos;
+            if diff.abs() > 0.002 {
+                self.focus_hour_wheel_pos += diff * (1.0 - (-18.0 * dt).exp());
+                if (self.focus_hour_wheel_target - self.focus_hour_wheel_pos).abs() <= 0.004 {
+                    self.focus_hour_wheel_pos = self.focus_hour_wheel_target;
+                } else {
+                    any_moved = true;
+                }
+            } else {
+                self.focus_hour_wheel_pos = self.focus_hour_wheel_target;
+            }
+        }
+        if self.spring_focus_breaks_num.step(1.0, dt, 520.0, 42.0, 0.004) {
+            any_moved = true;
+        } else {
+            self.focus_breaks_prev = None;
+        }
+        if self.spring_focus_break_dur_num.step(1.0, dt, 520.0, 42.0, 0.004) {
+            any_moved = true;
+        } else {
+            self.focus_break_dur_prev = None;
+        }
+        let target_fp = if self.focus_has_started || self.focus_running {
+            self.focus_phase_progress()
+        } else if self.focus_finished_flash.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let fp_diff = target_fp - self.focus_progress_anim;
+        if fp_diff.abs() > 0.0005 {
+            self.focus_progress_anim += fp_diff * (1.0 - (-12.0 * dt).exp());
+            if (target_fp - self.focus_progress_anim).abs() <= 0.0005 {
+                self.focus_progress_anim = target_fp;
+            } else {
+                any_moved = true;
+            }
+        } else {
+            self.focus_progress_anim = target_fp;
+        }
         any_moved |= self
             .spring_settings
             .step(target_settings, dt, 380.0, 38.0, 0.004);
@@ -2681,7 +3195,6 @@ impl AppState {
         if was_open && !self.expanded && self.expand_progress == 0.0 {
             self.finish_collapse();
         }
-        self.subview_anim = self.spring_subview.value.clamp(0.0, 1.0);
 
         // Smooth momentum scrolling
         let k_scroll = 1.0 - (-22.0 * dt).exp();
@@ -2823,7 +3336,11 @@ impl AppState {
             }
         }
 
-        if self.shelf_drag_hover || self.focus_finished_flash.is_some() {
+        if self.shelf_drag_hover
+            || self.focus_finished_flash.is_some()
+            || self.is_picker_scanning_visible()
+            || (self.focus_running && self.expanded && !self.settings_open && self.active_tab == TabId::Today)
+        {
             self.pulse_phase = (self.pulse_phase + dt * 4.5) % std::f32::consts::TAU;
             any_moved = true;
         }
@@ -3508,17 +4025,70 @@ mod tests {
     fn timer_snapshot_clamps_invalid_values_and_falls_back_safely() {
         assert_eq!(
             super::parse_timer_snapshot(r#"{"duration_secs":1500,"remaining_secs":842.5}"#),
-            Some((1500, 842.5))
+            Some((1500, 842.5, 0, 120))
         );
         assert_eq!(
-            super::parse_timer_snapshot(r#"{"duration_secs":99999,"remaining_secs":999999.0}"#),
-            Some((7200, 7200.0))
+            super::parse_timer_snapshot(
+                r#"{"duration_secs":1800,"remaining_secs":1800.0,"break_count":2,"break_duration_secs":120}"#
+            ),
+            Some((1800, 1800.0, 2, 120))
         );
         assert_eq!(
-            super::parse_timer_snapshot(r#"{"duration_secs":10,"remaining_secs":-5.0}"#),
-            Some((60, 0.0))
+            super::parse_timer_snapshot(r#"{"duration_secs":99999,"remaining_secs":999999.0,"break_count":99,"break_duration_secs":9999}"#),
+            Some((25140, 25140.0, 6, 1800))
+        );
+        assert_eq!(
+            super::parse_timer_snapshot(r#"{"duration_secs":10,"remaining_secs":-5.0,"break_duration_secs":5}"#),
+            Some((60, 0.0, 0, 60))
         );
         assert_eq!(super::parse_timer_snapshot("{bad json"), None);
+    }
+
+    #[test]
+    fn focus_timer_segments_and_breaks_advance_cleanly() {
+        assert_eq!(super::AppState::focus_segment_secs(1800, 2, 0), 600);
+        assert_eq!(super::AppState::focus_segment_secs(1800, 2, 1), 600);
+        assert_eq!(super::AppState::focus_segment_secs(1800, 2, 2), 600);
+        assert_eq!(
+            super::AppState::focus_segment_secs(1000, 2, 0)
+                + super::AppState::focus_segment_secs(1000, 2, 1)
+                + super::AppState::focus_segment_secs(1000, 2, 2),
+            1000
+        );
+
+        let mut st = super::AppState::new(Default::default());
+        st.set_focus_duration_secs(30 * 60);
+        st.set_focus_break_count(2);
+        st.set_focus_break_mins(2);
+        assert_eq!(st.focus_total_session_secs(), 34 * 60);
+
+        st.toggle_focus_timer();
+        assert_eq!(st.focus_phase, super::FocusPhase::Focus { segment: 0 });
+        st.advance_focus_phase(std::time::Instant::now(), true);
+        assert_eq!(st.focus_phase, super::FocusPhase::Break { index: 0 });
+        assert_eq!(
+            st.focus_sound_pending,
+            Some(crate::sys::timer_sound::FocusSoundKind::BreakStart)
+        );
+        assert!(st.is_focus_banner_active());
+
+        st.advance_focus_phase(std::time::Instant::now(), true);
+        assert_eq!(st.focus_phase, super::FocusPhase::Focus { segment: 1 });
+        assert_eq!(
+            st.focus_sound_pending,
+            Some(crate::sys::timer_sound::FocusSoundKind::BreakEnd)
+        );
+
+        st.advance_focus_phase(std::time::Instant::now(), false);
+        assert_eq!(st.focus_phase, super::FocusPhase::Break { index: 1 });
+        st.advance_focus_phase(std::time::Instant::now(), false);
+        assert_eq!(st.focus_phase, super::FocusPhase::Focus { segment: 2 });
+        st.advance_focus_phase(std::time::Instant::now(), true);
+        assert!(!st.focus_running);
+        assert_eq!(
+            st.focus_sound_pending,
+            Some(crate::sys::timer_sound::FocusSoundKind::SessionComplete)
+        );
     }
 
     #[test]
@@ -3550,13 +4120,23 @@ mod tests {
     }
 }
 
-fn parse_timer_snapshot(raw: &str) -> Option<(u32, f32)> {
+fn parse_timer_snapshot(raw: &str) -> Option<(u32, f32, u32, u32)> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     let duration = v.get("duration_secs")?.as_u64()? as u32;
-    let duration = duration.clamp(60, 7200);
+    let duration = duration.clamp(60, 6 * 3600 + 59 * 60);
     let remaining = v.get("remaining_secs")?.as_f64()? as f32;
     if !remaining.is_finite() {
         return None;
     }
-    Some((duration, remaining.clamp(0.0, duration as f32)))
+    let break_count = v
+        .get("break_count")
+        .and_then(|x| x.as_u64())
+        .map(|x| x.clamp(0, 6) as u32)
+        .unwrap_or(0);
+    let break_dur = v
+        .get("break_duration_secs")
+        .and_then(|x| x.as_u64())
+        .map(|x| x.clamp(60, 30 * 60) as u32)
+        .unwrap_or(2 * 60);
+    Some((duration, remaining.clamp(0.0, duration as f32), break_count, break_dur))
 }

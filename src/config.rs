@@ -238,6 +238,8 @@ pub struct AppConfig {
     pub monitor_mode: MonitorMode,
     /// Optional Win32 display device name (e.g. `\\.\DISPLAY2`) to pin Kaze to when `monitor_mode` is `Pinned`.
     pub preferred_monitor: Option<String>,
+    /// Last app version reported via the one-time anonymous `/ping` counter.
+    pub last_reported_version: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -265,6 +267,7 @@ impl Default for AppConfig {
             toggle_hotkey: ToggleHotkey::CtrlShiftSpace,
             monitor_mode: MonitorMode::FollowActive,
             preferred_monitor: None,
+            last_reported_version: None,
         }
     }
 }
@@ -275,11 +278,17 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        Self::load_with_meta().0
+    }
+
+    /// Loads config and reports whether `config.json` already existed on disk.
+    pub fn load_with_meta() -> (Self, bool) {
         let Some(path) = Self::config_path() else {
-            return Self::default();
+            return (Self::default(), false);
         };
+        let existed = path.exists();
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
+            return (Self::default(), existed);
         };
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
         // Legacy configs saved before `monitor_mode` used `preferred_monitor: Some(...)` to pin.
@@ -289,7 +298,7 @@ impl AppConfig {
             }
         }
         cfg.glass_frost = cfg.glass_frost.clamp(0.0, 1.0);
-        cfg
+        (cfg, existed)
     }
 
     pub fn save(&self) {

@@ -1,17 +1,29 @@
-use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
+use crate::render::{focus, icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::sys::today::{format_last_updated, read_local_calendar};
 use crate::theme::{rgba, ThemeTokens};
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::core::Result;
 
-/// Renders Section 6's Today tab: Date/Clock, Weather, Weekly Calendar, Focus Timer, and Quick To-Dos.
+/// Renders Section 6's Today tab. Transitions to the Focus Timer subpage are driven
+/// natively by `PanelView::FocusTimer` inside `shell::draw_expanded_shell`.
 pub fn draw_today_tab(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     content: RectF,
 ) -> Result<()> {
+    draw_today_main(renderer, state, tokens, content, true)
+}
+
+fn draw_today_main(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    content: RectF,
+    interactive: bool,
+) -> Result<()> {
+    let _ = interactive;
     let col_gap = 10.0;
     let left_w = 340.0;
     let right_w = content.w - col_gap - left_w;
@@ -419,10 +431,18 @@ pub fn draw_today_tab(
     let foc_y = cal_y + cal_h + 10.0;
     let foc_h = (content.y + content.h - foc_y).max(88.0);
     let foc_card = RectF::new(left_x, foc_y, left_w, foc_h);
+    let on_break = state.focus_is_on_break();
+    let active_session = state.focus_has_started || state.focus_running;
     let finished_recent = state
         .focus_finished_flash
         .map(|t| t.elapsed().as_secs_f32() < 4.0)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && !active_session;
+    let accent_live = if on_break {
+        rgba(251, 191, 36, 1.0)
+    } else {
+        tokens.accent
+    };
 
     renderer.draw_glass_card(
         foc_card,
@@ -437,8 +457,8 @@ pub fn draw_today_tab(
         } else {
             tokens.card_bottom
         },
-        if finished_recent {
-            tokens.accent_stroke
+        if finished_recent || on_break {
+            accent_live
         } else {
             tokens.card_rim_top
         },
@@ -448,9 +468,9 @@ pub fn draw_today_tab(
     let glow_t = state.toggle_t(HitAction::ToggleFocusTimer, state.focus_running || finished_recent);
     if glow_t > 0.005 {
         renderer.push_clip(foc_card);
-        let mut inner = tokens.accent;
-        inner.a = (if finished_recent { 0.22 } else { 0.13 }) * glow_t;
-        let mut outer = tokens.accent;
+        let mut inner = accent_live;
+        inner.a = (if finished_recent { 0.22 } else if on_break { 0.17 } else { 0.13 }) * glow_t;
+        let mut outer = accent_live;
         outer.a = 0.0;
         renderer.draw_radial_glow(
             foc_card.x + 56.0,
@@ -463,30 +483,63 @@ pub fn draw_today_tab(
         renderer.pop_clip();
     }
 
+    // Header: Title + clickable `>` expand button to open the full Focus Timer subpage
     let foc_title = if finished_recent {
         "Session Complete!"
+    } else if on_break {
+        "On Break"
     } else if state.focus_running {
         "Focus Running"
     } else {
         "Focus Timer"
     };
+    let open_rect = RectF::new(foc_card.x + 8.0, foc_card.y + 6.0, 128.0, 22.0);
+    let open_hover = if interactive {
+        state.hover_t(HitAction::OpenFocusSubView)
+    } else {
+        0.0
+    };
+    if interactive {
+        state.hit_regions.push(HitRegion {
+            rect: open_rect,
+            action: HitAction::OpenFocusSubView,
+        });
+    }
     renderer.draw_text(
         foc_title,
         &renderer.font_label,
-        RectF::new(foc_card.x + 14.0, foc_card.y + 8.0, 130.0, 20.0),
-        if finished_recent || state.focus_running {
-            tokens.accent
+        RectF::new(foc_card.x + 14.0, foc_card.y + 8.0, 112.0, 20.0),
+        if finished_recent || state.focus_running || on_break {
+            accent_live
         } else {
-            tokens.text_primary
+            lerp_color(tokens.text_primary, tokens.accent, open_hover * 0.45)
         },
         TextAlign::LeftCenter,
     )?;
 
-    // Preset chips: 5m, 15m, 25m, 45m
+    // Dedicated crisp `>` button on top-right of card header
+    let expand_btn = RectF::new(foc_card.x + foc_card.w - 30.0, foc_card.y + 7.0, 20.0, 22.0);
+    if interactive {
+        state.hit_regions.push(HitRegion {
+            rect: expand_btn,
+            action: HitAction::OpenFocusSubView,
+        });
+    }
+    renderer.draw_interactive_card(state, expand_btn, 7.0, false, HitAction::OpenFocusSubView, tokens)?;
+    icons::draw_chevron_h(
+        renderer,
+        expand_btn.x + expand_btn.w * 0.5 + open_hover * 1.2,
+        expand_btn.y + expand_btn.h * 0.5,
+        true,
+        3.4,
+        lerp_color(tokens.text_secondary, tokens.accent, open_hover),
+    )?;
+
+    // Preset chips: 5m, 15m, 25m, 45m (shifted cleanly left of the `>` button)
     let presets = [(300u32, "5m"), (900, "15m"), (1500, "25m"), (2700, "45m")];
-    let chip_w = 38.0;
+    let chip_w = 35.0;
     let chip_gap = 4.0;
-    let mut cx = foc_card.x + foc_card.w - 12.0 - (presets.len() as f32 * chip_w + 3.0 * chip_gap);
+    let mut cx = expand_btn.x - 6.0 - (presets.len() as f32 * chip_w + 3.0 * chip_gap);
     for (secs, label) in presets {
         let chip = RectF::new(cx, foc_card.y + 7.0, chip_w, 22.0);
         cx += chip_w + chip_gap;
@@ -507,13 +560,19 @@ pub fn draw_today_tab(
         )?;
     }
 
-    let rem_secs = state.focus_remaining_secs.ceil().max(0.0) as u32;
-    let mm = rem_secs / 60;
+    let rem_secs = state.focus_display_remaining_secs().ceil().max(0.0) as u32;
+    let hh = rem_secs / 3600;
+    let mm = (rem_secs % 3600) / 60;
     let ss = rem_secs % 60;
+    let clock_label = if hh > 0 {
+        format!("{hh}:{mm:02}:{ss:02}")
+    } else {
+        format!("{mm:02}:{ss:02}")
+    };
     renderer.draw_text(
-        &format!("{:02}:{:02}", mm, ss),
+        &clock_label,
         &renderer.font_big,
-        RectF::new(foc_card.x + 14.0, foc_card.y + 34.0, 110.0, 30.0),
+        RectF::new(foc_card.x + 14.0, foc_card.y + 34.0, 150.0, 30.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
@@ -593,19 +652,9 @@ pub fn draw_today_tab(
         TextAlign::Center,
     )?;
 
-    // Timer progress bar
-    let total_f = (state.focus_duration_secs as f32).max(1.0);
-    let frac = (1.0 - (state.focus_remaining_secs / total_f)).clamp(0.0, 1.0);
-    let bar_track = RectF::new(foc_card.x + 14.0, foc_card.y + foc_card.h - 14.0, foc_card.w - 28.0, 4.0);
-    renderer.draw_sunken_field(bar_track, 2.0, tokens)?;
-    if frac > 0.01 {
-        renderer.draw_rounded_card(
-            RectF::new(bar_track.x, bar_track.y, (bar_track.w * frac).max(6.0), bar_track.h),
-            2.0,
-            tokens.accent,
-            None,
-        )?;
-    }
+    // Timer progress bar (segmented with pulsing break dots when breaks are configured)
+    let bar_track = RectF::new(foc_card.x + 14.0, foc_card.y + foc_card.h - 16.0, foc_card.w - 28.0, 10.0);
+    focus::draw_segmented_focus_bar(renderer, state, tokens, bar_track, false)?;
 
     // 4. Right Column: Quick To-Dos Card
     let todo_card = RectF::new(right_x, content.y, right_w, content.h);

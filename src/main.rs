@@ -11,7 +11,7 @@ mod motion_preview;
 
 use crate::config::{AppConfig, LyricsLayout, MonitorMode, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
-use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId, FEEDBACK_LIMIT};
+use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId, TodaySubView, FEEDBACK_LIMIT};
 use crate::sys::fullscreen::{
     cursor_monitor, device_name_for_hmon, foreground_monitor, hmon_for_device,
     is_cursor_in_top_trigger, is_fullscreen_app_active, list_monitors, next_monitor_after,
@@ -30,7 +30,9 @@ use crate::sys::tray::{
     CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
     CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
-use crate::sys::feedback::{self, FeedbackStatus, WM_FEEDBACK_REPLIES, WM_FEEDBACK_RESULT};
+use crate::sys::feedback::{
+    self, FeedbackStatus, WM_FEEDBACK_REPLIES, WM_FEEDBACK_RESULT, WM_VERSION_PING_DONE,
+};
 use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
 use crate::sys::today::WeatherSource;
 use crate::sys::worker::{
@@ -317,7 +319,12 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let cfg = AppConfig::load();
+            let (cfg, config_existed) = AppConfig::load_with_meta();
+            feedback::send_version_ping_if_needed(
+                hwnd,
+                cfg.last_reported_version.as_deref(),
+                config_existed,
+            );
             sync_startup_registration(cfg.launch_on_startup);
             let init_weather = WeatherSource::from_config(&cfg);
             let init_clip = cfg.clipboard_enabled;
@@ -571,12 +578,20 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(rt) = borrow.as_mut() {
+                    let was_available =
+                        matches!(rt.state.update_status, UpdateStatus::Available(_));
                     rt.state.update_status = rt
                         .updater
                         .status()
                         .unwrap_or_else(UpdateStatus::Failed);
-                    if !matches!(rt.state.update_status, UpdateStatus::Available(_)) {
+                    let is_available =
+                        matches!(rt.state.update_status, UpdateStatus::Available(_));
+                    if is_available && !was_available {
+                        rt.state.update_prompt_pending = true;
+                    } else if !is_available {
                         rt.state.update_confirm_open = false;
+                        rt.state.update_prompt_pending = false;
+                        rt.state.update_prompt_active = false;
                     }
                     rt.state.dirty = true;
                 }
@@ -633,6 +648,18 @@ unsafe extern "system" fn wnd_proc(
                         if rt.window_visible {
                             ensure_anim_timer(rt);
                         }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_VERSION_PING_DONE => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    let current = env!("CARGO_PKG_VERSION");
+                    if rt.state.config.last_reported_version.as_deref() != Some(current) {
+                        rt.state.config.last_reported_version = Some(current.to_string());
+                        rt.state.config.save();
                     }
                 }
             });
@@ -794,6 +821,51 @@ unsafe extern "system" fn wnd_proc(
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Today
+                    && rt.state.today_view == TodaySubView::FocusTimer
+                    && !rt.state.focus_has_started
+                    && !rt.state.focus_running
+                {
+                    let over_hour = rt.state.focus_hour_wheel_rect.is_some_and(|r| {
+                        rt.state
+                            .mouse_pos
+                            .is_some_and(|(mx, my)| r.contains(mx, my))
+                    });
+                    let over_min = rt.state.focus_wheel_rect.is_some_and(|r| {
+                        rt.state
+                            .mouse_pos
+                            .is_some_and(|(mx, my)| r.contains(mx, my))
+                    });
+                    let target_hour = over_hour && !over_min;
+                    let now = Instant::now();
+                    if rt.state.focus_wheel_accum_is_hour != target_hour
+                        || now.saturating_duration_since(rt.state.focus_wheel_accum_at).as_millis() > 260
+                    {
+                        rt.state.focus_wheel_accum = 0.0;
+                    }
+                    rt.state.focus_wheel_accum_is_hour = target_hour;
+                    rt.state.focus_wheel_accum_at = now;
+                    // Accumulate precision trackpad micro-deltas so 1 full notch (120) = 1 crisp step.
+                    rt.state.focus_wheel_accum += delta as f32;
+                    let steps = (rt.state.focus_wheel_accum / 120.0).trunc() as i32;
+                    if steps != 0 {
+                        rt.state.focus_wheel_accum -= (steps * 120) as f32;
+                        let total_mins = (rt.state.focus_duration_secs as f32 / 60.0).round() as i32;
+                        let cur_h = total_mins / 60;
+                        let cur_m = total_mins % 60;
+                        if target_hour {
+                            let next_h = (cur_h - steps).clamp(0, 6) as u32;
+                            rt.state.set_focus_hours_mins(next_h, cur_m as u32);
+                        } else {
+                            let next_m = (cur_m - steps).clamp(0, 59) as u32;
+                            rt.state.set_focus_hours_mins(cur_h as u32, next_m);
+                        }
+                        rt.state.dirty = true;
+                        ensure_anim_timer(rt);
+                    }
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Today
+                    && rt.state.today_view == TodaySubView::Main
                     && rt.state.todo_max_scroll > 0.5
                 {
                     rt.state.todo_scroll_target = (rt.state.todo_scroll_target + notches * 42.0)
@@ -857,6 +929,14 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 if !rt.state.expanded || rt.state.settings_open || rt.state.active_drag.is_some() {
+                    return;
+                }
+                // Suppress accidental horizontal/diagonal trackpad swipes from switching tabs
+                // while inside the Focus Timer subpage.
+                if rt.state.active_tab == TabId::Today
+                    && rt.state.today_view == TodaySubView::FocusTimer
+                {
+                    rt.hwheel_gate.reset();
                     return;
                 }
                 // On Wallpaper, side-swiping over the carousel scrolls the cards instead of changing tabs.
@@ -1096,6 +1176,18 @@ unsafe extern "system" fn wnd_proc(
                                         .send(SystemCommand::MediaSeek(target_secs));
                                 }
                             }
+                        }
+                        ActiveDrag::FocusWheel => {
+                            let cur_h = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) / 60;
+                            let snapped_m = rt.state.focus_wheel_pos.round().clamp(0.0, 59.0) as u32;
+                            rt.state.set_focus_hours_mins(cur_h, snapped_m);
+                            ensure_anim_timer(rt);
+                        }
+                        ActiveDrag::FocusHourWheel => {
+                            let cur_m = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) % 60;
+                            let snapped_h = rt.state.focus_hour_wheel_pos.round().clamp(0.0, 6.0) as u32;
+                            rt.state.set_focus_hours_mins(snapped_h, cur_m);
+                            ensure_anim_timer(rt);
                         }
                     }
                     rt.state.dirty = true;
@@ -1746,7 +1838,11 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
             }
         }
     }
-    if rt.state.refresh_lyrics_hold() || rt.state.refresh_battery_banner() || rt.state.refresh_toast() {
+    if rt.state.refresh_lyrics_hold()
+        || rt.state.refresh_battery_banner()
+        || rt.state.refresh_focus_banner()
+        || rt.state.refresh_toast()
+    {
         rt.state.dirty = true;
         ensure_anim_timer(rt);
     }
@@ -1762,6 +1858,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     let needs_peek_check = !rt.state.expanded
         && !rt.state.is_lyrics_sticky()
         && !rt.state.is_battery_banner_active()
+        && !rt.state.is_focus_banner_active()
         && matches!(
             rt.state.config.visibility_mode,
             VisibilityMode::SmartFullscreenHide | VisibilityMode::AutoHideTopHover
@@ -1835,18 +1932,20 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     if rt.state.focus_running && rt.state.step_focus_timer() {
         rt.state.dirty = true;
+        if rt.state.is_focus_banner_active()
+            || (rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Today)
+        {
+            ensure_anim_timer(rt);
+        }
     }
-    if rt.state.focus_completed_sound_pending {
-        rt.state.focus_completed_sound_pending = false;
+    if let Some(sound_kind) = rt.state.focus_sound_pending.take() {
         rt.state.save_focus_timer_state();
         if rt.state.config.timer_sound_enabled {
-            // MB_ICONINFORMATION (0x40) plays the user's gentle Windows notification chime.
-            #[link(name = "user32")]
-            extern "system" {
-                fn MessageBeep(u_type: u32) -> i32;
-            }
-            let _ = MessageBeep(0x0000_0040);
+            crate::sys::timer_sound::play_focus_sound(sound_kind);
         }
+        sync_window_visibility(rt);
+        rt.state.dirty = true;
+        ensure_anim_timer(rt);
     }
 
     if rt.state.city_input_active
@@ -2282,6 +2381,50 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
                 rt.state.dirty = true;
             }
         }
+        ActiveDrag::FocusWheel => {
+            let dy = dip_y - rt.state.focus_wheel_drag_start_y;
+            let row_h = crate::render::focus::WHEEL_ROW_HEIGHT;
+            let next = (rt.state.focus_wheel_drag_start_val - dy / row_h).clamp(0.0, 59.0);
+            rt.state.focus_wheel_pos = next;
+            rt.state.focus_wheel_target = next.round().clamp(0.0, 59.0);
+            let cur_h = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) / 60;
+            let mins = rt.state.focus_wheel_target as u32;
+            let total_secs = (cur_h * 60 + mins).max(1) * 60;
+            if rt.state.focus_duration_secs != total_secs {
+                rt.state.focus_duration_secs = total_secs;
+                rt.state.focus_remaining_secs = total_secs as f32;
+                let seg0 = AppState::focus_segment_secs(
+                    rt.state.focus_duration_secs,
+                    rt.state.focus_break_count,
+                    0,
+                );
+                rt.state.focus_phase_duration_secs = seg0;
+                rt.state.focus_phase_remaining_secs = seg0 as f32;
+            }
+            rt.state.dirty = true;
+        }
+        ActiveDrag::FocusHourWheel => {
+            let dy = dip_y - rt.state.focus_hour_wheel_drag_start_y;
+            let row_h = crate::render::focus::WHEEL_ROW_HEIGHT;
+            let next = (rt.state.focus_hour_wheel_drag_start_val - dy / row_h).clamp(0.0, 6.0);
+            rt.state.focus_hour_wheel_pos = next;
+            rt.state.focus_hour_wheel_target = next.round().clamp(0.0, 6.0);
+            let cur_m = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) % 60;
+            let hours = rt.state.focus_hour_wheel_target as u32;
+            let total_secs = (hours * 60 + cur_m).max(1) * 60;
+            if rt.state.focus_duration_secs != total_secs {
+                rt.state.focus_duration_secs = total_secs;
+                rt.state.focus_remaining_secs = total_secs as f32;
+                let seg0 = AppState::focus_segment_secs(
+                    rt.state.focus_duration_secs,
+                    rt.state.focus_break_count,
+                    0,
+                );
+                rt.state.focus_phase_duration_secs = seg0;
+                rt.state.focus_phase_remaining_secs = seg0 as f32;
+            }
+            rt.state.dirty = true;
+        }
     }
 }
 
@@ -2410,12 +2553,23 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::ConfirmInstallUpdate => {
+            let was_prompt = rt.state.update_prompt_active;
+            if was_prompt {
+                rt.state.begin_view_change();
+            }
             rt.state.update_confirm_open = false;
+            rt.state.update_prompt_pending = false;
+            rt.state.update_prompt_active = false;
             rt.updater.install_from_settings();
             rt.state.update_status = rt
                 .updater
                 .status()
                 .unwrap_or_else(UpdateStatus::Failed);
+            if was_prompt {
+                rt.state.settings_open = true;
+                rt.state.select_settings_section(SettingsSection::Updates);
+                ensure_anim_timer(rt);
+            }
             rt.state.dirty = true;
         }
         HitAction::CancelInstallUpdate => {
@@ -2423,12 +2577,21 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
         }
         HitAction::DismissUpdate => {
+            let was_prompt = rt.state.update_prompt_active;
+            if was_prompt {
+                rt.state.begin_view_change();
+            }
             rt.state.update_confirm_open = false;
+            rt.state.update_prompt_pending = false;
+            rt.state.update_prompt_active = false;
             rt.updater.dismiss_update();
             rt.state.update_status = rt
                 .updater
                 .status()
                 .unwrap_or_else(UpdateStatus::Failed);
+            if was_prompt {
+                ensure_anim_timer(rt);
+            }
             rt.state.dirty = true;
         }
         HitAction::SetVisibility(mode) => {
@@ -2718,9 +2881,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::ToggleBluetooth);
         }
         HitAction::OpenWifiPicker => {
-            rt.state.controls_view = ControlsSubView::WifiPicker;
-            rt.state.active_picker = ControlsSubView::WifiPicker;
-            rt.state.subview_target = 1.0;
+            if rt.state.controls_view != ControlsSubView::WifiPicker {
+                rt.state.tab_dir = 1.0;
+                rt.state.begin_view_change();
+                rt.state.controls_view = ControlsSubView::WifiPicker;
+            }
             rt.state.picker_scroll_target = 0.0;
             rt.state.picker_scroll_anim = 0.0;
             rt.state.selected_wifi_ssid = None;
@@ -2735,9 +2900,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::OpenBluetoothPicker => {
-            rt.state.controls_view = ControlsSubView::BluetoothPicker;
-            rt.state.active_picker = ControlsSubView::BluetoothPicker;
-            rt.state.subview_target = 1.0;
+            if rt.state.controls_view != ControlsSubView::BluetoothPicker {
+                rt.state.tab_dir = 1.0;
+                rt.state.begin_view_change();
+                rt.state.controls_view = ControlsSubView::BluetoothPicker;
+            }
             rt.state.picker_scroll_target = 0.0;
             rt.state.picker_scroll_anim = 0.0;
             rt.state.selected_bluetooth_address = None;
@@ -2748,9 +2915,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::OpenAudioPicker => {
-            rt.state.controls_view = ControlsSubView::AudioPicker;
-            rt.state.active_picker = ControlsSubView::AudioPicker;
-            rt.state.subview_target = 1.0;
+            if rt.state.controls_view != ControlsSubView::AudioPicker {
+                rt.state.tab_dir = 1.0;
+                rt.state.begin_view_change();
+                rt.state.controls_view = ControlsSubView::AudioPicker;
+            }
             rt.state.picker_scroll_target = 0.0;
             rt.state.picker_scroll_anim = 0.0;
             rt.state.live.picker_scanning = true;
@@ -2759,8 +2928,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::CloseControlsSubView => {
-            rt.state.controls_view = ControlsSubView::Main;
-            rt.state.subview_target = 0.0;
+            if rt.state.controls_view != ControlsSubView::Main {
+                rt.state.tab_dir = -1.0;
+                rt.state.begin_view_change();
+                rt.state.controls_view = ControlsSubView::Main;
+            }
             rt.state.picker_scroll_target = 0.0;
             rt.state.wifi_password.clear();
             rt.state.wifi_password_active = false;
@@ -2773,19 +2945,19 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::ScanWifi(true));
-            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::RefreshBluetooth => {
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::ScanBluetooth(true));
-            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::RefreshAudioDevices => {
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::RefreshAudioDevices);
-            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::OpenSoundSettings => {
             let _ = rt.worker.tx.send(SystemCommand::OpenSoundSettings);
@@ -3164,37 +3336,89 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
         }
         HitAction::SetFocusPreset(secs) => {
-            rt.state.focus_running = false;
-            rt.state.focus_duration_secs = secs;
-            rt.state.focus_remaining_secs = secs as f32;
-            rt.state.focus_finished_flash = None;
-            rt.state.save_focus_timer_state();
-            rt.state.dirty = true;
+            rt.state.set_focus_duration_secs(secs);
             ensure_anim_timer(rt);
         }
         HitAction::ToggleFocusTimer => {
             if rt.state.focus_running {
                 let _ = rt.state.step_focus_timer();
-                rt.state.focus_running = false;
-            } else {
-                if rt.state.focus_remaining_secs <= 0.5 {
-                    rt.state.focus_remaining_secs = rt.state.focus_duration_secs as f32;
-                }
-                rt.state.focus_finished_flash = None;
-                rt.state.focus_last_tick = Instant::now();
-                rt.state.focus_running = true;
             }
-            rt.state.save_focus_timer_state();
-            rt.state.dirty = true;
+            rt.state.toggle_focus_timer();
             ensure_anim_timer(rt);
         }
         HitAction::ResetFocusTimer => {
-            rt.state.focus_running = false;
-            rt.state.focus_remaining_secs = rt.state.focus_duration_secs as f32;
-            rt.state.focus_finished_flash = None;
-            rt.state.save_focus_timer_state();
+            rt.state.reset_focus_timer();
+            ensure_anim_timer(rt);
+        }
+        HitAction::OpenFocusSubView => {
+            let was_on_today = rt.state.active_tab == TabId::Today && !rt.state.settings_open;
+            if !was_on_today {
+                rt.state.select_tab(TabId::Today);
+            }
+            if rt.state.today_view != TodaySubView::FocusTimer {
+                rt.state.tab_dir = 1.0;
+                if was_on_today {
+                    rt.state.begin_view_change();
+                }
+                rt.state.today_view = TodaySubView::FocusTimer;
+            }
+            rt.state.focus_banner = None;
+            rt.state.focus_banner_started = None;
+            rt.state.focus_banner_until = None;
+            rt.state.sync_focus_wheels_instant();
+            rt.state.focus_wheel_accum = 0.0;
             rt.state.dirty = true;
             ensure_anim_timer(rt);
+        }
+        HitAction::CloseFocusSubView => {
+            if rt.state.today_view != TodaySubView::Main {
+                rt.state.tab_dir = -1.0;
+                rt.state.begin_view_change();
+                rt.state.today_view = TodaySubView::Main;
+            }
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusBreakCountDelta(delta) => {
+            let next = (rt.state.focus_break_count as i32 + delta).clamp(0, 6) as u32;
+            rt.state.set_focus_break_count(next);
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusBreakMinsDelta(delta) => {
+            let cur = (rt.state.focus_break_duration_secs / 60) as i32;
+            let next = (cur + delta).clamp(1, 30) as u32;
+            rt.state.set_focus_break_mins(next);
+            ensure_anim_timer(rt);
+        }
+        HitAction::SkipFocusPhase => {
+            rt.state.skip_focus_phase();
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusWheelStep(delta) => {
+            let total_mins = (rt.state.focus_duration_secs as f32 / 60.0).round() as i32;
+            let cur_h = (total_mins / 60) as u32;
+            let next_m = ((total_mins % 60) + delta).clamp(0, 59) as u32;
+            rt.state.set_focus_hours_mins(cur_h, next_m);
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusWheelDrag => {
+            rt.state.active_drag = Some(ActiveDrag::FocusWheel);
+            rt.state.focus_wheel_drag_start_y = dip_y;
+            rt.state.focus_wheel_drag_start_val = rt.state.focus_wheel_pos;
+            let _ = SetCapture(rt.hwnd);
+        }
+        HitAction::FocusHourWheelStep(delta) => {
+            let total_mins = (rt.state.focus_duration_secs as f32 / 60.0).round() as i32;
+            let next_h = ((total_mins / 60) + delta).clamp(0, 6) as u32;
+            let cur_m = (total_mins % 60) as u32;
+            rt.state.set_focus_hours_mins(next_h, cur_m);
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusHourWheelDrag => {
+            rt.state.active_drag = Some(ActiveDrag::FocusHourWheel);
+            rt.state.focus_hour_wheel_drag_start_y = dip_y;
+            rt.state.focus_hour_wheel_drag_start_val = rt.state.focus_hour_wheel_pos;
+            let _ = SetCapture(rt.hwnd);
         }
         HitAction::FocusTodoInput => {
             rt.state.blur_text_inputs();

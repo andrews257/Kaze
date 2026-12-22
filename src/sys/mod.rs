@@ -11,6 +11,7 @@ pub mod shelf;
 pub mod spectrum;
 pub mod startup;
 pub mod stats;
+pub mod timer_sound;
 pub mod today;
 pub mod tray;
 pub mod tray_glyphs;

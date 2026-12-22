@@ -51,7 +51,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 - **Light on memory.** RAM use stayed under 80 MB in testing on the author's laptop.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
 - **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or pure OLED Black.
-- **No telemetry.** No analytics, tracking or crash reporting. See [Privacy](#privacy-and-network-use) for every network call Kaze makes.
+- **Minimal anonymous version count.** No usage tracking, crash reporting, or personal data. Kaze sends one anonymous install/update ping with only the version number. See [Privacy](#privacy-and-network-use) for every network call Kaze makes.
 
 ---
 
@@ -265,7 +265,7 @@ Update installers are staged temporarily in `%TEMP%`, along with an updater log.
 
 ## Privacy and network use
 
-Kaze has **no telemetry, analytics, tracking or crash reporting**. All network traffic is HTTPS and happens only for the reasons below.
+Kaze has **no usage analytics, tracking, or crash reporting**. It sends only a single anonymous version ping on fresh install or update to count installs per version. All network traffic is HTTPS and happens only for the reasons below.
 
 | Service | When | What is sent |
 |---|---|---|
@@ -274,6 +274,7 @@ Kaze has **no telemetry, analytics, tracking or crash reporting**. All network t
 | **[Open-Meteo](https://open-meteo.com)** (forecast and geocoding) | Only if weather is enabled and a location is set. | Coordinates, or your manual city name. |
 | **[ipwho.is](https://ipwho.is)** | Only if you turn on **Auto IP Location** (off by default). | Your IP address, as with any web request. |
 | **Cloudflare** (`speed.cloudflare.com`, plus ping to `1.1.1.1` and `8.8.8.8`) | Only when you click **Run Test**. | Test traffic. |
+| **Install / version counter** (Cloudflare Worker `/ping`) | Once on fresh install, and once when you update to a new version (never on regular launches). | Only `{ "event": "install", "version": "<ver>" }` or `{ "event": "update", "from": "<prev>", "to": "<ver>" }`. No IP addresses, usernames, device IDs, or timestamps are stored. |
 | **Feedback relay** *(optional, build-time configured)* | Only when you explicitly click **Send** in **Settings → Feedback**. | Report type, your message, and app version. |
 
 Everything else stays on your machine: settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, the audio visualizer, lyric offsets, and Wi-Fi and Bluetooth control (handled through Windows APIs). Wi-Fi passwords you type are held only briefly in memory and wiped afterwards. Feedback reports are only sent when you explicitly submit them.

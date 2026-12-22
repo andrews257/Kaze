@@ -353,6 +353,7 @@ impl ThemeTokens {
 pub mod metrics {
     pub const SPLIT_SIZE: (f32, f32) = (840.0, 496.0);
     pub const SETTINGS_SIZE: (f32, f32) = (720.0, 504.0);
+    pub const FOCUS_SUBVIEW_SIZE: (f32, f32) = (684.0, 344.0);
     /// Hidden top tuck above y=0 in Notch posture so DWM's top rounded corners sit off-screen,
     /// leaving the visible notch 100% flush with the top bezel.
     pub const NOTCH_TOP_BLEED: f32 = 10.0;
@@ -366,6 +367,9 @@ pub mod metrics {
     /// Compact battery event pill dimensions (plugged in / unplugged / low-battery warning).
     pub const COMPACT_BATTERY_BANNER_WIDTH: f32 = 258.0;
     pub const COMPACT_BATTERY_BANNER_HEIGHT: f32 = 38.0;
+    /// Compact focus timer notification pill dimensions (break start / break end / complete).
+    pub const COMPACT_FOCUS_BANNER_WIDTH: f32 = 304.0;
+    pub const COMPACT_FOCUS_BANNER_HEIGHT: f32 = 42.0;
     /// Compact Now Playing pill dimensions when active media is detected.
     pub const COMPACT_MEDIA_WIDTH: f32 = 344.0;
     pub const COMPACT_MEDIA_HEIGHT: f32 = 38.0;

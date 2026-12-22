@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod clipboard;
 pub mod controls;
+pub mod focus;
 pub mod icons;
 pub mod lyrics;
 pub mod power;
@@ -1182,7 +1183,8 @@ impl GlassRenderer {
             let oled_t = tokens.oled_t.clamp(0.0, 1.0);
             let glass_t = 1.0 - oled_t;
 
-            let compact_banner = state.expand_progress < 0.35 && state.is_battery_banner_active();
+            let compact_banner = state.expand_progress < 0.35
+                && (state.is_battery_banner_active() || state.is_focus_banner_active());
 
             if glass_t > 0.005 {
                 // Subtle top-curved liquid-glass reflection band across upper ~38%

@@ -2,8 +2,13 @@ use crate::render::{icons, lerp_color, GlassRenderer, TextAlign};
 use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, HitRegion, RectF};
 use crate::sys::worker::PickerFeedbackStatus;
 use crate::theme::ThemeTokens;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
-use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+};
 use windows::core::Result;
 
 #[derive(Clone, Copy)]
@@ -16,37 +21,18 @@ enum TileIcon {
     KeepAwake,
 }
 
-/// Renders Section 2's Controls tab with smooth slide+crossfade transitions between Main and Pickers.
+/// Renders Section 2's Controls tab. Transitions to Wi-Fi / Bluetooth / Audio pickers
+/// are driven natively by `PanelView::ControlsPicker` inside `shell::draw_expanded_shell`.
 pub fn draw_controls_tab(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     content: RectF,
 ) -> Result<()> {
-    let t = state.subview_anim.clamp(0.0, 1.0);
-    let clip = RectF::new(content.x - 2.0, content.y - 2.0, content.w + 4.0, content.h + 4.0);
-    renderer.push_clip(clip);
-
-    let result = (|| {
-        let ease = t * t * (3.0 - 2.0 * t);
-        let entering_main = state.subview_target < 0.5;
-        let main_rect = content.offset(-ease * 34.0, 0.0);
-        renderer.fade(content, 1.0 - ease, || {
-            draw_main_controls(renderer, state, tokens, main_rect, entering_main && ease < 0.4)
-        })?;
-        let picker_rect = content.offset((1.0 - ease) * 44.0, 0.0);
-        renderer.fade(content, ease, || {
-            draw_picker_view(
-                renderer, state, tokens, picker_rect, state.active_picker,
-                !entering_main && ease > 0.6,
-            )
-        })
-    })();
-    renderer.pop_clip();
-    result
+    draw_main_controls(renderer, state, tokens, content, true)
 }
 
-fn draw_picker_view(
+pub fn draw_picker_view(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
@@ -2389,32 +2375,125 @@ fn draw_picker_header(
     }
 
     let scan_rect = RectF::new(right_edge - 70.0, content.y, 70.0, 32.0);
+    let scanning = state.live.picker_scanning;
     let scan_hover = if interactive {
         state.hover_t(refresh_action)
     } else {
         0.0
     };
     push_hit(state, interactive, scan_rect, refresh_action);
+    let base_top = lerp_color(tokens.card_top, tokens.card_hover_top, scan_hover);
+    let base_bottom = lerp_color(tokens.card_bottom, tokens.card_hover_bottom, scan_hover);
+    let base_rim = lerp_color(tokens.card_rim_top, tokens.accent_stroke, scan_hover * 0.25);
     renderer.draw_glass_card(
         scan_rect,
         10.0,
-        lerp_color(tokens.card_top, tokens.card_hover_top, scan_hover),
-        lerp_color(tokens.card_bottom, tokens.card_hover_bottom, scan_hover),
-        lerp_color(tokens.card_rim_top, tokens.accent_stroke, scan_hover * 0.25),
+        if scanning {
+            lerp_color(base_top, tokens.accent_soft_top, 0.45)
+        } else {
+            base_top
+        },
+        if scanning {
+            lerp_color(base_bottom, tokens.accent_soft_bottom, 0.45)
+        } else {
+            base_bottom
+        },
+        if scanning {
+            lerp_color(base_rim, tokens.accent_stroke, 0.35)
+        } else {
+            base_rim
+        },
         tokens.card_rim_bottom,
     )?;
-    renderer.draw_text(
-        if state.live.picker_scanning {
-            "..."
-        } else {
-            "Scan"
-        },
-        &renderer.font_small,
-        scan_rect,
-        tokens.text_primary,
-        TextAlign::Center,
-    )?;
+    if scanning {
+        let track_color = D2D1_COLOR_F {
+            a: (tokens.text_primary.a * 0.16).clamp(0.0, 1.0),
+            ..tokens.text_primary
+        };
+        draw_scan_spinner(
+            renderer,
+            scan_rect.x + scan_rect.w * 0.5,
+            scan_rect.y + scan_rect.h * 0.5,
+            state.pulse_phase,
+            track_color,
+            tokens.accent,
+        )?;
+    } else {
+        renderer.draw_text(
+            "Scan",
+            &renderer.font_small,
+            scan_rect,
+            tokens.text_primary,
+            TextAlign::Center,
+        )?;
+    }
 
+    Ok(())
+}
+
+/// Draws a clean indeterminate circular arc spinner inside the picker Scan button.
+fn draw_scan_spinner(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    phase: f32,
+    track_color: D2D1_COLOR_F,
+    arc_color: D2D1_COLOR_F,
+) -> Result<()> {
+    let radius = 6.5;
+    let stroke_w = 1.9;
+    // Use integer multiples of `phase` so the animation wraps seamlessly modulo TAU.
+    let sweep = 1.32 + 3.04 * (0.5 + 0.5 * phase.sin());
+    let start_angle = phase + 0.35 * phase.cos();
+    let end_angle = start_angle + sweep;
+
+    let start_pt = D2D_POINT_2F {
+        x: cx + radius * start_angle.cos(),
+        y: cy + radius * start_angle.sin(),
+    };
+    let end_pt = D2D_POINT_2F {
+        x: cx + radius * end_angle.cos(),
+        y: cy + radius * end_angle.sin(),
+    };
+    let arc_size = if sweep > std::f32::consts::PI {
+        D2D1_ARC_SIZE_LARGE
+    } else {
+        D2D1_ARC_SIZE_SMALL
+    };
+
+    unsafe {
+        let track_brush = renderer.solid_brush(track_color)?;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &track_brush,
+            stroke_w,
+            None,
+        );
+
+        let arc_brush = renderer.solid_brush(arc_color)?;
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(start_pt, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: end_pt,
+            size: D2D_SIZE_F {
+                width: radius,
+                height: radius,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: arc_size,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        renderer
+            .rt
+            .DrawGeometry(&geom, &arc_brush, stroke_w, Some(&renderer.round_stroke));
+    }
     Ok(())
 }
 

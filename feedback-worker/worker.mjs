@@ -7,6 +7,8 @@ const maxBodyBytes = 16 * 1024;
 const replyTtlSeconds = 60 * 60 * 24 * 60; // 60 days
 const maxReplyQueryItems = 20;
 const idPattern = /^[0-9a-f]{4}-[0-9a-f]{4}$/;
+const versionPattern = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-[0-9A-Za-z.-]{1,24})?$/;
+const statsKvKey = "stats:versions";
 
 function bytesToHex(bytes) {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -264,12 +266,120 @@ async function handleFetchReplies(request, env) {
     return jsonResponse({ replies }, 200);
 }
 
+async function handlePing(request, env) {
+    const bad = checkJsonPost(request);
+    if (bad) return bad;
+
+    const address = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    if (!(await env.REPORT_LIMIT.limit({ key: address })).success) {
+        return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+    }
+    if (!env.FEEDBACK_REPLIES) {
+        return new Response(null, { status: 503 });
+    }
+
+    const body = await readJson(request);
+    const event = body?.event;
+    if (event !== "install" && event !== "update") {
+        return new Response(null, { status: 400 });
+    }
+
+    let raw = null;
+    try {
+        raw = await env.FEEDBACK_REPLIES.get(statsKvKey);
+    } catch {
+        return new Response(null, { status: 502 });
+    }
+    let stats = { installs: {}, versions: {} };
+    if (raw) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") {
+                stats = {
+                    installs: parsed.installs && typeof parsed.installs === "object" ? parsed.installs : {},
+                    versions: parsed.versions && typeof parsed.versions === "object" ? parsed.versions : {},
+                };
+            }
+        } catch {
+            // Reset only if the stored aggregate object is corrupted.
+        }
+    }
+
+    if (event === "install") {
+        const version = typeof body?.version === "string" ? body.version.trim() : "";
+        if (!versionPattern.test(version)) {
+            return new Response(null, { status: 400 });
+        }
+        stats.installs[version] = (Number(stats.installs[version]) || 0) + 1;
+        stats.versions[version] = (Number(stats.versions[version]) || 0) + 1;
+    } else {
+        const from = typeof body?.from === "string" ? body.from.trim() : "";
+        const to = typeof body?.to === "string" ? body.to.trim() : "";
+        if (!versionPattern.test(to) || (from !== "unknown" && !versionPattern.test(from))) {
+            return new Response(null, { status: 400 });
+        }
+        if (from !== "unknown" && from !== to) {
+            const prevCount = Number(stats.versions[from]) || 0;
+            if (prevCount <= 1) {
+                delete stats.versions[from];
+            } else {
+                stats.versions[from] = prevCount - 1;
+            }
+        }
+        stats.versions[to] = (Number(stats.versions[to]) || 0) + 1;
+    }
+
+    await env.FEEDBACK_REPLIES.put(statsKvKey, JSON.stringify(stats));
+    return new Response(null, { status: 204 });
+}
+
+async function handleStats(request, env) {
+    if (request.method !== "GET") {
+        return new Response(null, { status: 405, headers: { Allow: "GET" } });
+    }
+    if (!env.FEEDBACK_REPLIES || !env.STATS_SECRET) {
+        return new Response(null, { status: 503 });
+    }
+
+    const auth = request.headers.get("Authorization") ?? "";
+    const expected = `Bearer ${env.STATS_SECRET}`;
+    if (!constantTimeEqual(auth, expected)) {
+        return new Response(null, { status: 401 });
+    }
+
+    const raw = await env.FEEDBACK_REPLIES.get(statsKvKey);
+    let stats = { installs: {}, versions: {} };
+    if (raw) {
+        try {
+            const parsed = JSON.parse(raw);
+            stats = {
+                installs: parsed?.installs && typeof parsed.installs === "object" ? parsed.installs : {},
+                versions: parsed?.versions && typeof parsed.versions === "object" ? parsed.versions : {},
+            };
+        } catch {
+            stats = { installs: {}, versions: {} };
+        }
+    }
+
+    const totalKnownUsers = Object.values(stats.versions).reduce(
+        (sum, n) => sum + (Number(n) || 0),
+        0,
+    );
+    return jsonResponse({
+        total_known_users: totalKnownUsers,
+        versions: stats.versions,
+        installs: stats.installs,
+    });
+}
+
 export default {
     async fetch(request, env) {
         const path = new URL(request.url).pathname;
         if (path === "/report") return handleReport(request, env);
         if (path === "/replies") return handleFetchReplies(request, env);
         if (path === "/admin/reply") return handleAdminReply(request, env);
+        if (path === "/ping") return handlePing(request, env);
+        if (path === "/stats") return handleStats(request, env);
         return new Response(null, { status: 404 });
     },
 };

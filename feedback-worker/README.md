@@ -53,3 +53,24 @@ Open **Settings → Feedback** in the new build and send a short test report. A 
        -ContentType "application/json" -Body $body
    ```
    Replies stay in KV for 60 days and appear automatically inside the user's **Settings → Feedback** tab the next time Kaze checks for replies (on startup or when they open Feedback).
+
+## Anonymous install / version counts
+
+The Worker also exposes `POST /ping` (public, rate-limited) and `GET /stats` (secret-protected) to count anonymous installs and updates per version in `FEEDBACK_REPLIES` under `stats:versions`. No IP addresses, usernames, device IDs, or timestamps are stored.
+
+1. **Set the stats secret** (never commit this or put it in Kaze):
+   ```powershell
+   Set-Location feedback-worker
+   npx.cmd wrangler@4 secret put STATS_SECRET
+   npx.cmd wrangler@4 deploy
+   ```
+2. **Check the counts:**
+   ```powershell
+   $worker = "https://kaze-feedback.YOUR-SUBDOMAIN.workers.dev"
+   $secret = Read-Host -Prompt "STATS_SECRET"
+   Invoke-RestMethod -Method Get -Uri "$worker/stats" `
+       -Headers @{ Authorization = "Bearer $secret" }
+   ```
+   - `total_known_users`: sum of `versions` (people who installed or updated and have not updated past that version).
+   - `versions`: how many known installs are on each version.
+   - `installs`: how many brand-new installs started on each version.

@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_FEEDBACK_RESULT: u32 = WM_APP + 13;
 pub const WM_FEEDBACK_REPLIES: u32 = WM_APP + 14;
+pub const WM_VERSION_PING_DONE: u32 = WM_APP + 15;
 pub const SEND_COOLDOWN_SECS: u64 = 60;
 pub const REPORT_RETENTION_SECS: u64 = 15 * 24 * 60 * 60;
 const MAX_SAVED_REPORTS: usize = 30;
@@ -341,6 +342,70 @@ pub fn fetch_replies(
     Ok(())
 }
 
+/// Builds the anonymous `/ping` JSON payload if the current version has not been reported yet.
+pub fn build_version_ping_payload(
+    last_reported: Option<&str>,
+    config_existed: bool,
+    current_version: &str,
+) -> Option<Value> {
+    if last_reported == Some(current_version) {
+        return None;
+    }
+    match last_reported {
+        Some(prev) if !prev.trim().is_empty() => Some(json!({
+            "event": "update",
+            "from": prev.trim(),
+            "to": current_version,
+        })),
+        _ if config_existed => Some(json!({
+            "event": "update",
+            "from": "unknown",
+            "to": current_version,
+        })),
+        _ => Some(json!({
+            "event": "install",
+            "version": current_version,
+        })),
+    }
+}
+
+/// Sends a one-time anonymous install/update version ping on a background thread.
+/// Posts `WM_VERSION_PING_DONE` to `hwnd` only when the Worker acknowledges with 2xx.
+pub fn send_version_ping_if_needed(
+    hwnd: HWND,
+    last_reported: Option<&str>,
+    config_existed: bool,
+) {
+    let Some(host) = HOST else {
+        return;
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let Some(payload) = build_version_ping_payload(last_reported, config_existed, current) else {
+        return;
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("kaze-version-ping".into())
+        .spawn(move || {
+            let Some(resp) = post_json(host, w!("/ping"), &bytes) else {
+                return;
+            };
+            if (200..300).contains(&resp.status) {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut c_void),
+                        WM_VERSION_PING_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+}
+
 fn parse_report_response(body: &[u8]) -> (Option<String>, Option<String>) {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (None, None);
@@ -623,5 +688,22 @@ mod tests {
         assert_eq!(parse_retry_after("45"), 45);
         assert_eq!(parse_retry_after("9999"), 600);
         assert_eq!(parse_retry_after("invalid"), SEND_COOLDOWN_SECS);
+    }
+
+    #[test]
+    fn builds_anonymous_version_ping_payload_once_per_version() {
+        assert_eq!(
+            build_version_ping_payload(None, false, "0.3.1"),
+            Some(json!({ "event": "install", "version": "0.3.1" }))
+        );
+        assert_eq!(
+            build_version_ping_payload(None, true, "0.3.1"),
+            Some(json!({ "event": "update", "from": "unknown", "to": "0.3.1" }))
+        );
+        assert_eq!(
+            build_version_ping_payload(Some("0.3.0"), true, "0.3.1"),
+            Some(json!({ "event": "update", "from": "0.3.0", "to": "0.3.1" }))
+        );
+        assert_eq!(build_version_ping_payload(Some("0.3.1"), true, "0.3.1"), None);
     }
 }

@@ -1,8 +1,9 @@
 use crate::render::{
-    apps, clipboard, controls, draw_chevron_up, icons, lerp_color, lyrics, power,
+    apps, clipboard, controls, draw_chevron_up, focus, icons, lerp_color, lyrics, power,
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
 use crate::state::{AppState, PanelView, BatteryBannerKind, HitAction, HitRegion, RectF, TabId};
+use crate::sys::updater::UpdateStatus;
 use crate::theme::{metrics, rgba, ThemeTokens};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
@@ -24,6 +25,12 @@ pub fn draw_compact_notch(
 
     if state.is_dev_msg_banner_active() {
         return draw_compact_dev_message_banner(renderer, state, tokens, body);
+    }
+
+    if let Some(banner) = state.focus_banner {
+        if state.is_focus_banner_active() {
+            return draw_compact_focus_banner(renderer, state, tokens, body, banner);
+        }
     }
 
     if let Some(banner) = state.battery_banner {
@@ -313,6 +320,142 @@ fn draw_compact_dev_message_banner(
     renderer.restore_transform(xform);
     renderer.pop_clip();
     res
+}
+
+fn draw_compact_focus_banner(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    banner: crate::state::FocusBannerKind,
+) -> Result<()> {
+    let now = Instant::now();
+    let elapsed = state
+        .focus_banner_started
+        .map(|s| now.saturating_duration_since(s).as_secs_f32())
+        .unwrap_or(0.3);
+    let remaining = state
+        .focus_banner_until
+        .map(|u| u.saturating_duration_since(now).as_secs_f32())
+        .unwrap_or(1.0);
+    let total = state
+        .focus_banner_started
+        .zip(state.focus_banner_until)
+        .map(|(s, u)| u.saturating_duration_since(s).as_secs_f32().max(0.5))
+        .unwrap_or(5.0);
+
+    let in_t = (elapsed / 0.24).clamp(0.0, 1.0);
+    let out_t = (remaining / 0.30).clamp(0.0, 1.0);
+    let width_t = ((body.w - 172.0) / 76.0).clamp(0.0, 1.0);
+    let alpha = (in_t * out_t * width_t).clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return Ok(());
+    }
+
+    let bt = tokens.with_alpha(alpha);
+    let pulse = 0.5 + 0.5 * state.focus_banner_phase.sin();
+    let (semantic, title, subtitle) = match banner {
+        crate::state::FocusBannerKind::BreakStarted {
+            elapsed_mins,
+            break_mins,
+            break_num,
+            total_breaks,
+        } => (
+            rgba(251, 191, 36, alpha),
+            format!("{elapsed_mins}m complete · Break {break_num}/{total_breaks}"),
+            format!("Take a {break_mins}m break"),
+        ),
+        crate::state::FocusBannerKind::BreakEnded {
+            next_part,
+            total_parts,
+            segment_mins,
+        } => (
+            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                a: alpha,
+                ..tokens.accent
+            },
+            "Break over · Back to focus".to_string(),
+            format!("Part {next_part}/{total_parts} · {segment_mins}m"),
+        ),
+        crate::state::FocusBannerKind::SessionComplete {
+            focus_mins,
+            breaks_taken,
+        } => (
+            rgba(52, 211, 153, alpha),
+            "Focus session complete".to_string(),
+            if breaks_taken > 0 {
+                format!("{focus_mins}m focus · {breaks_taken} break(s)")
+            } else {
+                format!("{focus_mins}m continuous focus")
+            },
+        ),
+    };
+
+    renderer.push_clip(body);
+    let cx = body.x + 22.0;
+    let cy = body.y + body.h * 0.5;
+    let mut glow_in = semantic;
+    glow_in.a = alpha * (0.28 + 0.20 * pulse);
+    let mut glow_out = semantic;
+    glow_out.a = 0.0;
+    renderer.draw_radial_glow(cx, cy, 48.0, 26.0, glow_in, glow_out)?;
+
+    // Subtle pulsing status ring
+    let dot_r = 4.6 + pulse * 1.1;
+    unsafe {
+        let ring = renderer.solid_brush(semantic)?;
+        renderer.rt.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: cx, y: cy },
+                radiusX: dot_r,
+                radiusY: dot_r,
+            },
+            &ring,
+        );
+        let core = renderer.solid_brush(rgba(255, 255, 255, 0.85 * alpha))?;
+        renderer.rt.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: cx, y: cy },
+                radiusX: dot_r * 0.42,
+                radiusY: dot_r * 0.42,
+            },
+            &core,
+        );
+    }
+
+    let text_x = cx + 16.0;
+    let text_w = (body.w - 48.0).max(120.0);
+    renderer.draw_text(
+        &title,
+        &renderer.font_small,
+        RectF::new(text_x, body.y + 4.0, text_w, 17.0),
+        bt.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        &subtitle,
+        &renderer.font_micro,
+        RectF::new(text_x, body.y + 20.0, text_w, 15.0),
+        semantic,
+        TextAlign::LeftCenter,
+    )?;
+
+    // Hairline auto-dismiss progress bar along the bottom edge
+    let rem_frac = (remaining / total).clamp(0.0, 1.0);
+    let bar_w = (body.w - 36.0) * rem_frac;
+    if bar_w > 2.0 {
+        let mut bar_col = semantic;
+        bar_col.a = alpha * 0.65;
+        renderer.draw_rounded_card(
+            RectF::new(body.x + 18.0, body.y + body.h - 3.5, bar_w, 2.0),
+            1.0,
+            bar_col,
+            None,
+        )?;
+    }
+
+    renderer.pop_clip();
+    Ok(())
 }
 
 fn draw_compact_battery_banner(
@@ -786,8 +929,17 @@ pub fn draw_expanded_shell(
 ) -> Result<()> {
     // Let the dock travel with the visible shell. Keep the columns below
     // at their natural widths so the lyrics never rewrap during expansion.
+    let t = crate::render::smooth(0.0, 1.0, state.spring_tab.value);
+    let current = state.panel_view();
+    let leaving_prompt = matches!(state.previous_view, Some(PanelView::UpdatePrompt));
     let width = state.anim_w.min(body.w);
-    let dock_alpha = crate::render::smooth(580.0, 675.0, width);
+    let dock_alpha = if state.update_prompt_active {
+        0.0
+    } else if leaving_prompt {
+        t * crate::render::smooth(580.0, 675.0, width)
+    } else {
+        crate::render::smooth(580.0, 675.0, width)
+    };
     if dock_alpha > 0.001 {
         let dock = RectF::new(body.x + (body.w - width) * 0.5, body.y, width, body.h);
         let start = state.hit_regions.len();
@@ -797,9 +949,11 @@ pub fn draw_expanded_shell(
         }
     }
 
-    let content = content_rect(body);
-    let t = crate::render::smooth(0.0, 1.0, state.spring_tab.value);
-    let current = state.panel_view();
+    let content = if state.update_prompt_active {
+        body
+    } else {
+        content_rect(body)
+    };
     let content_clip = RectF::new(content.x - 2.0, content.y - 2.0, content.w + 4.0, content.h + 4.0);
     renderer.push_clip(content_clip);
     let result = (|| {
@@ -807,7 +961,11 @@ pub fn draw_expanded_shell(
             let start = state.hit_regions.len();
             let (w, h) = state.previous_size;
             let old_body = RectF::new(body.x + (body.w - w) * 0.5, body.y, w, h);
-            let old_content = content_rect(old_body).offset(-state.tab_dir * 10.0 * t, 0.0);
+            let old_content = if matches!(old, PanelView::UpdatePrompt) {
+                old_body.offset(0.0, -6.0 * t)
+            } else {
+                content_rect(old_body).offset(-state.tab_dir * 10.0 * t, 0.0)
+            };
             renderer.fade(content, 1.0 - t, || {
                 draw_view(renderer, state, tokens, old_content, old, None)
             })?;
@@ -816,10 +974,14 @@ pub fn draw_expanded_shell(
             state.mic_volume_slider_rect = None;
             state.brightness_slider_rect = None;
             state.frost_slider_rect = None;
+            state.focus_wheel_rect = None;
+            state.focus_hour_wheel_rect = None;
         }
         let start = state.hit_regions.len();
         let offset = 1.0 - t;
-        let incoming = if state.settings_open {
+        let incoming = if state.update_prompt_active {
+            content.offset(0.0, 6.0 * offset)
+        } else if state.settings_open || leaving_prompt {
             content.offset(0.0, 8.0 * offset)
         } else {
             content.offset(state.tab_dir * 12.0 * offset, 0.0)
@@ -848,8 +1010,274 @@ pub fn draw_expanded_shell(
     renderer.pop_clip();
     if result.is_ok() {
         draw_toast_overlay(renderer, state, tokens, body)?;
+        draw_focus_toast_overlay(renderer, state, tokens, body)?;
     }
     result
+}
+
+fn draw_update_prompt(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    let alpha = crate::render::smooth(0.12, 0.9, state.expand_progress);
+    if alpha <= 0.005 {
+        return Ok(());
+    }
+    let t = tokens.with_alpha(alpha);
+    let pad_x = 22.0;
+    let pad_y = 20.0;
+    let x = body.x + pad_x;
+    let w = (body.w - pad_x * 2.0).max(120.0);
+
+    let (title, message) = match &state.update_status {
+        UpdateStatus::Available(candidate) => (
+            if candidate.prerelease {
+                format!("Update available · v{} (pre-release)", candidate.version)
+            } else {
+                format!("Update available · v{}", candidate.version)
+            },
+            "Kaze will download the installer, verify its checksum, close, and reopen.",
+        ),
+        _ => (
+            "Update available".to_string(),
+            "Install the latest release now or come back to it later in Settings.",
+        ),
+    };
+
+    let start = state.hit_regions.len();
+    let res = (|| -> Result<()> {
+        // Icon badge
+        let icon_r = 15.0;
+        let icon_cx = x + icon_r;
+        let icon_cy = body.y + pad_y + icon_r;
+        renderer.draw_glass_card(
+            RectF::new(x, body.y + pad_y, icon_r * 2.0, icon_r * 2.0),
+            icon_r,
+            t.accent_soft_top,
+            t.accent_soft_bottom,
+            t.accent_stroke,
+            t.card_rim_bottom,
+        )?;
+        icons::draw_restart(renderer, icon_cx, icon_cy, t.accent)?;
+
+        // Title & description
+        let tx = x + icon_r * 2.0 + 12.0;
+        let tw = (w - (icon_r * 2.0 + 12.0)).max(60.0);
+        renderer.draw_text(
+            &title,
+            &renderer.font_title,
+            RectF::new(tx, body.y + pad_y - 1.0, tw, 24.0),
+            t.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text_wrapped(
+            message,
+            &renderer.font_body,
+            RectF::new(tx, body.y + pad_y + 24.0, tw, 40.0),
+            t.text_secondary,
+        )?;
+
+        // Action buttons
+        let btn_h = 34.0;
+        let btn_y = body.y + body.h - pad_y - btn_h;
+        let install_w = 104.0;
+        let later_w = 112.0;
+        let install_rect = RectF::new(x + w - install_w, btn_y, install_w, btn_h);
+        let later_rect = RectF::new(install_rect.x - 10.0 - later_w, btn_y, later_w, btn_h);
+
+        state.hit_regions.push(HitRegion {
+            rect: later_rect,
+            action: HitAction::DismissUpdate,
+        });
+        renderer.draw_interactive_card(
+            state,
+            later_rect,
+            8.0,
+            false,
+            HitAction::DismissUpdate,
+            &t,
+        )?;
+        renderer.draw_text(
+            "Install later",
+            &renderer.font_label,
+            later_rect,
+            t.text_primary,
+            TextAlign::Center,
+        )?;
+
+        state.hit_regions.push(HitRegion {
+            rect: install_rect,
+            action: HitAction::ConfirmInstallUpdate,
+        });
+        renderer.draw_interactive_card(
+            state,
+            install_rect,
+            8.0,
+            true,
+            HitAction::ConfirmInstallUpdate,
+            &t,
+        )?;
+        renderer.draw_text(
+            "Install",
+            &renderer.font_label,
+            install_rect,
+            t.text_primary,
+            TextAlign::Center,
+        )?;
+
+        Ok(())
+    })();
+
+    if alpha < 0.6 {
+        state.hit_regions.truncate(start);
+    }
+    res
+}
+
+/// Non-intrusive floating pill shown when a Focus Timer phase transition fires
+/// while the user is already working inside another expanded tab.
+fn draw_focus_toast_overlay(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    let Some(banner) = state.focus_banner else {
+        return Ok(());
+    };
+    if !state.is_focus_banner_active() {
+        return Ok(());
+    }
+    let now = Instant::now();
+    let elapsed = state
+        .focus_banner_started
+        .map(|s| now.saturating_duration_since(s).as_secs_f32())
+        .unwrap_or(0.3);
+    let remaining = state
+        .focus_banner_until
+        .map(|u| u.saturating_duration_since(now).as_secs_f32())
+        .unwrap_or(1.0);
+    let total = state
+        .focus_banner_started
+        .zip(state.focus_banner_until)
+        .map(|(s, u)| u.saturating_duration_since(s).as_secs_f32().max(0.5))
+        .unwrap_or(5.0);
+
+    let in_t = crate::render::smooth(0.0, 0.24, elapsed);
+    let out_t = crate::render::smooth(0.0, 0.28, remaining);
+    let alpha = (in_t * out_t).clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return Ok(());
+    }
+    let pulse = 0.5 + 0.5 * state.focus_banner_phase.sin();
+    let slide = (1.0 - in_t) * 14.0;
+
+    let (semantic, msg) = match banner {
+        crate::state::FocusBannerKind::BreakStarted {
+            elapsed_mins,
+            break_mins,
+            break_num,
+            total_breaks,
+        } => (
+            rgba(251, 191, 36, alpha),
+            format!("{elapsed_mins}m done  ·  Break {break_num}/{total_breaks} ({break_mins}m)"),
+        ),
+        crate::state::FocusBannerKind::BreakEnded {
+            next_part,
+            total_parts,
+            segment_mins,
+        } => (
+            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                a: alpha,
+                ..tokens.accent
+            },
+            format!("Break over  ·  Part {next_part}/{total_parts} ({segment_mins}m)"),
+        ),
+        crate::state::FocusBannerKind::SessionComplete { focus_mins, .. } => (
+            rgba(52, 211, 153, alpha),
+            format!("Focus session complete  ·  {focus_mins}m"),
+        ),
+    };
+
+    let tw = renderer.measure_text_width(&msg, &renderer.font_small);
+    let pill_w = (tw + 66.0).clamp(190.0, (body.w - 40.0).max(200.0));
+    let pill_h = 34.0;
+    let bottom_offset = if state.active_toast().is_some() { 48.0 } else { 12.0 };
+    let pill = RectF::new(
+        body.x + (body.w - pill_w) * 0.5,
+        body.y + body.h - pill_h - bottom_offset + slide,
+        pill_w,
+        pill_h,
+    );
+
+    // Click jumps straight to the Focus Timer subpage without forcing it automatically.
+    state.hit_regions.push(HitRegion {
+        rect: pill,
+        action: HitAction::OpenFocusSubView,
+    });
+
+    let bg_top = if tokens.oled_t > 0.5 {
+        rgba(18, 18, 22, 0.96 * alpha)
+    } else {
+        rgba(20, 24, 34, 0.94 * alpha)
+    };
+    let bg_bot = if tokens.oled_t > 0.5 {
+        rgba(10, 10, 14, 0.98 * alpha)
+    } else {
+        rgba(12, 15, 22, 0.96 * alpha)
+    };
+    let mut rim = semantic;
+    rim.a = alpha * (0.48 + 0.22 * pulse);
+    renderer.draw_glass_card(pill, 17.0, bg_top, bg_bot, rim, rgba(255, 255, 255, 0.08 * alpha))?;
+
+    let dcx = pill.x + 16.0;
+    let dcy = pill.y + pill.h * 0.5;
+    let mut glow_in = semantic;
+    glow_in.a = alpha * (0.35 + 0.22 * pulse);
+    let mut glow_out = semantic;
+    glow_out.a = 0.0;
+    renderer.draw_radial_glow(dcx, dcy, 16.0, 16.0, glow_in, glow_out)?;
+    renderer.draw_rounded_card(
+        RectF::new(dcx - 3.5, dcy - 3.5, 7.0, 7.0),
+        3.5,
+        semantic,
+        None,
+    )?;
+
+    let bt = tokens.with_alpha(alpha);
+    renderer.draw_text(
+        &msg,
+        &renderer.font_small,
+        RectF::new(pill.x + 28.0, pill.y, pill.w - 52.0, pill.h),
+        bt.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    icons::draw_chevron_h(
+        renderer,
+        pill.x + pill.w - 15.0,
+        dcy,
+        true,
+        3.1,
+        bt.text_secondary,
+    )?;
+
+    // Auto-dismiss progress hairline
+    let rem_frac = (remaining / total).clamp(0.0, 1.0);
+    let line_w = (pill.w - 28.0) * rem_frac;
+    if line_w > 2.0 {
+        let mut line_col = semantic;
+        line_col.a = alpha * 0.55;
+        renderer.draw_rounded_card(
+            RectF::new(pill.x + 14.0, pill.y + pill.h - 2.5, line_w, 1.8),
+            0.9,
+            line_col,
+            None,
+        )?;
+    }
+
+    Ok(())
 }
 
 fn draw_toast_overlay(
@@ -921,10 +1349,19 @@ fn draw_view(
     moving_cover: Option<RectF>,
 ) -> Result<()> {
     let tab = match view {
+        PanelView::UpdatePrompt => {
+            return draw_update_prompt(renderer, state, tokens, content);
+        }
         PanelView::Settings(section) => {
             return settings::draw_settings_view(renderer, state, tokens, content, section);
         }
         PanelView::Lyrics(layout) => return lyrics::draw_lyrics_tab(renderer, state, tokens, content, layout, moving_cover),
+        PanelView::ControlsPicker(which) => {
+            return controls::draw_picker_view(renderer, state, tokens, content, which, true);
+        }
+        PanelView::FocusTimer => {
+            return focus::draw_focus_subview(renderer, state, tokens, content, true);
+        }
         PanelView::Tab(tab) => tab,
     };
     match tab {
@@ -1023,11 +1460,18 @@ fn draw_navigation(
             ),
         )?;
     }
-    if state.feedback_store.has_unread_reply() {
+    let settings_badge = if state.feedback_store.has_unread_reply() {
+        Some(tokens.danger)
+    } else if matches!(state.update_status, UpdateStatus::Available(_)) {
+        Some(tokens.text_primary)
+    } else {
+        None
+    };
+    if let Some(badge_color) = settings_badge {
         renderer.draw_rounded_card(
             RectF::new(settings_rect.x + settings_rect.w - 8.5, settings_rect.y + 3.5, 6.0, 6.0),
             3.0,
-            tokens.danger,
+            badge_color,
             None,
         )?;
     }
