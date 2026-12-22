@@ -68,13 +68,17 @@ pub fn draw_shelf_tab(
             rect: drag_all_rect,
             action: HitAction::DragAllShelf,
         });
-        renderer.draw_glass_card(
+        renderer.draw_accent_glass_disc(
             drag_all_rect,
             9.0,
-            lerp_color(tokens.accent_soft_top, tokens.accent, hover),
-            lerp_color(tokens.accent_soft_bottom, tokens.accent, hover),
+            tokens.accent_soft_top,
+            tokens.accent_soft_bottom,
             tokens.accent_stroke,
             tokens.card_rim_bottom,
+            tokens.accent,
+            hover,
+            hover,
+            tokens.oled_t,
         )?;
         let drag_label = if selected_count > 0 {
             format!("Drag ({})", selected_count)
@@ -315,17 +319,25 @@ pub fn draw_shelf_tab(
             )?;
 
             // Top-right selection checkmark circle
-            let check_bg = if is_selected {
-                tokens.accent
+            if is_selected {
+                renderer.draw_accent_glass_disc(
+                    check_rect,
+                    9.0,
+                    tokens.accent,
+                    tokens.accent,
+                    tokens.card_rim_top,
+                    tokens.card_rim_bottom,
+                    tokens.accent,
+                    1.0,
+                    check_t,
+                    tokens.oled_t,
+                )?;
             } else {
-                lerp_color(tokens.surface_sunken, tokens.nav_pill_hover, check_t)
-            };
-            let check_rim = if is_selected {
-                None
-            } else {
-                Some(lerp_color(tokens.surface_sunken_rim, tokens.text_secondary, check_t))
-            };
-            renderer.draw_rounded_card(check_rect, 9.0, check_bg, check_rim)?;
+                let check_bg = lerp_color(tokens.surface_sunken, tokens.nav_pill_hover, check_t);
+                let check_rim =
+                    lerp_color(tokens.surface_sunken_rim, tokens.text_secondary, check_t);
+                renderer.draw_rounded_card(check_rect, 9.0, check_bg, Some(check_rim))?;
+            }
             if is_selected {
                 icons::draw_check(
                     renderer,

@@ -408,9 +408,10 @@ fn draw_connectivity_pod(
         };
 
         let t_on = state.toggle_t(node.circle_action, node.active);
-        if t_on > 0.005 {
+        let glass_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
+        if t_on > 0.005 && glass_glow > 0.01 {
             let mut inner = tokens.accent;
-            inner.a = (0.22 + c_hover * 0.14) * t_on;
+            inner.a = (0.20 + c_hover * 0.14) * t_on * glass_glow;
             let mut outer = tokens.accent;
             outer.a = 0.0;
             renderer.draw_radial_glow(
@@ -431,26 +432,25 @@ fn draw_connectivity_pod(
             circle_sz - inset * 2.0,
         );
         let radius = draw_c.w * 0.5;
-        let active_fill = lerp_color(tokens.accent, tokens.text_primary, c_hover * 0.18);
         let inactive_top = lerp_color(tokens.nav_pill_active_top, tokens.card_hover_top, c_hover);
         let inactive_bot = lerp_color(
             tokens.nav_pill_active_bottom,
             tokens.card_hover_bottom,
             c_hover,
         );
-        let rim_top = lerp_color(
-            lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35),
-            tokens.card_rim_top,
-            t_on,
-        );
-        let rim_bot = lerp_color(tokens.card_rim_bottom, tokens.card_rim_top, t_on * 0.35);
-        renderer.draw_glass_card(
+        let inactive_rim_top = lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35);
+        let inactive_rim_bot = tokens.card_rim_bottom;
+        renderer.draw_accent_glass_disc(
             draw_c,
             radius,
-            lerp_color(inactive_top, active_fill, t_on),
-            lerp_color(inactive_bot, active_fill, t_on),
-            rim_top,
-            rim_bot,
+            inactive_top,
+            inactive_bot,
+            inactive_rim_top,
+            inactive_rim_bot,
+            tokens.accent,
+            t_on,
+            c_hover,
+            tokens.oled_t,
         )?;
 
         let icon_color = lerp_color(tokens.text_primary, tokens.accent_text_on, t_on);
@@ -529,9 +529,25 @@ fn draw_vertical_ios_slider(
     renderer.draw_rounded_card(pill, 18.0, bg, Some(rim))?;
 
     let clamped = if enabled { ratio.clamp(0.0, 1.0) } else { 0.0 };
-    if enabled && clamped > 0.005 {
-        let fill_top = lerp_color(tokens.accent, tokens.text_primary, 0.10 + boost * 0.08);
-        renderer.fill_vertical_pill_liquid(pill, 18.0, clamped, fill_top, tokens.accent)?;
+    if enabled && clamped > 0.004 {
+        let fluid = match action {
+            HitAction::VolumeSlider => state.volume_fluid,
+            HitAction::BrightnessSlider => state.brightness_fluid,
+            HitAction::MicVolumeSlider => state.mic_volume_fluid,
+            _ => crate::state::FluidSliderState::new(clamped),
+        };
+        renderer.fill_vertical_pill_liquid_fluid(
+            pill,
+            18.0,
+            clamped,
+            fluid.wave.value,
+            fluid.tilt.value,
+            fluid.speed,
+            fluid.shimmer_phase,
+            tokens.oled_t,
+            tokens.accent,
+            boost,
+        )?;
     }
 
     // Re-draw crisp outer rim on top of clipped liquid fill
@@ -547,11 +563,11 @@ fn draw_vertical_ios_slider(
         Some(rim),
     )?;
 
-    // Top percentage badge
-    let pct_color = if enabled && clamped >= 0.85 {
-        tokens.accent_text_on
-    } else if enabled {
-        tokens.text_primary
+    // Top percentage badge (smooth crossfade when the fluid crest crosses the label)
+    let pct_color = if enabled {
+        let t = ((clamped - 0.81) / 0.08).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        lerp_color(tokens.text_primary, tokens.accent_text_on, s)
     } else {
         tokens.text_muted
     };
@@ -563,13 +579,13 @@ fn draw_vertical_ios_slider(
         TextAlign::Center,
     )?;
 
-    // Bottom icon (auto-contrasts when liquid fill covers the bottom of the pill)
+    // Bottom icon (smoothly auto-contrasts as liquid covers the bottom of the pill)
     let icon_color = if !enabled {
         tokens.text_muted
-    } else if clamped >= 0.16 {
-        tokens.accent_text_on
     } else {
-        tokens.text_primary
+        let t = ((clamped - 0.12) / 0.08).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        lerp_color(tokens.text_primary, tokens.accent_text_on, s)
     };
     let icx = pill.x + pill.w * 0.5;
     let icy = pill.y + pill.h - 24.0;
@@ -610,18 +626,23 @@ fn draw_display_squircle(
     }
 
     let t_on = state.toggle_t(action, active);
+    let hover = if interactive {
+        state.hover_t(action)
+    } else {
+        0.0
+    };
     let badge = RectF::new(card.x + (card.w - 38.0) * 0.5, card.y + 15.0, 38.0, 38.0);
-    let mut badge_rim = tokens.card_rim_top;
-    badge_rim.a *= 1.0 - t_on;
-    renderer.draw_rounded_card(
+    renderer.draw_accent_glass_disc(
         badge,
         19.0,
-        lerp_color(tokens.nav_pill_hover, tokens.accent, t_on),
-        if badge_rim.a > 0.01 {
-            Some(badge_rim)
-        } else {
-            None
-        },
+        tokens.nav_pill_hover,
+        tokens.nav_pill_hover,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+        tokens.accent,
+        t_on,
+        hover,
+        tokens.oled_t,
     )?;
 
     let icon_color = lerp_color(tokens.text_primary, tokens.accent_text_on, t_on);
@@ -744,11 +765,30 @@ fn draw_now_playing_square(
         for i in 0..5 {
             let level = state.wave_bars[i];
             let bh = (2.5 + level * 10.5).clamp(2.5, 13.0);
-            renderer.draw_rounded_card(
-                RectF::new(bars_x + i as f32 * 4.2, cy - bh * 0.5, 2.2, bh),
-                1.1,
+            let bar_rect = RectF::new(bars_x + i as f32 * 4.2, cy - bh * 0.5, 2.2, bh);
+            let bar_top = lerp_color(
                 tokens.accent,
-                None,
+                tokens.text_primary,
+                0.22 * (1.0 - tokens.oled_t),
+            );
+            let bar_bot = tokens.accent;
+            renderer.draw_glass_card(
+                bar_rect,
+                1.1,
+                bar_top,
+                bar_bot,
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
             )?;
         }
     }
@@ -835,7 +875,7 @@ fn draw_now_playing_square(
     let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
     let mut track_col = tokens.text_primary;
     track_col.a *= 0.18;
-    renderer.draw_seekable_progress_bar(
+    renderer.draw_seekable_progress_bar_glass(
         state,
         tokens,
         tl_track,
@@ -976,19 +1016,22 @@ fn draw_now_playing_square(
     } else {
         0.0
     };
-    let mut g_in = tokens.accent;
-    g_in.a = 0.24 + play_hover * 0.30;
-    let mut g_out = tokens.accent;
-    g_out.a = 0.0;
-    let glow_r = 34.0 + play_hover * 8.0;
-    renderer.draw_radial_glow(
-        play_rect.x + play_rect.w * 0.5,
-        play_rect.y + play_rect.h * 0.5,
-        glow_r,
-        glow_r,
-        g_in,
-        g_out,
-    )?;
+    let play_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
+    if play_glow > 0.01 {
+        let mut g_in = tokens.accent;
+        g_in.a = (0.24 + play_hover * 0.30) * play_glow;
+        let mut g_out = tokens.accent;
+        g_out.a = 0.0;
+        let glow_r = 34.0 + play_hover * 8.0;
+        renderer.draw_radial_glow(
+            play_rect.x + play_rect.w * 0.5,
+            play_rect.y + play_rect.h * 0.5,
+            glow_r,
+            glow_r,
+            g_in,
+            g_out,
+        )?;
+    }
 
     let p_inset = play_press * 1.6;
     let play_draw = RectF::new(
@@ -997,18 +1040,17 @@ fn draw_now_playing_square(
         play_rect.w - p_inset * 2.0,
         play_rect.h - p_inset * 2.0,
     );
-    let hover_rim = if play_hover > 0.01 {
-        let mut r = tokens.card_catchlight;
-        r.a *= play_hover * 0.9;
-        Some(r)
-    } else {
-        None
-    };
-    renderer.draw_rounded_card(
+    renderer.draw_accent_glass_disc(
         play_draw,
         play_draw.w * 0.5,
-        lerp_color(tokens.accent, tokens.text_primary, play_hover * 0.16),
-        hover_rim,
+        tokens.accent,
+        tokens.accent,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+        tokens.accent,
+        1.0,
+        play_hover,
+        tokens.oled_t,
     )?;
     if state.live.media.playing {
         icons::draw_pause(

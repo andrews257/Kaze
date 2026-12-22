@@ -593,8 +593,9 @@ fn draw_today_main(
         rect: start_rect,
         action: HitAction::ToggleFocusTimer,
     });
+    let glow_scale = 1.0 - tokens.oled_t * 0.55;
     let mut g_in = tokens.accent;
-    g_in.a = 0.14 + start_hover * 0.28;
+    g_in.a = (0.14 + start_hover * 0.28) * glow_scale;
     let mut g_out = tokens.accent;
     g_out.a = 0.0;
     renderer.draw_radial_glow(
@@ -605,18 +606,17 @@ fn draw_today_main(
         g_in,
         g_out,
     )?;
-    let hover_rim = if start_hover > 0.01 {
-        let mut r = tokens.card_catchlight;
-        r.a *= start_hover * 0.9;
-        Some(r)
-    } else {
-        None
-    };
-    renderer.draw_rounded_card(
+    renderer.draw_accent_glass_disc(
         start_draw,
         9.0,
-        lerp_color(tokens.accent, tokens.text_primary, start_hover * 0.12),
-        hover_rim,
+        tokens.accent,
+        tokens.accent,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+        tokens.accent,
+        1.0,
+        start_hover,
+        tokens.oled_t,
     )?;
     renderer.draw_text(
         if state.focus_running {
@@ -824,7 +824,18 @@ fn draw_today_main(
         // Checkbox
         let cb = RectF::new(row.x + 10.0, row.y + 9.0, 16.0, 16.0);
         if *done {
-            renderer.draw_rounded_card(cb, 5.0, tokens.accent, None)?;
+            renderer.draw_accent_glass_disc(
+                cb,
+                5.0,
+                tokens.accent,
+                tokens.accent,
+                tokens.card_rim_top,
+                tokens.card_rim_bottom,
+                tokens.accent,
+                1.0,
+                row_hover * 0.5,
+                tokens.oled_t,
+            )?;
             unsafe {
                 let b = renderer.solid_brush(tokens.accent_text_on)?;
                 renderer.rt.DrawLine(

@@ -136,6 +136,93 @@ impl Spring {
     }
 }
 
+/// Spring-driven liquid slider state: weighted fill level plus a velocity-coupled
+/// meniscus wave so drags, scroll steps, and hardware keys feel like dense liquid.
+#[derive(Debug, Clone, Copy)]
+pub struct FluidSliderState {
+    pub level: Spring,
+    /// Symmetric crest/trough deflection (`-1.0..=1.0`, positive = center crests up).
+    pub wave: Spring,
+    /// Subtle horizontal slosh tilt (`-1.0..=1.0`) for organic asymmetry during quick flicks.
+    pub tilt: Spring,
+    /// Current fill speed (`units/sec`) used to drive subtle internal specular shimmer.
+    pub speed: f32,
+    /// Phase (`0..2π`) advancing only while the slider is moving.
+    pub shimmer_phase: f32,
+    /// Last frame's level velocity for impulse injection.
+    prev_vel: f32,
+}
+
+impl FluidSliderState {
+    pub const fn new(initial: f32) -> Self {
+        Self {
+            level: Spring::new(initial),
+            wave: Spring::new(0.0),
+            tilt: Spring::new(0.0),
+            speed: 0.0,
+            shimmer_phase: 0.0,
+            prev_vel: 0.0,
+        }
+    }
+
+    pub fn is_moving(&self, target: f32) -> bool {
+        self.level.is_moving(target, 0.0012)
+            || self.wave.is_moving(0.0, 0.004)
+            || self.tilt.is_moving(0.0, 0.004)
+            || self.speed > 0.02
+    }
+
+    /// Advances the fluid slider physics. Returns `true` while any component is still moving.
+    pub fn step(&mut self, target: f32, dt: f32, dragging: bool, oled_t: f32) -> bool {
+        let dt_c = dt.clamp(0.0, 0.05);
+        if dt_c <= 0.0 {
+            return self.is_moving(target);
+        }
+
+        // Slightly stiffer while actively dragging so pointer tracking stays snappy.
+        let (lvl_k, lvl_d) = if dragging {
+            (720.0, 44.0)
+        } else {
+            (400.0, 32.0)
+        };
+        let mut moving = self.level.step(target, dt_c, lvl_k, lvl_d, 0.0012);
+
+        // Compute acceleration/velocity impulse into the meniscus wave.
+        let vel = self.level.velocity;
+        let dv = vel - self.prev_vel;
+        self.prev_vel = vel;
+
+        // Dragging up (vel > 0) crests the center upward; stopping adds a subtle reverse ripple.
+        let impulse = (vel * 0.68 + dv * 0.14).clamp(-5.2, 5.2);
+        self.wave.velocity += impulse * 22.0 * dt_c;
+        self.tilt.velocity += (dv * 0.22).clamp(-3.8, 3.8) * 16.0 * dt_c;
+        self.wave.value = self.wave.value.clamp(-1.45, 1.45);
+        self.tilt.value = self.tilt.value.clamp(-1.0, 1.0);
+
+        // Keep OLED crisp and responsive, just slightly tighter than Liquid Glass.
+        let oled = oled_t.clamp(0.0, 1.0);
+        let wave_k = 175.0 + oled * 18.0;
+        let wave_d = 9.2 + oled * 1.4;
+        let tilt_k = 135.0 + oled * 15.0;
+        let tilt_d = 8.4 + oled * 1.0;
+
+        moving |= self.wave.step(0.0, dt_c, wave_k, wave_d, 0.004);
+        moving |= self.tilt.step(0.0, dt_c, tilt_k, tilt_d, 0.004);
+
+        let target_speed = vel.abs().clamp(0.0, 4.0);
+        self.speed += (target_speed - self.speed) * (1.0 - (-12.0 * dt_c).exp());
+        if self.speed < 0.015 {
+            self.speed = 0.0;
+        } else {
+            moving = true;
+            self.shimmer_phase =
+                (self.shimmer_phase + dt_c * (2.6 + self.speed * 1.4)) % std::f32::consts::TAU;
+        }
+
+        moving
+    }
+}
+
 pub fn action_key(action: HitAction) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     action.hash(&mut hasher);
@@ -932,6 +1019,9 @@ pub struct AppState {
     pub active_monitor_device: String,
     pub brightness_monitor_override: Option<String>,
     pub mic_volume_anim: f32,
+    pub volume_fluid: FluidSliderState,
+    pub brightness_fluid: FluidSliderState,
+    pub mic_volume_fluid: FluidSliderState,
     pub cpu_anim: f32,
     pub gpu_anim: f32,
     pub ram_anim: f32,
@@ -957,6 +1047,7 @@ pub struct AppState {
 
     // Section 5: Clipboard state
     pub clip_filter: ClipboardFilter,
+    pub clip_filter_pill: StretchyPill,
     pub clip_search: String,
     pub clip_search_active: bool,
     pub clip_scroll_target: f32,
@@ -1210,6 +1301,9 @@ impl AppState {
             active_monitor_device: String::new(),
             brightness_monitor_override: None,
             mic_volume_anim: 0.8,
+            volume_fluid: FluidSliderState::new(0.5),
+            brightness_fluid: FluidSliderState::new(0.5),
+            mic_volume_fluid: FluidSliderState::new(0.8),
             cpu_anim: 0.0,
             gpu_anim: 0.0,
             ram_anim: 0.0,
@@ -1226,6 +1320,7 @@ impl AppState {
             stats_sort: StatsSort::Ram,
             stats_sort_pill: StretchyPill::new(1.0, 2.0),
             clip_filter: ClipboardFilter::All,
+            clip_filter_pill: StretchyPill::new(0.0, 1.0),
             clip_search: String::new(),
             clip_search_active: false,
             clip_scroll_target: 0.0,
@@ -2363,9 +2458,19 @@ impl AppState {
             self.live.audio.mic_volume.clamp(0.0, 1.0)
         };
         let sliders_moving = controls_visible
-            && ((self.volume_anim - vol_target).abs() > 0.002
-                || (self.brightness_anim - bri_target).abs() > 0.002
-                || (self.mic_volume_anim - mic_target).abs() > 0.002);
+            && (self.volume_fluid.is_moving(vol_target)
+                || self.brightness_fluid.is_moving(bri_target)
+                || self.mic_volume_fluid.is_moving(mic_target));
+        let clip_visible =
+            self.expanded && !self.settings_open && self.active_tab == TabId::Clipboard;
+        let clip_target = ClipboardFilter::ALL
+            .iter()
+            .position(|&f| f == self.clip_filter)
+            .unwrap_or(0) as f32;
+        let clip_moving = clip_visible
+            && self
+                .clip_filter_pill
+                .is_moving(clip_target, clip_target + 1.0, SETTINGS_SELECTION_EPSILON);
         let stats_visible =
             self.expanded && !self.settings_open && self.active_tab == TabId::Stats;
         let sort_target = if self.stats_sort == StatsSort::Cpu {
@@ -2442,6 +2547,7 @@ impl AppState {
             || toggle_moving
             || frost_moving
             || sliders_moving
+            || clip_moving
             || stats_moving
             || hover_moving
             || self.press_anim.is_some()
@@ -3123,7 +3229,10 @@ impl AppState {
             self.frost_anim += frost_diff * (1.0 - (-18.0 * dt).exp());
             any_moved = true;
         }
-        let k_slider = 1.0 - (-18.0 * dt).exp();
+        let vol_dragging = self.active_drag == Some(ActiveDrag::Volume);
+        let bri_dragging = self.active_drag == Some(ActiveDrag::Brightness);
+        let mic_dragging = self.active_drag == Some(ActiveDrag::MicVolume);
+        let oled_t = self.appearance_oled_anim;
         let vol_target = if self.live.audio.muted {
             0.0
         } else {
@@ -3140,24 +3249,33 @@ impl AppState {
         } else {
             self.live.audio.mic_volume.clamp(0.0, 1.0)
         };
-        for (anim, target) in [
-            (&mut self.volume_anim, vol_target),
-            (&mut self.brightness_anim, bri_target),
-            (&mut self.mic_volume_anim, mic_target),
-        ] {
-            let diff = target - *anim;
-            if diff.abs() <= 0.002 {
-                *anim = target;
-            } else {
-                *anim += diff * k_slider;
-                any_moved = true;
-            }
-        }
+        any_moved |= self.volume_fluid.step(vol_target, dt, vol_dragging, oled_t);
+        any_moved |= self.brightness_fluid.step(bri_target, dt, bri_dragging, oled_t);
+        any_moved |= self.mic_volume_fluid.step(mic_target, dt, mic_dragging, oled_t);
+        self.volume_anim = self.volume_fluid.level.value.clamp(0.0, 1.0);
+        self.brightness_anim = self.brightness_fluid.level.value.clamp(0.0, 1.0);
+        self.mic_volume_anim = self.mic_volume_fluid.level.value.clamp(0.0, 1.0);
         let sort_target = if self.stats_sort == StatsSort::Cpu {
             0.0
         } else {
             1.0
         };
+        let clip_visible =
+            self.expanded && !self.settings_open && self.active_tab == TabId::Clipboard;
+        let clip_target = ClipboardFilter::ALL
+            .iter()
+            .position(|&f| f == self.clip_filter)
+            .unwrap_or(0) as f32;
+        if clip_visible {
+            any_moved |= self.clip_filter_pill.step(
+                clip_target,
+                clip_target + 1.0,
+                dt,
+                SETTINGS_SELECTION_EPSILON,
+            );
+        } else {
+            self.clip_filter_pill.set(clip_target, clip_target + 1.0);
+        }
         if self.expanded && !self.settings_open && self.active_tab == TabId::Stats {
             any_moved |= self
                 .stats_sort_pill

@@ -249,11 +249,20 @@ fn draw_filter_dock(
     let count = ClipboardFilter::ALL.len() as f32;
     let seg_w = (dock_rect.w - pad * 2.0 - seg_gap * (count - 1.0)) / count;
     let seg_h = dock_rect.h - pad * 2.0;
-    let mut sx = dock_rect.x + pad;
+    let stride = seg_w + seg_gap;
 
+    // Stretchy sliding selection pill across All / Text / Links / Images.
+    let p_start = state.clip_filter_pill.start.value;
+    let p_end = state.clip_filter_pill.end.value;
+    let pill_x = dock_rect.x + pad + p_start * stride;
+    let pill_w = ((p_end - p_start) * stride - seg_gap).max(seg_w * 0.4);
+    let pill_rect = RectF::new(pill_x, dock_rect.y + pad, pill_w, seg_h);
+    renderer.draw_selection_pill(pill_rect, tokens)?;
+
+    let mut sx = dock_rect.x + pad;
     for filter in ClipboardFilter::ALL {
         let seg_rect = RectF::new(sx, dock_rect.y + pad, seg_w, seg_h);
-        sx += seg_w + seg_gap;
+        sx += stride;
 
         let action = HitAction::SetClipFilter(filter);
         let active = state.clip_filter == filter;
@@ -263,21 +272,7 @@ fn draw_filter_dock(
             action,
         });
 
-        if active {
-            let ft = lerp_color(tokens.nav_pill_active_top, rgba(255, 255, 255, 0.11), tokens.oled_t);
-            let fb = lerp_color(tokens.nav_pill_active_bottom, rgba(255, 255, 255, 0.11), tokens.oled_t);
-            let rt = lerp_color(tokens.card_rim_top, rgba(255, 255, 255, 0.17), tokens.oled_t);
-            let rb = lerp_color(tokens.card_rim_bottom, rgba(255, 255, 255, 0.17), tokens.oled_t);
-            renderer.draw_glass_card(seg_rect, 8.0, ft, fb, rt, rb)?;
-            let ind_w = 16.0;
-            let ind_rect = RectF::new(
-                seg_rect.x + (seg_rect.w - ind_w) * 0.5,
-                seg_rect.y + seg_rect.h - 2.2,
-                ind_w,
-                2.0,
-            );
-            renderer.draw_rounded_card(ind_rect, 1.0, tokens.accent, None)?;
-        } else if hover > 0.01 {
+        if !active && hover > 0.01 {
             let mut hc = tokens.nav_pill_hover;
             hc.a *= hover;
             renderer.draw_rounded_card(seg_rect, 8.0, hc, None)?;
@@ -441,11 +436,17 @@ fn draw_disabled_prompt(
             rect: en_rect,
             action: HitAction::EnableClipboardFromPrompt,
         });
-        renderer.draw_rounded_card(
+        renderer.draw_accent_glass_disc(
             en_rect,
             10.0,
-            lerp_color(tokens.accent, tokens.text_primary, en_hover * 0.2),
-            None,
+            tokens.accent,
+            tokens.accent,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+            tokens.accent,
+            1.0,
+            en_hover,
+            tokens.oled_t,
         )?;
         renderer.draw_text(
             "Enable Clipboard History",
@@ -499,11 +500,17 @@ fn draw_disabled_prompt(
             rect: en_rect,
             action: HitAction::EnableClipboardFromPrompt,
         });
-        renderer.draw_rounded_card(
+        renderer.draw_accent_glass_disc(
             en_rect,
             10.0,
-            lerp_color(tokens.accent, tokens.text_primary, en_hover * 0.2),
-            None,
+            tokens.accent,
+            tokens.accent,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+            tokens.accent,
+            1.0,
+            en_hover,
+            tokens.oled_t,
         )?;
         renderer.draw_text(
             "Enable Clipboard History",

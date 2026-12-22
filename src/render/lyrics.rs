@@ -1009,7 +1009,7 @@ fn draw_split_controls_pane(
         let mut fill_col = tokens.text_primary;
         fill_col.a = 0.90 * view_alpha;
         let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
-        renderer.draw_seekable_progress_bar(
+        renderer.draw_seekable_progress_bar_glass(
             state,
             tokens,
             RectF::new(bar_x, bar_y - 0.25, bar_w, 3.5),

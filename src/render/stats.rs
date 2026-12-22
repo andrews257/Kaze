@@ -157,7 +157,7 @@ fn draw_gauge_card(
     if pct.is_some() {
         renderer.with_clip(card, || {
             let mut inner = ring_color;
-            inner.a = 0.16;
+            inner.a = 0.16 * (1.0 - tokens.oled_t * 0.45);
             let mut outer = ring_color;
             outer.a = 0.0;
             renderer.draw_radial_glow(ring_cx, ring_cy, 44.0, 44.0, inner, outer)
@@ -172,6 +172,7 @@ fn draw_gauge_card(
         if pct.is_some() { val / 100.0 } else { 0.0 },
         tokens.surface_sunken_rim,
         ring_color,
+        tokens.oled_t,
     )?;
 
     let center_label = match pct {
@@ -217,6 +218,7 @@ fn draw_gauge_card(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_ring_gauge(
     renderer: &GlassRenderer,
     cx: f32,
@@ -225,6 +227,7 @@ fn draw_ring_gauge(
     ratio: f32,
     track_color: D2D1_COLOR_F,
     fill_color: D2D1_COLOR_F,
+    oled_t: f32,
 ) -> Result<()> {
     unsafe {
         let track_brush = renderer.solid_brush(track_color)?;
@@ -244,7 +247,25 @@ fn draw_ring_gauge(
             return Ok(());
         }
 
-        let fill_brush = renderer.solid_brush(fill_color)?;
+        let glass = (1.0 - oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let top_col = lerp_color(
+            fill_color,
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            0.22 * glass + 0.10 * (1.0 - glass),
+        );
+        let bot_col = D2D1_COLOR_F {
+            r: (fill_color.r * (0.60 + 0.08 * glass)).clamp(0.0, 1.0),
+            g: (fill_color.g * (0.60 + 0.08 * glass)).clamp(0.0, 1.0),
+            b: (fill_color.b * (0.60 + 0.08 * glass)).clamp(0.0, 1.0),
+            a: fill_color.a,
+        };
+        let fill_brush =
+            renderer.vertical_gradient_brush(cy - radius, cy + radius, top_col, bot_col)?;
         if r >= 0.995 {
             renderer.rt.DrawEllipse(
                 &D2D1_ELLIPSE {
@@ -609,11 +630,18 @@ fn draw_speed_test_card(
     renderer.draw_sunken_field(bar_track, 2.0, tokens)?;
     if sp.progress > 0.01 {
         let fill_w = (bar_track.w * sp.progress.clamp(0.0, 1.0)).max(6.0);
-        renderer.draw_rounded_card(
-            RectF::new(bar_track.x, bar_track.y, fill_w, bar_track.h),
+        let fill_rect = RectF::new(bar_track.x, bar_track.y, fill_w, bar_track.h);
+        renderer.draw_accent_glass_disc(
+            fill_rect,
             2.0,
             tokens.accent,
-            None,
+            tokens.accent,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+            tokens.accent,
+            1.0,
+            0.0,
+            tokens.oled_t,
         )?;
     }
 

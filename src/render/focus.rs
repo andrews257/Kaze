@@ -915,7 +915,18 @@ pub fn draw_segmented_focus_bar(
             } else {
                 tokens.accent
             };
-            renderer.draw_rounded_card(fill_rect, radius, fill_color, None)?;
+            renderer.draw_accent_glass_disc(
+                fill_rect,
+                radius,
+                fill_color,
+                fill_color,
+                tokens.card_rim_top,
+                tokens.card_rim_bottom,
+                fill_color,
+                1.0,
+                0.0,
+                tokens.oled_t,
+            )?;
 
             // Smooth glowing leading tip on the actively filling focus segment (like the music bar)
             let is_active_seg = state.focus_running

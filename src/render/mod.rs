@@ -21,8 +21,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_PARAMETERS, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Brush,
@@ -184,6 +185,7 @@ pub struct GlassRenderer {
     love_rose_brush: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
     noise_brush: Option<ID2D1BitmapBrush>,
+    frost_noise_brush: Option<ID2D1BitmapBrush>,
     last_composition_policy: (u32, u32),
     last_rgn_state: Option<(i32, i32, i32, i32)>,
     content_left_px: f32,
@@ -232,6 +234,7 @@ unsafe fn create_rt_resources(
     ID2D1SolidColorBrush,
     ID2D1SolidColorBrush,
     Option<ID2D1BitmapBrush>,
+    Option<ID2D1BitmapBrush>,
 )> {
     let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -279,7 +282,15 @@ unsafe fn create_rt_resources(
         };
         rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
     });
-    Ok((rt, cached_solid, love_rose_brush, noise_brush))
+    let frost_noise_brush = create_frost_grain_bitmap(&rt).and_then(|grain| {
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_WRAP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        };
+        rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
+    });
+    Ok((rt, cached_solid, love_rose_brush, noise_brush, frost_noise_brush))
 }
 
 impl GlassRenderer {
@@ -291,7 +302,7 @@ impl GlassRenderer {
             )?;
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            let (rt, cached_solid, love_rose_brush, noise_brush) =
+            let (rt, cached_solid, love_rose_brush, noise_brush, frost_noise_brush) =
                 create_rt_resources(&d2d_factory, hwnd, initial_w, initial_h)?;
             let round_stroke = d2d_factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES {
@@ -523,6 +534,7 @@ impl GlassRenderer {
                 love_rose_brush,
                 round_stroke,
                 noise_brush,
+                frost_noise_brush,
                 last_composition_policy: (u32::MAX, 0),
                 last_rgn_state: None,
                 content_left_px: 0.0,
@@ -580,13 +592,14 @@ impl GlassRenderer {
     pub fn recreate_target(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<()> {
         let w = width.max(4);
         let h = height.max(4);
-        let (rt, cached_solid, love_rose_brush, noise_brush) =
+        let (rt, cached_solid, love_rose_brush, noise_brush, frost_noise_brush) =
             unsafe { create_rt_resources(&self.d2d_factory, hwnd, w, h)? };
 
         self.rt = rt;
         self.cached_solid = cached_solid;
         self.love_rose_brush = love_rose_brush;
         self.noise_brush = noise_brush;
+        self.frost_noise_brush = frost_noise_brush;
 
         self.previous_art = None;
         self.cached_art_bmp = None;
@@ -1438,6 +1451,7 @@ impl GlassRenderer {
     }
 
     /// Fills the bottom `ratio` (`0.0..=1.0`) of a rounded pill cleanly clipped to its corners.
+    #[allow(dead_code)]
     pub fn fill_vertical_pill_liquid(
         &self,
         rect: RectF,
@@ -1464,6 +1478,432 @@ impl GlassRenderer {
             self.rt.FillGeometry(&geom, &brush, None);
         }
         self.pop_clip();
+        Ok(())
+    }
+
+    /// Approximate linearized luminance helper for accent-aware highlight scaling.
+    #[inline]
+    fn accent_luminance(c: D2D1_COLOR_F) -> f32 {
+        let lin = |v: f32| {
+            let x = v.clamp(0.0, 1.0);
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    #[inline]
+    fn shade_color(c: D2D1_COLOR_F, mul: f32, a: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: (c.r * mul).clamp(0.0, 1.0),
+            g: (c.g * mul).clamp(0.0, 1.0),
+            b: (c.b * mul).clamp(0.0, 1.0),
+            a: a.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Renders a vertical liquid pill fill with spring-driven meniscus wave,
+    /// luminance-aware backlit depth gradient, subtle motion shimmer, and OLED Black tuning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_vertical_pill_liquid_fluid(
+        &self,
+        rect: RectF,
+        radius: f32,
+        ratio: f32,
+        wave: f32,
+        tilt: f32,
+        speed: f32,
+        shimmer_phase: f32,
+        oled_t: f32,
+        accent: D2D1_COLOR_F,
+        boost: f32,
+    ) -> Result<()> {
+        let r = ratio.clamp(0.0, 1.0);
+        if r <= 0.004 {
+            return Ok(());
+        }
+
+        let glass = (1.0 - oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let lum = Self::accent_luminance(accent);
+        // Keep bright accents expressive while still protecting dark-ink readability.
+        let bright_damp = (1.0 - (lum - 0.32).max(0.0) * 0.80).clamp(0.48, 1.0);
+        let dark_lift = (0.28 - lum).max(0.0) * 0.55;
+
+        let base_y = rect.y + rect.h - (rect.h * r).max(2.0);
+        // Smoothly taper wave amplitude to 0 at 0% and 100% so caps never look broken.
+        let env = (r * std::f32::consts::PI).sin().max(0.0).powf(0.55);
+        let crest = (wave * 7.2 * env).clamp(-8.0, 8.0);
+        let slope = (tilt * 4.2 * env).clamp(-4.8, 4.8);
+
+        let x0 = rect.x - 1.0;
+        let x1 = rect.x + rect.w + 1.0;
+        let bottom_y = rect.y + rect.h + 2.0;
+
+        let left_y = base_y + slope;
+        let right_y = base_y - slope;
+        // Control points bend the center toward `base_y - crest` (positive wave = crest up).
+        let c1x = rect.x + rect.w * 0.33;
+        let c2x = rect.x + rect.w * 0.67;
+        let c1y = base_y - crest * 1.35 + slope * 0.35;
+        let c2y = base_y - crest * 1.35 - slope * 0.35;
+
+        let white = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let top_lift = ((0.24 + boost * 0.08) * bright_damp + dark_lift) * (0.58 + 0.42 * glass);
+        let fill_top_alpha = if glass > 0.001 {
+            0.96 - glass * 0.16 + boost * 0.04 * glass
+        } else {
+            0.98
+        };
+        let fill_bot_alpha = if glass > 0.001 {
+            0.98 - glass * 0.06
+        } else {
+            0.99
+        };
+        let mut fill_top = lerp_color(accent, white, top_lift);
+        fill_top.a = fill_top_alpha.clamp(0.0, 1.0);
+        let fill_mid = Self::shade_color(
+            accent,
+            0.88 + glass * 0.06,
+            (fill_top_alpha + fill_bot_alpha) * 0.5,
+        );
+        let fill_bot = Self::shade_color(accent, 0.56 + (1.0 - glass) * 0.04, fill_bot_alpha);
+
+        // Clip cleanly to the rounded pill silhouette using a geometry mask layer.
+        let pill_geom = self.cached_rounded_rect_geometry(rect, radius)?;
+        let mut layer_params = D2D1_LAYER_PARAMETERS {
+            contentBounds: to_d2d_rect(rect),
+            geometricMask: std::mem::ManuallyDrop::new(Some(pill_geom.into())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows::Foundation::Numerics::Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: 0.0,
+                M32: 0.0,
+            },
+            opacity: 1.0,
+            ..Default::default()
+        };
+
+        unsafe {
+            self.rt.PushLayer(&layer_params, None);
+        }
+        let result = (|| -> Result<()> {
+            let fill_geom = unsafe { self.d2d_factory.CreatePathGeometry()? };
+            let sink = unsafe { fill_geom.Open()? };
+            unsafe {
+                sink.BeginFigure(D2D_POINT_2F { x: x0, y: left_y }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: c1x, y: c1y },
+                    point2: D2D_POINT_2F { x: c2x, y: c2y },
+                    point3: D2D_POINT_2F { x: x1, y: right_y },
+                });
+                sink.AddLine(D2D_POINT_2F { x: x1, y: bottom_y });
+                sink.AddLine(D2D_POINT_2F { x: x0, y: bottom_y });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+            }
+
+            // Build a transient 3-stop gradient brush directly so animated waves never churn the cache.
+            let grad_top = (base_y - 6.0).min(left_y).min(right_y);
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: fill_top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.42,
+                    color: fill_mid,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: fill_bot,
+                },
+            ];
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F {
+                    x: rect.x + rect.w * 0.5,
+                    y: grad_top,
+                },
+                endPoint: D2D_POINT_2F {
+                    x: rect.x + rect.w * 0.5,
+                    y: rect.y + rect.h,
+                },
+            };
+            let brush = unsafe {
+                let col = self
+                    .rt
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP)?;
+                self.rt.CreateLinearGradientBrush(&props, None, &col)?
+            };
+
+            unsafe {
+                self.rt.FillGeometry(&fill_geom, &brush, None);
+            }
+
+            // Subtle frosted grain texture inside the liquid column (Liquid Glass only).
+            if glass > 0.04 {
+                if let Some(ref fbrush) = self.frost_noise_brush {
+                    unsafe {
+                        fbrush.SetOpacity(0.18 * glass);
+                        self.rt.FillGeometry(&fill_geom, fbrush, None);
+                    }
+                }
+            }
+
+            // Subtle internal vertical glass sheen on the left third (Liquid Glass only).
+            if glass > 0.04 {
+                let sheen_a = (0.16 + boost * 0.06) * bright_damp * glass;
+                let sheen_col = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: sheen_a,
+                };
+                let sheen_zero = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.0,
+                };
+                let s_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: sheen_zero,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.25,
+                        color: sheen_col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.65,
+                        color: sheen_zero,
+                    },
+                ];
+                let s_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F {
+                        x: rect.x,
+                        y: rect.y + rect.h * 0.5,
+                    },
+                    endPoint: D2D_POINT_2F {
+                        x: rect.x + rect.w,
+                        y: rect.y + rect.h * 0.5,
+                    },
+                };
+                if let Ok(s_brush) = unsafe {
+                    self.rt
+                        .CreateGradientStopCollection(
+                            &s_stops,
+                            D2D1_GAMMA_1_0,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )
+                        .and_then(|c| self.rt.CreateLinearGradientBrush(&s_props, None, &c))
+                } {
+                    unsafe {
+                        self.rt.FillGeometry(&fill_geom, &s_brush, None);
+                    }
+                }
+            }
+
+            // Motion-tied caustic shimmer band that drifts only while moving.
+            let motion = (speed / 2.2).clamp(0.0, 1.0);
+            if motion > 0.02 {
+                let sh_alpha = (0.05 + 0.10 * glass) * motion * bright_damp;
+                let sh_y = base_y + (rect.y + rect.h - base_y) * (0.28 + 0.22 * shimmer_phase.sin());
+                let sh_h = (rect.h * 0.24).clamp(16.0, 44.0);
+                let zero = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.0,
+                };
+                let peak = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: sh_alpha,
+                };
+                let sh_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: zero,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.5,
+                        color: peak,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: zero,
+                    },
+                ];
+                let sh_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F {
+                        x: rect.x + rect.w * 0.5,
+                        y: sh_y - sh_h,
+                    },
+                    endPoint: D2D_POINT_2F {
+                        x: rect.x + rect.w * 0.5,
+                        y: sh_y + sh_h,
+                    },
+                };
+                if let Ok(sh_brush) = unsafe {
+                    self.rt
+                        .CreateGradientStopCollection(
+                            &sh_stops,
+                            D2D1_GAMMA_1_0,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )
+                        .and_then(|c| self.rt.CreateLinearGradientBrush(&sh_props, None, &c))
+                } {
+                    unsafe {
+                        self.rt.FillGeometry(&fill_geom, &sh_brush, None);
+                    }
+                }
+            }
+
+            // Crisp luminous meniscus hairline tracing the top Bezier curve.
+            if r > 0.025 && r < 0.985 {
+                let meniscus_geom = unsafe { self.d2d_factory.CreatePathGeometry()? };
+                let msink = unsafe { meniscus_geom.Open()? };
+                unsafe {
+                    msink.BeginFigure(D2D_POINT_2F { x: x0, y: left_y }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    msink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F { x: c1x, y: c1y },
+                        point2: D2D_POINT_2F { x: c2x, y: c2y },
+                        point3: D2D_POINT_2F { x: x1, y: right_y },
+                    });
+                    msink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    msink.Close()?;
+                }
+                let oled_line = lerp_color(accent, white, 0.44 * bright_damp);
+                let glass_line = lerp_color(accent, white, 0.78 * bright_damp);
+                let mut m_col = lerp_color(glass_line, oled_line, 1.0 - glass);
+                m_col.a = (0.48 + 0.24 * glass + boost * 0.14) * bright_damp;
+                let stroke_w = 1.25 + 0.55 * glass + motion * 0.25;
+                unsafe {
+                    self.cached_solid.SetColor(&m_col);
+                    self.rt.DrawGeometry(
+                        &meniscus_geom,
+                        &self.cached_solid,
+                        stroke_w,
+                        Some(&self.round_stroke),
+                    );
+                }
+            }
+
+            Ok(())
+        })();
+
+        unsafe {
+            self.rt.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
+        }
+        result
+    }
+
+    /// Draws an active accent button/badge with frosted backlit glass in Liquid Glass mode
+    /// and a backlit satin gradient with a subtle accent-tinted top rim in OLED Black mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_accent_glass_disc(
+        &self,
+        rect: RectF,
+        radius: f32,
+        inactive_top: D2D1_COLOR_F,
+        inactive_bot: D2D1_COLOR_F,
+        inactive_rim_top: D2D1_COLOR_F,
+        inactive_rim_bot: D2D1_COLOR_F,
+        accent: D2D1_COLOR_F,
+        t_on: f32,
+        hover: f32,
+        oled_t: f32,
+    ) -> Result<()> {
+        let on = t_on.clamp(0.0, 1.0);
+        let glass = (1.0 - oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let lum = Self::accent_luminance(accent);
+        let bright_damp = (1.0 - (lum - 0.32).max(0.0) * 0.80).clamp(0.48, 1.0);
+        let dark_lift = (0.28 - lum).max(0.0) * 0.50;
+
+        let white = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let top_mix = ((0.24 + hover * 0.12) * bright_damp + dark_lift) * (0.55 + 0.45 * glass);
+        let mut active_top = lerp_color(accent, white, top_mix);
+        active_top.a = (0.98 - glass * 0.12).clamp(0.0, 1.0);
+        let active_bot = Self::shade_color(
+            accent,
+            0.54 + (1.0 - glass) * 0.04 + hover * 0.06,
+            (0.99 - glass * 0.06).clamp(0.0, 1.0),
+        );
+
+        let fill_top = lerp_color(inactive_top, active_top, on);
+        let fill_bot = lerp_color(inactive_bot, active_bot, on);
+
+        // Liquid Glass gets a crisp top-lit white rim; OLED Black gets a quiet accent-tinted top rim.
+        let glass_rim_top = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: (0.44 + hover * 0.16) * bright_damp,
+        };
+        let oled_rim_top = lerp_color(accent, white, 0.42 * bright_damp);
+        let mut active_rim_top = lerp_color(oled_rim_top, glass_rim_top, glass);
+        active_rim_top.a = (0.36 * (1.0 - glass) + (0.44 + hover * 0.16) * glass) * bright_damp;
+
+        let active_rim_bot = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.08 * glass * bright_damp,
+        };
+        let rim_top = lerp_color(inactive_rim_top, active_rim_top, on);
+        let rim_bot = lerp_color(inactive_rim_bot, active_rim_bot, on);
+
+        self.draw_glass_card(rect, radius, fill_top, fill_bot, rim_top, rim_bot)?;
+
+        // Subtle frosted grain + upper-left lens sheen inside active glass discs (below icons/text).
+        if on > 0.02 && glass > 0.04 {
+            let geom = self.cached_rounded_rect_geometry(rect, radius)?;
+            if let Some(ref fbrush) = self.frost_noise_brush {
+                unsafe {
+                    fbrush.SetOpacity(0.18 * on * glass);
+                    self.rt.FillGeometry(&geom, fbrush, None);
+                }
+            }
+            let sheen_inner = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: (0.16 + hover * 0.06) * on * glass * bright_damp,
+            };
+            let sheen_outer = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.0,
+            };
+            let cx = rect.x + rect.w * 0.36;
+            let cy = rect.y + rect.h * 0.24;
+            let rx = rect.w * 0.62;
+            let ry = rect.h * 0.52;
+            if let Ok(rad) = self.radial_gradient_brush(cx, cy, rx, ry, sheen_inner, sheen_outer) {
+                unsafe {
+                    self.rt.FillGeometry(&geom, &rad, None);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1504,7 +1944,7 @@ impl GlassRenderer {
         self.draw_glass_card(r, (radius - inset * 0.5).max(2.0), ft, fb, rt, rb)
     }
 
-    fn draw_selection_pill(&self, rect: RectF, tokens: &ThemeTokens) -> Result<()> {
+    pub fn draw_selection_pill(&self, rect: RectF, tokens: &ThemeTokens) -> Result<()> {
         self.draw_selection_pill_with_indicator(rect, tokens, SelectionIndicator::Bottom)
     }
 
@@ -1514,14 +1954,58 @@ impl GlassRenderer {
         tokens: &ThemeTokens,
         indicator: SelectionIndicator,
     ) -> Result<()> {
-        self.draw_glass_card(
-            rect,
-            8.0,
-            tokens.nav_pill_active_top,
-            tokens.nav_pill_active_bottom,
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )?;
+        let glass = (1.0 - tokens.oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let oled = 1.0 - glass;
+        let lum = Self::accent_luminance(tokens.accent);
+        let bright_damp = (1.0 - (lum - 0.32).max(0.0) * 0.78).clamp(0.50, 1.0);
+        let white = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+
+        // Liquid Glass: translucent smoked pill + top-lit rim + whisper frost grain.
+        // OLED Black: crisp elevated matte pill with a subtle accent-tinted inner hairline.
+        let oled_top = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.095,
+        };
+        let oled_bot = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.045,
+        };
+        let mut oled_rim_top = lerp_color(tokens.accent, white, 0.35 * bright_damp);
+        oled_rim_top.a = 0.24 * bright_damp;
+        let oled_rim_bot = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.04,
+        };
+
+        let fill_top = lerp_color(tokens.nav_pill_active_top, oled_top, oled);
+        let fill_bot = lerp_color(tokens.nav_pill_active_bottom, oled_bot, oled);
+        let rim_top = lerp_color(tokens.card_rim_top, oled_rim_top, oled);
+        let rim_bot = lerp_color(tokens.card_rim_bottom, oled_rim_bot, oled);
+
+        self.draw_glass_card(rect, 8.0, fill_top, fill_bot, rim_top, rim_bot)?;
+
+        if glass > 0.04 {
+            if let Some(ref fbrush) = self.frost_noise_brush {
+                if let Ok(geom) = self.cached_rounded_rect_geometry(rect, 8.0) {
+                    unsafe {
+                        fbrush.SetOpacity(0.12 * glass);
+                        self.rt.FillGeometry(&geom, fbrush, None);
+                    }
+                }
+            }
+        }
+
         let bar = match indicator {
             SelectionIndicator::Bottom => {
                 let width = (rect.w * 0.38).clamp(12.0, 22.0);
@@ -1542,6 +2026,116 @@ impl GlassRenderer {
                 )
             }
         };
+
+        // Soft glow anchored right on the indicator bar (stronger in Liquid Glass, tighter in OLED).
+        let mut g_in = tokens.accent;
+        g_in.a = 0.34 * glass + 0.22 * oled;
+        let mut g_out = tokens.accent;
+        g_out.a = 0.0;
+        let (rx, ry) = match indicator {
+            SelectionIndicator::Bottom => (bar.w * 0.72, 6.5),
+            SelectionIndicator::Right => (6.5, bar.h * 0.72),
+        };
+        let _ = self.draw_radial_glow(
+            bar.x + bar.w * 0.5,
+            bar.y + bar.h * 0.5,
+            rx,
+            ry,
+            g_in,
+            g_out,
+        );
+
+        // Luminous gradient bar: lifted highlight in the center, richer accent toward the edges.
+        let edge_col = Self::shade_color(tokens.accent, 0.72 + oled * 0.08, 0.92 + oled * 0.06);
+        let center_col = lerp_color(
+            tokens.accent,
+            white,
+            (0.30 * glass + 0.22 * oled) * bright_damp,
+        );
+        match indicator {
+            SelectionIndicator::Bottom => {
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: edge_col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.5,
+                        color: center_col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: edge_col,
+                    },
+                ];
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F {
+                        x: bar.x,
+                        y: bar.y + bar.h * 0.5,
+                    },
+                    endPoint: D2D_POINT_2F {
+                        x: bar.x + bar.w,
+                        y: bar.y + bar.h * 0.5,
+                    },
+                };
+                if let Ok(brush) = unsafe {
+                    self.rt
+                        .CreateGradientStopCollection(&stops, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP)
+                        .and_then(|c| self.rt.CreateLinearGradientBrush(&props, None, &c))
+                } {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(bar),
+                        radiusX: 0.9,
+                        radiusY: 0.9,
+                    };
+                    unsafe {
+                        self.rt.FillRoundedRectangle(&rr, &brush);
+                    }
+                    return Ok(());
+                }
+            }
+            SelectionIndicator::Right => {
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: edge_col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.5,
+                        color: center_col,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: edge_col,
+                    },
+                ];
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F {
+                        x: bar.x + bar.w * 0.5,
+                        y: bar.y,
+                    },
+                    endPoint: D2D_POINT_2F {
+                        x: bar.x + bar.w * 0.5,
+                        y: bar.y + bar.h,
+                    },
+                };
+                if let Ok(brush) = unsafe {
+                    self.rt
+                        .CreateGradientStopCollection(&stops, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP)
+                        .and_then(|c| self.rt.CreateLinearGradientBrush(&props, None, &c))
+                } {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(bar),
+                        radiusX: 0.9,
+                        radiusY: 0.9,
+                    };
+                    unsafe {
+                        self.rt.FillRoundedRectangle(&rr, &brush);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         self.draw_rounded_card(bar, 0.9, tokens.accent, None)
     }
 
@@ -2263,6 +2857,103 @@ impl GlassRenderer {
             thumb_alpha,
             scrub_t,
             max_glow_ry,
+            false,
+            tokens.oled_t,
+        )?;
+        if is_dragging {
+            let total = pos.max(0.0).floor() as u64;
+            let label = format!("{}:{:02}", total / 60, total % 60);
+            let pill_w = 40.0;
+            let pill_h = 18.0;
+            let head_x = (rect.x + rect.w * ratio.clamp(0.0, 1.0)).clamp(rect.x, rect.x + rect.w);
+            let pill_x = (head_x - pill_w * 0.5)
+                .clamp(rect.x, (rect.x + rect.w - pill_w).max(rect.x));
+            let pill_y = cy - pill_h - 10.0;
+            let bg = D2D1_COLOR_F {
+                r: 0.04 + (1.0 - tokens.oled_t) * 0.03,
+                g: 0.04 + (1.0 - tokens.oled_t) * 0.04,
+                b: 0.05 + (1.0 - tokens.oled_t) * 0.06,
+                a: 0.94,
+            };
+            let mut border = tokens.text_primary;
+            border.a = 0.18;
+            self.draw_rounded_card(
+                RectF::new(pill_x, pill_y, pill_w, pill_h),
+                pill_h * 0.5,
+                bg,
+                Some(border),
+            )?;
+            self.draw_text(
+                &label,
+                &self.font_micro,
+                RectF::new(pill_x, pill_y, pill_w, pill_h),
+                tokens.text_primary,
+                TextAlign::Center,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Glass/OLED-tuned seekable progress bar used in Controls and Stacked Lyrics.
+    /// Split Lyrics continues to call `draw_seekable_progress_bar` untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_seekable_progress_bar_glass(
+        &self,
+        state: &mut AppState,
+        tokens: &ThemeTokens,
+        rect: RectF,
+        ratio: f32,
+        pos: f64,
+        max_amp: f32,
+        fill_color: D2D1_COLOR_F,
+        track_color: D2D1_COLOR_F,
+        thumb_color: D2D1_COLOR_F,
+        show_thumb: bool,
+        hit_pad_y: f32,
+        max_glow_ry: f32,
+    ) -> Result<()> {
+        let can_seek = state.can_seek_media();
+        let is_dragging =
+            state.active_drag == Some(crate::state::ActiveDrag::MediaSeek) && can_seek;
+        if can_seek {
+            let hit_rect = RectF::new(
+                rect.x,
+                rect.y - hit_pad_y,
+                rect.w,
+                rect.h + hit_pad_y * 2.0,
+            );
+            state.hit_regions.push(crate::state::HitRegion {
+                rect: hit_rect,
+                action: HitAction::MediaSeekBar,
+            });
+            state.media_seek_rect = Some(rect);
+        }
+        let scrub_t = if is_dragging {
+            1.0
+        } else if can_seek {
+            state.hover_t(HitAction::MediaSeekBar).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cy = rect.y + rect.h * 0.5;
+        let dyn_h = rect.h + scrub_t * 1.1;
+        let dyn_rect = RectF::new(rect.x, cy - dyn_h * 0.5, rect.w, dyn_h);
+        let eff_amp = max_amp * (1.0 - scrub_t * 0.65);
+        let thumb_alpha = if show_thumb { 1.0 } else { scrub_t };
+        self.draw_wavy_progress_bar_inner(
+            dyn_rect,
+            ratio,
+            state.wave_bars,
+            state.beat_kick,
+            eff_amp,
+            fill_color,
+            track_color,
+            thumb_color,
+            thumb_alpha,
+            scrub_t,
+            max_glow_ry,
+            true,
+            tokens.oled_t,
         )?;
         if is_dragging {
             let total = pos.max(0.0).floor() as u64;
@@ -2312,6 +3003,8 @@ impl GlassRenderer {
         thumb_alpha: f32,
         scrub_t: f32,
         max_glow_ry: f32,
+        styled_glass: bool,
+        oled_t: f32,
     ) -> Result<()> {
         let cy = rect.y + rect.h * 0.5;
         let track_h = rect.h.max(2.5);
@@ -2357,13 +3050,61 @@ impl GlassRenderer {
         };
         let active_w = (wave_end - rect.x).max(0.0);
         if active_w > 1.0 {
+            let glass = (1.0 - oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let lum = Self::accent_luminance(fill_color);
+            let bright_damp = (1.0 - (lum - 0.32).max(0.0) * 0.78).clamp(0.50, 1.0);
+            let white = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            };
+            let fill_brush_start = Self::shade_color(fill_color, 0.74 + (1.0 - glass) * 0.04, fill_color.a);
+            let fill_brush_end = lerp_color(fill_color, white, (0.24 * glass + 0.14 * (1.0 - glass)) * bright_damp);
+
             if active_w <= 12.0 || peak_amp <= 0.14 {
-                self.draw_rounded_card(
-                    RectF::new(rect.x, cy - r, active_w.max(track_h), track_h),
-                    r,
-                    fill_color,
-                    None,
-                )?;
+                let seg = RectF::new(rect.x, cy - r, active_w.max(track_h), track_h);
+                if styled_glass {
+                    let stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: fill_brush_start,
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: fill_brush_end,
+                        },
+                    ];
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: seg.x, y: cy },
+                        endPoint: D2D_POINT_2F {
+                            x: seg.x + seg.w,
+                            y: cy,
+                        },
+                    };
+                    if let Ok(brush) = unsafe {
+                        self.rt
+                            .CreateGradientStopCollection(
+                                &stops,
+                                D2D1_GAMMA_1_0,
+                                D2D1_EXTEND_MODE_CLAMP,
+                            )
+                            .and_then(|c| self.rt.CreateLinearGradientBrush(&props, None, &c))
+                    } {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(seg),
+                            radiusX: r,
+                            radiusY: r,
+                        };
+                        unsafe {
+                            self.rt.FillRoundedRectangle(&rr, &brush);
+                        }
+                    } else {
+                        self.draw_rounded_card(seg, r, fill_color, None)?;
+                    }
+                } else {
+                    self.draw_rounded_card(seg, r, fill_color, None)?;
+                }
             } else {
                 unsafe {
                     let geom = self.d2d_factory.CreatePathGeometry()?;
@@ -2401,9 +3142,53 @@ impl GlassRenderer {
                     }
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     sink.Close()?;
-                    let brush = self.solid_brush(fill_color)?;
-                    self.rt
-                        .DrawGeometry(&geom, &brush, track_h, Some(&self.round_stroke));
+                    if styled_glass {
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: fill_brush_start,
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: fill_brush_end,
+                            },
+                        ];
+                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F { x: rect.x, y: cy },
+                            endPoint: D2D_POINT_2F {
+                                x: wave_end,
+                                y: cy,
+                            },
+                        };
+                        if let Ok(brush) = self
+                            .rt
+                            .CreateGradientStopCollection(
+                                &stops,
+                                D2D1_GAMMA_1_0,
+                                D2D1_EXTEND_MODE_CLAMP,
+                            )
+                            .and_then(|c| self.rt.CreateLinearGradientBrush(&props, None, &c))
+                        {
+                            self.rt.DrawGeometry(
+                                &geom,
+                                &brush,
+                                track_h,
+                                Some(&self.round_stroke),
+                            );
+                        } else {
+                            let brush = self.solid_brush(fill_color)?;
+                            self.rt.DrawGeometry(
+                                &geom,
+                                &brush,
+                                track_h,
+                                Some(&self.round_stroke),
+                            );
+                        }
+                    } else {
+                        let brush = self.solid_brush(fill_color)?;
+                        self.rt
+                            .DrawGeometry(&geom, &brush, track_h, Some(&self.round_stroke));
+                    }
                 }
             }
         }
@@ -2419,14 +3204,41 @@ impl GlassRenderer {
                 let gr_y = (gr * 0.85).min(max_glow_ry);
                 self.draw_radial_glow(head_x, cy, gr, gr_y, g_in, g_out)?;
             }
-            let mut tc = thumb_color;
-            tc.a *= ta;
-            self.draw_rounded_card(
-                RectF::new(head_x - thumb_w * 0.5, cy - thumb_h * 0.5, thumb_w, thumb_h),
-                thumb_w * 0.5,
-                tc,
-                None,
-            )?;
+            let thumb_rect =
+                RectF::new(head_x - thumb_w * 0.5, cy - thumb_h * 0.5, thumb_w, thumb_h);
+            if styled_glass {
+                let glass = (1.0 - oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let mut t_top = lerp_color(
+                    thumb_color,
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    0.28 * glass,
+                );
+                t_top.a *= ta;
+                let mut t_bot = Self::shade_color(thumb_color, 0.82, thumb_color.a);
+                t_bot.a *= ta;
+                let rim_top = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (0.42 * glass + 0.16 * (1.0 - glass)) * ta,
+                };
+                let rim_bot = D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.08 * glass * ta,
+                };
+                self.draw_glass_card(thumb_rect, thumb_w * 0.5, t_top, t_bot, rim_top, rim_bot)?;
+            } else {
+                let mut tc = thumb_color;
+                tc.a *= ta;
+                self.draw_rounded_card(thumb_rect, thumb_w * 0.5, tc, None)?;
+            }
         }
         Ok(())
     }
@@ -2853,6 +3665,48 @@ unsafe fn create_text_format(
         }
     }
     Ok(fmt)
+}
+
+unsafe fn create_frost_grain_bitmap(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+    const SIZE: u32 = 64;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut seed: u32 = 0x51F7_A3C1;
+    for chunk in pixels.chunks_exact_mut(4) {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = ((seed >> 24) & 0xFF) as u8;
+        // Balanced delicate frosted micro-grain (subtle light & dark speckles, alpha 0..=26/255).
+        if n > 148 {
+            let alpha = ((n - 148) / 4).min(24);
+            chunk[0] = alpha; // B (premultiplied white)
+            chunk[1] = alpha; // G
+            chunk[2] = alpha; // R
+            chunk[3] = alpha; // A
+        } else if n < 88 {
+            let alpha = ((88 - n) / 4).min(18);
+            chunk[0] = 0; // B (premultiplied black)
+            chunk[1] = 0; // G
+            chunk[2] = 0; // R
+            chunk[3] = alpha; // A
+        }
+    }
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    rt.CreateBitmap(
+        D2D_SIZE_U {
+            width: SIZE,
+            height: SIZE,
+        },
+        Some(pixels.as_ptr() as *const _),
+        SIZE * 4,
+        &props,
+    )
+    .ok()
 }
 
 unsafe fn create_glass_grain_bitmap(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
