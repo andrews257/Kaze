@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **v0.3.0 is out.** Bug reports and feedback are very welcome.
+> **v0.3.1 is out.** Bug reports and feedback are very welcome.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -47,7 +47,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 ## Highlights
 
 - **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
-- **Tiny.** The release executable is small and the installer is about 2.5 MB. Only a handful of crates (`serde`, `serde_json`, `semver`, `windows`, `windows-core`) are used.
+- **Tiny.** The release executable is small and the installer is about 2.6 MB. Only a handful of crates (`serde`, `serde_json`, `semver`, `windows`, `windows-core`) are used.
 - **Light on memory.** RAM use stayed under 80 MB in testing on the author's laptop.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
 - **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or pure OLED Black.
@@ -106,7 +106,7 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 
 ### Updating
 
-Kaze checks GitHub Releases for new versions on startup and every 12 hours. You can also check manually in **Settings**. When a newer version is found (pre-releases included), Settings shows **Install** and **Later** buttons. Nothing is installed without your click.
+Kaze checks GitHub Releases for stable versions on startup and every 12 hours (toggleable in **Settings → Updates**). Manual checks also include pre-releases. When an update is available, a badge appears on the Kaze logo in the expanded header and on **Updates** in Settings. The next time you expand the notch (waiting until you collapse if it is already open), Kaze shows a compact update card with **Install** and **Install later** buttons. Clicking **Install later** dismisses the badge until the next restart; clicking **Install** downloads and verifies the installer before closing Kaze to apply it. Nothing is installed without your click.
 
 ---
 
@@ -152,7 +152,7 @@ Kaze checks GitHub Releases for new versions on startup and every 12 hours. You 
 ### Today
 
 - Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind, with city search autocomplete, a reload sync animation, a last-updated timestamp, and an Open-Meteo attribution toggle. Refreshes every 30 minutes.
-- Focus timer with 5, 15, 25 and 45 minute presets.
+- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, progress indicators, break alerts, and an optional completion sound.
 - To-dos saved locally.
 
 ### Stats
@@ -324,7 +324,7 @@ The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
 - Brightness control depends on your display hardware.
 - Wi-Fi networks using enterprise (802.1X), WEP or unknown security can't be joined inside Kaze.
-- Pre-releases are included when automatic update checks are enabled.
+- Pre-releases are included only when you check for updates manually.
 
 ---
 
