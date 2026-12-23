@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDESKWALLPAPER,
@@ -35,15 +36,18 @@ pub struct WallpaperItem {
 pub struct WallpaperCatalog {
     pub items: Vec<WallpaperItem>,
     pub custom_folder: Option<String>,
+    hidden_paths: HashSet<String>,
     next_id: u64,
 }
 
 impl WallpaperCatalog {
     pub fn new() -> Self {
         let custom_folder = load_custom_folder();
+        let hidden_paths = load_hidden_paths();
         Self {
             items: Vec::new(),
             custom_folder,
+            hidden_paths,
             next_id: 1,
         }
     }
@@ -74,8 +78,9 @@ impl WallpaperCatalog {
         let mut seen: HashSet<String> = HashSet::new();
 
         if let Some(ref cur) = current {
-            if Path::new(cur).exists() {
-                seen.insert(cur.to_ascii_lowercase());
+            let cur_key = cur.to_ascii_lowercase();
+            if Path::new(cur).exists() && !self.hidden_paths.contains(&cur_key) {
+                seen.insert(cur_key);
                 found.push(cur.clone());
             }
         }
@@ -85,7 +90,7 @@ impl WallpaperCatalog {
                 break;
             }
             if dir.exists() {
-                walk_images(&dir, 0, &mut found, &mut seen);
+                walk_images(&dir, 0, &mut found, &mut seen, &self.hidden_paths);
             }
         }
 
@@ -153,7 +158,7 @@ impl WallpaperCatalog {
                 continue;
             }
             item.thumb_tried = true;
-            if let Some((thumb, ow, oh)) = decode_wallpaper_thumb(&item.path, 192, 108) {
+            if let Some((thumb, ow, oh)) = decode_wallpaper_thumb(&item.path, 384) {
                 item.thumb = Some(thumb);
                 item.orig_w = ow;
                 item.orig_h = oh;
@@ -195,6 +200,140 @@ impl WallpaperCatalog {
         self.custom_folder = Some(folder);
         self.scan();
     }
+
+    pub fn target_add_folder(&self) -> Option<PathBuf> {
+        if let Some(ref cf) = self.custom_folder {
+            let p = PathBuf::from(cf);
+            let _ = fs::create_dir_all(&p);
+            return Some(p);
+        }
+        let up = std::env::var_os("USERPROFILE")?;
+        let p = PathBuf::from(up).join("Pictures").join("Wallpapers");
+        let _ = fs::create_dir_all(&p);
+        Some(p)
+    }
+
+    /// Copies supported wallpaper files into the wallpaper folder.
+    /// Returns `(added_count, unsupported_count)`.
+    pub fn add_paths(&mut self, paths: Vec<String>) -> (usize, usize) {
+        let Some(target_dir) = self.target_add_folder() else {
+            return (0, paths.len());
+        };
+        let target_dir_lower = target_dir.to_string_lossy().to_ascii_lowercase();
+        let mut added = 0usize;
+        let mut unsupported = 0usize;
+
+        for raw in paths {
+            let src = PathBuf::from(&raw);
+            if !src.is_file() || !is_supported_wallpaper(&raw) {
+                unsupported += 1;
+                continue;
+            }
+            // If the file is already inside the target folder, just unhide & keep it.
+            let already_in_dir = src
+                .parent()
+                .map(|p| p.to_string_lossy().to_ascii_lowercase() == target_dir_lower)
+                .unwrap_or(false);
+            if already_in_dir {
+                self.hidden_paths.remove(&raw.to_ascii_lowercase());
+                save_hidden_paths(&self.hidden_paths);
+                added += 1;
+                continue;
+            }
+            let Some(file_name) = src.file_name() else {
+                unsupported += 1;
+                continue;
+            };
+            let mut dst = target_dir.join(file_name);
+            if dst.exists() {
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("wallpaper");
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png");
+                let mut n = 2u32;
+                while dst.exists() && n < 1000 {
+                    dst = target_dir.join(format!("{} ({}).{}", stem, n, ext));
+                    n += 1;
+                }
+            }
+            if fs::copy(&src, &dst).is_ok() {
+                self.hidden_paths.remove(&dst.to_string_lossy().to_ascii_lowercase());
+                save_hidden_paths(&self.hidden_paths);
+                added += 1;
+            } else {
+                unsupported += 1;
+            }
+        }
+
+        if added > 0 {
+            self.scan();
+        }
+        (added, unsupported)
+    }
+
+    /// Removes the selected wallpapers from Kaze's list without deleting files from disk.
+    pub fn remove_from_list(&mut self, ids: &[u64]) -> usize {
+        let mut removed = 0usize;
+        for id in ids {
+            if let Some(item) = self.items.iter().find(|w| w.id == *id) {
+                if self.hidden_paths.insert(item.path.to_ascii_lowercase()) {
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            save_hidden_paths(&self.hidden_paths);
+            self.scan();
+        }
+        removed
+    }
+}
+
+pub fn is_supported_wallpaper(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "bmp" | "webp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub fn pick_wallpaper_files_dialog() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(dlg): Result<IFileOpenDialog, _> =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        if let Ok(opts) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT);
+        }
+        let _ = dlg.SetTitle(w!("Select Wallpapers (JPG, PNG, BMP, WEBP)"));
+        if dlg.Show(None).is_err() {
+            return out;
+        }
+        let Ok(results) = dlg.GetResults() else {
+            return out;
+        };
+        let count = results.GetCount().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(item) = results.GetItemAt(i) {
+                if let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(s) = pwstr.to_string() {
+                        out.push(s);
+                    }
+                    CoTaskMemFree(Some(pwstr.0.cast()));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn read_current_wallpaper() -> Option<String> {
@@ -240,7 +379,7 @@ pub fn current_wallpaper_fingerprint(path: &str) -> String {
 
 /// Decodes the given wallpaper image into a `DecodedThumb` (32bpp PBGRA) for accent extraction.
 pub fn decode_active_wallpaper_thumb(path: &str) -> Option<DecodedThumb> {
-    decode_wallpaper_thumb(path, 192, 108).map(|(thumb, _, _)| thumb)
+    decode_wallpaper_thumb(path, 192).map(|(thumb, _, _)| thumb)
 }
 
 pub fn pick_folder_dialog() -> Option<String> {
@@ -286,7 +425,42 @@ fn save_custom_folder(folder: &str) {
     let _ = fs::write(p, folder);
 }
 
-fn walk_images(dir: &Path, depth: u8, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn hidden_config_path() -> Option<PathBuf> {
+    crate::config::app_data_dir().map(|dir| dir.join("hidden_wallpapers.txt"))
+}
+
+fn load_hidden_paths() -> HashSet<String> {
+    let Some(p) = hidden_config_path() else {
+        return HashSet::new();
+    };
+    let Ok(raw) = fs::read_to_string(p) else {
+        return HashSet::new();
+    };
+    raw.lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn save_hidden_paths(hidden: &HashSet<String>) {
+    let Some(p) = hidden_config_path() else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut lines: Vec<&str> = hidden.iter().map(|s| s.as_str()).collect();
+    lines.sort_unstable();
+    let _ = fs::write(p, lines.join("\n"));
+}
+
+fn walk_images(
+    dir: &Path,
+    depth: u8,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    hidden: &HashSet<String>,
+) {
     if depth > 2 || out.len() >= MAX_WALLPAPERS {
         return;
     }
@@ -299,7 +473,7 @@ fn walk_images(dir: &Path, depth: u8, out: &mut Vec<String>, seen: &mut HashSet<
         }
         let path = entry.path();
         if path.is_dir() {
-            walk_images(&path, depth + 1, out, seen);
+            walk_images(&path, depth + 1, out, seen, hidden);
             continue;
         }
         let is_img = path
@@ -317,13 +491,13 @@ fn walk_images(dir: &Path, depth: u8, out: &mut Vec<String>, seen: &mut HashSet<
         }
         let pstr = path.to_string_lossy().to_string();
         let key = pstr.to_ascii_lowercase();
-        if seen.insert(key) {
+        if !hidden.contains(&key) && seen.insert(key) {
             out.push(pstr);
         }
     }
 }
 
-fn decode_wallpaper_thumb(path: &str, tw: u32, th: u32) -> Option<(DecodedThumb, u32, u32)> {
+fn decode_wallpaper_thumb(path: &str, max_edge: u32) -> Option<(DecodedThumb, u32, u32)> {
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let factory: IWICImagingFactory =
@@ -343,6 +517,11 @@ fn decode_wallpaper_thumb(path: &str, tw: u32, th: u32) -> Option<(DecodedThumb,
         if ow == 0 || oh == 0 {
             return None;
         }
+
+        // Preserve natural aspect ratio so thumbnails are never pre-squeezed by WIC.
+        let scale = (max_edge as f32 / ow.max(oh) as f32).min(1.0);
+        let tw = ((ow as f32 * scale).round() as u32).max(1);
+        let th = ((oh as f32 * scale).round() as u32).max(1);
 
         let scaler = factory.CreateBitmapScaler().ok()?;
         scaler

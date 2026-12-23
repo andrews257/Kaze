@@ -632,6 +632,10 @@ pub enum HitAction {
     RefreshWallpapers,
     PickWallpaperFolder,
     ScrollWallpapers(i32),
+    ToggleWallpaperAddMode,
+    PickWallpaperFiles,
+    ToggleWallpaperDeleteMode,
+    DeleteSelectedWallpapers,
 
     // Section 9: Shelf (Dropshelf)
     ToggleSelectShelfItem(u64),
@@ -1127,11 +1131,22 @@ pub struct AppState {
     pub apps_scroll_anim: f32,
     pub apps_max_scroll: f32,
 
-    // Section 8: Wallpaper carousel
+    // Section 8: Wallpaper carousel (slot units: integer = centered card index)
     pub wp_selected_id: Option<u64>,
     pub wp_scroll_target: f32,
     pub wp_scroll_anim: f32,
+    pub wp_scroll_vel: f32,
     pub wp_max_scroll: f32,
+    pub wp_snap_at: Option<Instant>,
+    pub wp_carousel_init: bool,
+    pub wp_glow_t: f32,
+    pub wp_add_mode: bool,
+    pub wp_add_drag_hover: bool,
+    pub wp_add_anim: f32,
+    pub wp_delete_mode: bool,
+    pub wp_del_mode_anim: f32,
+    pub wp_selected_for_delete: HashSet<u64>,
+    pub wp_del_border_anim: HashMap<u64, f32>,
 
     // Section 9: Shelf (Dropshelf)
     pub shelf_drag_hover: bool,
@@ -1417,7 +1432,18 @@ impl AppState {
             wp_selected_id: None,
             wp_scroll_target: 0.0,
             wp_scroll_anim: 0.0,
+            wp_scroll_vel: 0.0,
             wp_max_scroll: 0.0,
+            wp_snap_at: None,
+            wp_carousel_init: false,
+            wp_glow_t: 0.0,
+            wp_add_mode: false,
+            wp_add_drag_hover: false,
+            wp_add_anim: 0.0,
+            wp_delete_mode: false,
+            wp_del_mode_anim: 0.0,
+            wp_selected_for_delete: HashSet::new(),
+            wp_del_border_anim: HashMap::new(),
             shelf_drag_hover: false,
             shelf_selected: HashSet::new(),
             shelf_scroll_target: 0.0,
@@ -2394,6 +2420,158 @@ impl AppState {
         self.last_tick = Instant::now();
     }
 
+    /// True when the Wallpaper 3D wheel loops endlessly (`5` or more wallpapers).
+    pub fn wallpaper_is_endless(&self) -> bool {
+        self.live.wallpapers.len() >= 5
+    }
+
+    /// Keeps wallpaper carousel bounds consistent when the list length changes.
+    pub fn sync_wallpaper_bounds(&mut self) {
+        let len = self.live.wallpapers.len();
+        if len <= 1 {
+            self.wp_max_scroll = 0.0;
+            self.wp_scroll_target = 0.0;
+            self.wp_scroll_anim = 0.0;
+            self.wp_scroll_vel = 0.0;
+            self.wp_snap_at = None;
+            return;
+        }
+        let max = (len - 1) as f32;
+        self.wp_max_scroll = max;
+        if len < 5 {
+            self.wp_scroll_target = self.wp_scroll_target.clamp(0.0, max);
+            self.wp_scroll_anim = self.wp_scroll_anim.clamp(0.0, max);
+            self.wp_snap_at = None;
+        }
+    }
+
+    /// Scrolls the wallpaper wheel by `delta_slots`. When `snap_later` is true
+    /// (smooth trackpad/continuous scroll), the wheel gently settles onto the
+    /// nearest card after scrolling stops.
+    pub fn scroll_wallpaper_by(&mut self, delta_slots: f32, discrete_step: bool) {
+        let len = self.live.wallpapers.len();
+        if len <= 1 {
+            return;
+        }
+        let endless = len >= 5;
+        let max = (len - 1) as f32;
+        let mut next = if discrete_step {
+            self.wp_scroll_target.round() + delta_slots
+        } else {
+            self.wp_scroll_target + delta_slots
+        };
+        if !endless {
+            next = next.clamp(0.0, max);
+        }
+        self.wp_scroll_target = next;
+        self.wp_snap_at = if discrete_step {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(140))
+        };
+        self.dirty = true;
+    }
+
+    /// Centers the wallpaper matching `id` using the shortest arc on endless wheels.
+    pub fn center_wallpaper_id(&mut self, id: u64) {
+        let len = self.live.wallpapers.len();
+        let Some(idx) = self.live.wallpapers.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let target = if len >= 5 {
+            let n = len as f32;
+            let cur_mod = self.wp_scroll_anim.rem_euclid(n);
+            let mut delta = idx as f32 - cur_mod;
+            if delta > n * 0.5 {
+                delta -= n;
+            } else if delta < -n * 0.5 {
+                delta += n;
+            }
+            self.wp_scroll_anim + delta
+        } else {
+            (idx as f32).clamp(0.0, (len.saturating_sub(1)) as f32)
+        };
+        self.wp_scroll_target = target;
+        self.wp_snap_at = None;
+        self.dirty = true;
+    }
+
+    /// Snaps `wp_scroll_target` to the nearest integer slot (bounded when `< 5`).
+    pub fn snap_wallpaper_target(&mut self) {
+        let len = self.live.wallpapers.len();
+        if len <= 1 {
+            self.wp_scroll_target = 0.0;
+            return;
+        }
+        let mut snapped = self.wp_scroll_target.round();
+        if len < 5 {
+            snapped = snapped.clamp(0.0, (len - 1) as f32);
+        }
+        self.wp_scroll_target = snapped;
+    }
+
+    /// Wraps endless scroll coordinates back toward `[0, len)` once settled so
+    /// floating-point precision stays crisp after many spins.
+    fn normalize_wallpaper_scroll(&mut self) {
+        let len = self.live.wallpapers.len();
+        if len >= 5 {
+            let n = len as f32;
+            let wrapped = self.wp_scroll_target.rem_euclid(n);
+            self.wp_scroll_target = wrapped;
+            self.wp_scroll_anim = wrapped;
+        }
+    }
+
+    /// Returns true when the centered wallpaper card's behind-card glow is animating.
+    fn wp_glow_is_moving(&self) -> bool {
+        if !self.expanded || self.settings_open || self.active_tab != TabId::Wallpaper {
+            return false;
+        }
+        let add_target = if self.wp_add_mode { 1.0 } else { 0.0 };
+        let del_target = if self.wp_delete_mode { 1.0 } else { 0.0 };
+        let border_moving = self.wp_del_border_anim.iter().any(|(id, &v)| {
+            let t = if self.wp_delete_mode && self.wp_selected_for_delete.contains(id) {
+                1.0
+            } else {
+                0.0
+            };
+            (v - t).abs() > 0.004
+        });
+        let glow_moving = !self.wp_add_mode
+            && !self.live.wallpapers.is_empty()
+            && (self.wp_glow_t - self.wp_glow_target()).abs() > 0.004;
+        glow_moving
+            || (self.wp_add_anim - add_target).abs() > 0.004
+            || (self.wp_del_mode_anim - del_target).abs() > 0.004
+            || border_moving
+    }
+
+    fn wp_glow_target(&self) -> f32 {
+        let scrolling = (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.015
+            || self.wp_scroll_vel.abs() > 0.02
+            || self.wp_snap_at.is_some();
+        if scrolling || self.wp_add_mode || self.live.wallpapers.is_empty() {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns the index of the wallpaper currently closest to center.
+    pub fn wp_centered_index(&self) -> Option<usize> {
+        let len = self.live.wallpapers.len();
+        if len == 0 {
+            return None;
+        }
+        if len >= 5 {
+            let idx = (self.wp_scroll_anim.round() as i64).rem_euclid(len as i64) as usize;
+            Some(idx)
+        } else {
+            let idx = self.wp_scroll_anim.round().clamp(0.0, (len - 1) as f32) as usize;
+            Some(idx)
+        }
+    }
+
     /// Default accent when no song is loaded in the player: active wallpaper color (when enabled)
     /// or the user's manual Settings color as fallback.
     pub fn default_accent_rgb(&self) -> RgbColor {
@@ -2658,7 +2836,10 @@ impl AppState {
             || (self.behavior_scroll_anim - self.behavior_scroll_target).abs() > 0.25
             || (self.todo_scroll_anim - self.todo_scroll_target).abs() > 0.25
             || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.25
-            || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.25
+            || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.001
+            || self.wp_scroll_vel.abs() > 0.002
+            || self.wp_snap_at.is_some()
+            || self.wp_glow_is_moving()
             || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
             || weather_loading
             || picker_scanning
@@ -3578,8 +3759,114 @@ impl AppState {
         any_moved |= scroll_step(&mut self.behavior_scroll_anim, self.behavior_scroll_target);
         any_moved |= scroll_step(&mut self.todo_scroll_anim, self.todo_scroll_target);
         any_moved |= scroll_step(&mut self.apps_scroll_anim, self.apps_scroll_target);
-        any_moved |= scroll_step(&mut self.wp_scroll_anim, self.wp_scroll_target);
         any_moved |= scroll_step(&mut self.shelf_scroll_anim, self.shelf_scroll_target);
+
+        // Smooth damped spring for the 3D wallpaper wheel (in slot units)
+        if let Some(snap_at) = self.wp_snap_at {
+            if Instant::now() >= snap_at {
+                self.wp_snap_at = None;
+                self.snap_wallpaper_target();
+                any_moved = true;
+            }
+        }
+        let wp_disp = self.wp_scroll_anim - self.wp_scroll_target;
+        if wp_disp.abs() > 0.001 || self.wp_scroll_vel.abs() > 0.002 {
+            // Substep for rock-solid stability across varying frame intervals
+            let stiffness = 175.0_f32;
+            let damping = 26.5_f32;
+            let sub_steps = 2;
+            let sdt = dt / sub_steps as f32;
+            for _ in 0..sub_steps {
+                let d = self.wp_scroll_anim - self.wp_scroll_target;
+                let accel = -stiffness * d - damping * self.wp_scroll_vel;
+                self.wp_scroll_vel += accel * sdt;
+                self.wp_scroll_anim += self.wp_scroll_vel * sdt;
+            }
+            if (self.wp_scroll_anim - self.wp_scroll_target).abs() <= 0.001
+                && self.wp_scroll_vel.abs() <= 0.004
+            {
+                self.wp_scroll_anim = self.wp_scroll_target;
+                self.wp_scroll_vel = 0.0;
+                self.normalize_wallpaper_scroll();
+            }
+            any_moved = true;
+        }
+
+        // Dynamic behind-card glow: fades out fast when moving, blooms in slowly when settled.
+        if self.expanded && !self.settings_open && self.active_tab == TabId::Wallpaper {
+            let glow_target = self.wp_glow_target();
+            let glow_diff = glow_target - self.wp_glow_t;
+            if glow_diff.abs() > 0.004 {
+                let rate = if glow_target > self.wp_glow_t { 2.8 } else { 16.0 };
+                let k_glow = 1.0 - (-rate * dt).exp();
+                self.wp_glow_t += glow_diff * k_glow;
+                if (glow_target - self.wp_glow_t).abs() <= 0.004 {
+                    self.wp_glow_t = glow_target;
+                }
+                any_moved = true;
+            }
+
+            // Smooth fade-in / fade-out for the Add Wallpaper dropzone page.
+            let add_target = if self.wp_add_mode { 1.0 } else { 0.0 };
+            let add_diff = add_target - self.wp_add_anim;
+            if add_diff.abs() > 0.004 {
+                let rate = if add_target > self.wp_add_anim { 12.0 } else { 14.0 };
+                self.wp_add_anim += add_diff * (1.0 - (-rate * dt).exp());
+                if (add_target - self.wp_add_anim).abs() <= 0.004 {
+                    self.wp_add_anim = add_target;
+                }
+                any_moved = true;
+            }
+
+            // Staggered center-out checkmark reveal timeline for Select-to-delete mode.
+            let del_target = if self.wp_delete_mode { 1.0 } else { 0.0 };
+            if (self.wp_del_mode_anim - del_target).abs() > 0.004 {
+                let step = if del_target > self.wp_del_mode_anim {
+                    dt / 0.42
+                } else {
+                    -(dt / 0.16)
+                };
+                self.wp_del_mode_anim = (self.wp_del_mode_anim + step).clamp(0.0, 1.0);
+                any_moved = true;
+            }
+
+            // Clockwise border trace animation for cards selected to delete.
+            if self.wp_delete_mode {
+                for &id in &self.wp_selected_for_delete {
+                    self.wp_del_border_anim.entry(id).or_insert(0.0);
+                }
+            }
+            let mut border_done = Vec::new();
+            for (&id, val) in self.wp_del_border_anim.iter_mut() {
+                let target = if self.wp_delete_mode && self.wp_selected_for_delete.contains(&id) {
+                    1.0
+                } else {
+                    0.0
+                };
+                if (*val - target).abs() > 0.004 {
+                    let step = if target > *val {
+                        dt / 0.44
+                    } else {
+                        -(dt / 0.22)
+                    };
+                    *val = (*val + step).clamp(0.0, 1.0);
+                    any_moved = true;
+                }
+                if target == 0.0 && *val <= 0.004 {
+                    border_done.push(id);
+                }
+            }
+            for id in border_done {
+                self.wp_del_border_anim.remove(&id);
+            }
+        } else {
+            if self.wp_glow_t > 0.0 {
+                self.wp_glow_t = 0.0;
+            }
+            self.wp_add_anim = if self.wp_add_mode { 1.0 } else { 0.0 };
+            self.wp_del_mode_anim = if self.wp_delete_mode { 1.0 } else { 0.0 };
+            self.wp_del_border_anim.clear();
+        }
 
         // Smooth per-control hover glow
         let active_hover_key = self.hover_action.map(action_key);
@@ -4483,6 +4770,44 @@ mod tests {
         ed.move_left(false);
         assert!(ed.backspace_u16(&mut u16_buf));
         assert_eq!(String::from_utf16_lossy(&u16_buf), "ab");
+    }
+
+    #[test]
+    fn wallpaper_wheel_bounded_below_five_and_endless_from_five() {
+        let make_items = |n: u64| -> Vec<crate::sys::wallpaper::WallpaperItem> {
+            (1..=n)
+                .map(|id| crate::sys::wallpaper::WallpaperItem {
+                    id,
+                    name: format!("WP {id}"),
+                    path: format!("C:\\wp_{id}.png"),
+                    is_active: id == 1,
+                    thumb_tried: false,
+                    thumb: None,
+                    orig_w: 1920,
+                    orig_h: 1080,
+                })
+                .collect()
+        };
+
+        let mut st = AppState::new(AppConfig::default());
+        st.live.wallpapers = make_items(4).into();
+        assert!(!st.wallpaper_is_endless());
+        st.wp_selected_id = Some(1);
+        st.scroll_wallpaper_by(-1.0, true);
+        assert_eq!(st.wp_scroll_target, 0.0);
+        st.scroll_wallpaper_by(10.0, true);
+        assert_eq!(st.wp_scroll_target, 3.0);
+        assert_eq!(st.wp_selected_id, Some(1)); // scrolling never auto-selects
+
+        st.live.wallpapers = make_items(5).into();
+        assert!(st.wallpaper_is_endless());
+        st.wp_scroll_anim = 0.0;
+        st.wp_scroll_target = 0.0;
+        st.center_wallpaper_id(5); // shortest arc from index 0 to index 4 is -1
+        assert!((st.wp_scroll_target - (-1.0)).abs() < 1e-4);
+        st.scroll_wallpaper_by(-2.0, true);
+        assert!((st.wp_scroll_target - (-3.0)).abs() < 1e-4);
+        assert_eq!(st.wp_selected_id, Some(1));
     }
 }
 

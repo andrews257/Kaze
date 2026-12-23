@@ -195,15 +195,22 @@ pub struct KazeDropTarget {
     tx: mpsc::Sender<SystemCommand>,
     has_files: Cell<bool>,
     dragging_out: Arc<AtomicBool>,
+    wp_add_active: Arc<AtomicBool>,
 }
 
 impl KazeDropTarget {
-    pub fn new(hwnd: HWND, tx: mpsc::Sender<SystemCommand>, dragging_out: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        hwnd: HWND,
+        tx: mpsc::Sender<SystemCommand>,
+        dragging_out: Arc<AtomicBool>,
+        wp_add_active: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             hwnd,
             tx,
             has_files: Cell::new(false),
             dragging_out,
+            wp_add_active,
         }
     }
 }
@@ -302,7 +309,11 @@ impl IDropTarget_Impl for KazeDropTarget_Impl {
                 };
             }
             if !paths.is_empty() {
-                let _ = self.tx.send(SystemCommand::AddShelfPaths(paths));
+                if self.wp_add_active.load(Ordering::Relaxed) {
+                    let _ = self.tx.send(SystemCommand::AddWallpaperPaths(paths));
+                } else {
+                    let _ = self.tx.send(SystemCommand::AddShelfPaths(paths));
+                }
                 let _ = PostMessageW(self.hwnd, WM_SHELF_DROPPED, WPARAM(0), LPARAM(0));
             } else {
                 let _ = PostMessageW(self.hwnd, WM_SHELF_DRAG_LEAVE, WPARAM(0), LPARAM(0));

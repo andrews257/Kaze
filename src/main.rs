@@ -176,6 +176,7 @@ struct Runtime {
     last_volume_sent: f32,
     last_mic_volume_sent: f32,
     shelf_dragging_out: Arc<AtomicBool>,
+    wp_add_drop_active: Arc<AtomicBool>,
     shelf_drag_pending: Option<(Vec<String>, (f32, f32))>,
     render_retry_after: Option<Instant>,
     hwheel_gate: HWheelSwipeGate,
@@ -397,9 +398,14 @@ unsafe extern "system" fn wnd_proc(
             let _ = AddClipboardFormatListener(hwnd);
 
             let shelf_dragging_out = Arc::new(AtomicBool::new(false));
-            let drop_target: IDropTarget =
-                KazeDropTarget::new(hwnd, worker.tx.clone(), Arc::clone(&shelf_dragging_out))
-                    .into();
+            let wp_add_drop_active = Arc::new(AtomicBool::new(false));
+            let drop_target: IDropTarget = KazeDropTarget::new(
+                hwnd,
+                worker.tx.clone(),
+                Arc::clone(&shelf_dragging_out),
+                Arc::clone(&wp_add_drop_active),
+            )
+            .into();
             let _ = RegisterDragDrop(hwnd, &drop_target);
 
             state.fullscreen_active = is_fullscreen_app_active(hwnd, target_hmon);
@@ -440,6 +446,7 @@ unsafe extern "system" fn wnd_proc(
                     last_volume_sent: -1.0,
                     last_mic_volume_sent: -1.0,
                     shelf_dragging_out,
+                    wp_add_drop_active,
                     shelf_drag_pending: None,
                     render_retry_after: None,
                     hwheel_gate: HWheelSwipeGate::new(),
@@ -498,7 +505,13 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(notice) = next.notice.clone() {
                         if notice.id > rt.state.last_notice_id {
                             rt.state.last_notice_id = notice.id;
+                            let added_wp = !notice.is_error && notice.message.starts_with("Added ");
                             rt.state.show_toast(notice.message, notice.is_error);
+                            if added_wp && rt.state.wp_add_mode {
+                                rt.state.wp_add_mode = false;
+                                rt.state.wp_add_drag_hover = false;
+                                rt.wp_add_drop_active.store(false, Ordering::Release);
+                            }
                         }
                     }
                     if next.city_search.seq != rt.state.city_search_seq_seen {
@@ -884,11 +897,15 @@ unsafe extern "system" fn wnd_proc(
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Wallpaper
-                    && rt.state.wp_max_scroll > 0.5
+                    && rt.state.live.wallpapers.len() > 1
                 {
-                    rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 60.0)
-                        .clamp(0.0, rt.state.wp_max_scroll);
-                    rt.state.dirty = true;
+                    let discrete = delta.unsigned_abs() >= 100;
+                    let step = if discrete {
+                        if notches > 0.0 { notches.round().max(1.0) } else { notches.round().min(-1.0) }
+                    } else {
+                        notches * 0.75
+                    };
+                    rt.state.scroll_wallpaper_by(step, discrete);
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
@@ -948,11 +965,15 @@ unsafe extern "system" fn wnd_proc(
                     });
                 if over_wp_carousel {
                     rt.hwheel_gate.reset();
-                    if rt.state.wp_max_scroll > 0.5 {
+                    if rt.state.live.wallpapers.len() > 1 {
                         let notches = delta / 120.0;
-                        rt.state.wp_scroll_target = (rt.state.wp_scroll_target + notches * 56.0)
-                            .clamp(0.0, rt.state.wp_max_scroll);
-                        rt.state.dirty = true;
+                        let discrete = delta.abs() >= 100.0;
+                        let step = if discrete {
+                            if notches > 0.0 { notches.round().max(1.0) } else { notches.round().min(-1.0) }
+                        } else {
+                            notches * 0.75
+                        };
+                        rt.state.scroll_wallpaper_by(step, discrete);
                         ensure_anim_timer(rt);
                     }
                     return;
@@ -979,9 +1000,17 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                rt.state.shelf_drag_hover = true;
-                if rt.state.active_tab != TabId::Shelf || rt.state.settings_open {
-                    rt.state.select_tab(TabId::Shelf);
+                if rt.state.wp_add_mode {
+                    rt.state.wp_add_drag_hover = true;
+                    rt.state.shelf_drag_hover = false;
+                    if rt.state.active_tab != TabId::Wallpaper || rt.state.settings_open {
+                        rt.state.select_tab(TabId::Wallpaper);
+                    }
+                } else {
+                    rt.state.shelf_drag_hover = true;
+                    if rt.state.active_tab != TabId::Shelf || rt.state.settings_open {
+                        rt.state.select_tab(TabId::Shelf);
+                    }
                 }
                 if !rt.state.expanded {
                     expand_panel(rt, false);
@@ -999,6 +1028,7 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 rt.state.shelf_drag_hover = false;
+                rt.state.wp_add_drag_hover = false;
                 rt.state.dirty = true;
                 ensure_anim_timer(rt);
             });
@@ -3466,17 +3496,79 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::LaunchApp(id));
         }
         HitAction::SelectWallpaper(id) => {
-            if rt.state.wp_selected_id == Some(id) {
-                let _ = rt.worker.tx.send(SystemCommand::SetWallpaper(id));
-            } else {
-                rt.state.wp_selected_id = Some(id);
+            if rt.state.wp_delete_mode {
+                if !rt.state.wp_selected_for_delete.remove(&id) {
+                    rt.state.wp_selected_for_delete.insert(id);
+                }
                 rt.state.dirty = true;
+                ensure_anim_timer(rt);
+                return;
             }
+            let clicked_idx = rt.state.live.wallpapers.iter().position(|w| w.id == id);
+            let is_centered = clicked_idx.is_some()
+                && rt.state.wp_centered_index() == clicked_idx
+                && (rt.state.wp_scroll_anim - rt.state.wp_scroll_target).abs() < 0.15;
+            rt.state.wp_selected_id = Some(id);
+            if is_centered {
+                // Middle card is already selected; clicking it applies the wallpaper.
+                let is_active = rt
+                    .state
+                    .live
+                    .wallpapers
+                    .iter()
+                    .find(|w| w.id == id)
+                    .is_some_and(|w| w.is_active);
+                if !is_active {
+                    let _ = rt.worker.tx.send(SystemCommand::SetWallpaper(id));
+                }
+            } else {
+                // Side card: smoothly bring it to the middle (and auto-select it).
+                rt.state.center_wallpaper_id(id);
+                ensure_anim_timer(rt);
+            }
+        }
+        HitAction::ToggleWallpaperAddMode => {
+            let next = !rt.state.wp_add_mode;
+            rt.state.wp_add_mode = next;
+            rt.state.wp_add_drag_hover = false;
+            if next {
+                rt.state.wp_delete_mode = false;
+                rt.state.wp_selected_for_delete.clear();
+            }
+            rt.wp_add_drop_active.store(next, Ordering::Release);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::PickWallpaperFiles => {
+            let _ = rt.worker.tx.send(SystemCommand::PickWallpaperFiles);
+        }
+        HitAction::ToggleWallpaperDeleteMode => {
+            let next = !rt.state.wp_delete_mode;
+            rt.state.wp_delete_mode = next;
+            rt.state.wp_selected_for_delete.clear();
+            if next {
+                rt.state.wp_add_mode = false;
+                rt.state.wp_add_drag_hover = false;
+                rt.wp_add_drop_active.store(false, Ordering::Release);
+            }
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::DeleteSelectedWallpapers => {
+            let ids: Vec<u64> = rt.state.wp_selected_for_delete.iter().copied().collect();
+            if !ids.is_empty() {
+                let _ = rt.worker.tx.send(SystemCommand::DeleteWallpapers(ids));
+            }
+            rt.state.wp_selected_for_delete.clear();
+            rt.state.wp_delete_mode = false;
+            rt.state.dirty = true;
         }
         HitAction::ApplyWallpaper => {
             let target = rt
                 .state
-                .wp_selected_id
+                .wp_centered_index()
+                .and_then(|idx| rt.state.live.wallpapers.get(idx).map(|w| w.id))
+                .or(rt.state.wp_selected_id)
                 .or_else(|| rt.state.live.wallpapers.first().map(|w| w.id));
             if let Some(id) = target {
                 let _ = rt.worker.tx.send(SystemCommand::SetWallpaper(id));
@@ -3489,10 +3581,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::PickWallpaperFolder);
         }
         HitAction::ScrollWallpapers(step) => {
-            if rt.state.wp_max_scroll > 0.5 {
-                rt.state.wp_scroll_target = (rt.state.wp_scroll_target + step as f32 * 206.0)
-                    .clamp(0.0, rt.state.wp_max_scroll);
-                rt.state.dirty = true;
+            if rt.state.live.wallpapers.len() > 1 {
+                rt.state.scroll_wallpaper_by(step as f32, true);
                 ensure_anim_timer(rt);
             }
         }

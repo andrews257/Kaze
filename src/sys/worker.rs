@@ -23,7 +23,7 @@ use crate::sys::today::{
 };
 use crate::sys::wallpaper::{
     current_wallpaper_fingerprint, decode_active_wallpaper_thumb, pick_folder_dialog,
-    read_current_wallpaper, WallpaperCatalog, WallpaperItem,
+    pick_wallpaper_files_dialog, read_current_wallpaper, WallpaperCatalog, WallpaperItem,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -219,6 +219,9 @@ pub enum SystemCommand {
     SetWallpaper(u64),
     PickWallpaperFolder,
     SetWallpaperFolder(String),
+    AddWallpaperPaths(Vec<String>),
+    PickWallpaperFiles,
+    DeleteWallpapers(Vec<u64>),
     AddShelfPaths(Vec<String>),
     RemoveShelfItem(u64),
     ClearShelf,
@@ -1701,6 +1704,72 @@ impl SystemWorker {
                 let _ = wp_catalog.extract_next_batch(6);
                 if let Ok(mut g) = snap.lock() {
                     g.wallpapers = Arc::new(wp_catalog.items.clone());
+                }
+            }
+            SystemCommand::AddWallpaperPaths(paths) => {
+                let (added, unsupported) = wp_catalog.add_paths(paths);
+                if added > 0 {
+                    let _ = wp_catalog.extract_next_batch(6);
+                    if let Ok(mut g) = snap.lock() {
+                        g.wallpapers = Arc::new(wp_catalog.items.clone());
+                    }
+                }
+                match (added, unsupported) {
+                    (0, u) if u > 0 => {
+                        publish_notice(
+                            snap,
+                            hwnd_raw,
+                            "Not supported for wallpaper",
+                            true,
+                        );
+                    }
+                    (a, 0) if a == 1 => {
+                        publish_notice(snap, hwnd_raw, "Added 1 wallpaper", false);
+                    }
+                    (a, 0) if a > 1 => {
+                        publish_notice(snap, hwnd_raw, format!("Added {} wallpapers", a), false);
+                    }
+                    (a, u) if a > 0 && u > 0 => {
+                        publish_notice(
+                            snap,
+                            hwnd_raw,
+                            format!(
+                                "Added {} wallpaper{} · {} not supported for wallpaper",
+                                a,
+                                if a == 1 { "" } else { "s" },
+                                u
+                            ),
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            SystemCommand::PickWallpaperFiles => {
+                let tx_c = self_tx.clone();
+                thread::spawn(move || unsafe {
+                    let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                    let paths = pick_wallpaper_files_dialog();
+                    if !paths.is_empty() {
+                        let _ = tx_c.send(SystemCommand::AddWallpaperPaths(paths));
+                    }
+                    if initialized {
+                        CoUninitialize();
+                    }
+                });
+            }
+            SystemCommand::DeleteWallpapers(ids) => {
+                let removed = wp_catalog.remove_from_list(&ids);
+                if removed > 0 {
+                    if let Ok(mut g) = snap.lock() {
+                        g.wallpapers = Arc::new(wp_catalog.items.clone());
+                    }
+                    let msg = if removed == 1 {
+                        "Removed 1 wallpaper from list".to_string()
+                    } else {
+                        format!("Removed {} wallpapers from list", removed)
+                    };
+                    publish_notice(snap, hwnd_raw, msg, false);
                 }
             }
             SystemCommand::AddShelfPaths(paths) => {

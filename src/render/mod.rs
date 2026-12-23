@@ -2488,6 +2488,230 @@ impl GlassRenderer {
         Ok(true)
     }
 
+    /// Builds a symmetric rounded trapezoid geometry centered vertically on `center_y`.
+    /// `left_h` and `right_h` taper symmetrically toward the vanishing point so cards
+    /// appear to bend back in 3D without slanting downward.
+    pub fn build_rounded_quad_geometry(
+        &self,
+        x_left: f32,
+        x_right: f32,
+        center_y: f32,
+        left_h: f32,
+        right_h: f32,
+        radius: f32,
+    ) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+        let w = (x_right - x_left).max(1.0);
+        let r = radius.min(w * 0.4).min(left_h.min(right_h) * 0.4).max(0.0);
+        let lt = center_y - left_h * 0.5;
+        let lb = center_y + left_h * 0.5;
+        let rt_y = center_y - right_h * 0.5;
+        let rb_y = center_y + right_h * 0.5;
+
+        let slope_top = (rt_y - lt) / w;
+        let slope_bot = (rb_y - lb) / w;
+
+        let geom = unsafe { self.d2d_factory.CreatePathGeometry()? };
+        let sink = unsafe { geom.Open()? };
+        unsafe {
+            // Clockwise starting after top-left rounded corner
+            let p_tl_end = D2D_POINT_2F {
+                x: x_left + r,
+                y: lt + slope_top * r,
+            };
+            let p_tr_start = D2D_POINT_2F {
+                x: x_right - r,
+                y: rt_y - slope_top * r,
+            };
+            let p_tr_ctrl = D2D_POINT_2F { x: x_right, y: rt_y };
+            let p_tr_end = D2D_POINT_2F {
+                x: x_right,
+                y: rt_y + r,
+            };
+            let p_br_start = D2D_POINT_2F {
+                x: x_right,
+                y: rb_y - r,
+            };
+            let p_br_ctrl = D2D_POINT_2F { x: x_right, y: rb_y };
+            let p_br_end = D2D_POINT_2F {
+                x: x_right - r,
+                y: rb_y - slope_bot * r,
+            };
+            let p_bl_start = D2D_POINT_2F {
+                x: x_left + r,
+                y: lb + slope_bot * r,
+            };
+            let p_bl_ctrl = D2D_POINT_2F { x: x_left, y: lb };
+            let p_bl_end = D2D_POINT_2F {
+                x: x_left,
+                y: lb - r,
+            };
+            let p_tl_start = D2D_POINT_2F {
+                x: x_left,
+                y: lt + r,
+            };
+            let p_tl_ctrl = D2D_POINT_2F { x: x_left, y: lt };
+
+            let k = 0.552_284_8_f32;
+            let q = |a: D2D_POINT_2F, c: D2D_POINT_2F, b: D2D_POINT_2F| D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: a.x + (c.x - a.x) * k,
+                    y: a.y + (c.y - a.y) * k,
+                },
+                point2: D2D_POINT_2F {
+                    x: b.x + (c.x - b.x) * k,
+                    y: b.y + (c.y - b.y) * k,
+                },
+                point3: b,
+            };
+
+            sink.BeginFigure(p_tl_end, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p_tr_start);
+            sink.AddBezier(&q(p_tr_start, p_tr_ctrl, p_tr_end));
+            sink.AddLine(p_br_start);
+            sink.AddBezier(&q(p_br_start, p_br_ctrl, p_br_end));
+            sink.AddLine(p_bl_start);
+            sink.AddBezier(&q(p_bl_start, p_bl_ctrl, p_bl_end));
+            sink.AddLine(p_tl_start);
+            sink.AddBezier(&q(p_tl_start, p_tl_ctrl, p_tl_end));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+        }
+        Ok(geom)
+    }
+
+    /// Renders a decoded thumbnail with aspect-preserving center-crop (`cover`)
+    /// inside a symmetric perspective trapezoid (`left_h` to `right_h`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_decoded_thumb_cover_perspective(
+        &self,
+        key: u64,
+        thumb: &DecodedThumb,
+        x_left: f32,
+        x_right: f32,
+        center_y: f32,
+        left_h: f32,
+        right_h: f32,
+        target_aspect: f32,
+        radius: f32,
+        dim_alpha: f32,
+    ) -> Result<bool> {
+        let Some((bmp, _brush)) = self.cached_thumb_bitmap(key, thumb) else {
+            return Ok(false);
+        };
+        let w = x_right - x_left;
+        let max_h = left_h.max(right_h);
+        if w <= 1.0 || max_h <= 1.0 {
+            return Ok(false);
+        }
+        let sz = unsafe { bmp.GetSize() };
+        if sz.width <= 0.0 || sz.height <= 0.0 {
+            return Ok(false);
+        }
+
+        // Aspect-fill (cover) crop against the un-bent card thumbnail ratio
+        // so wallpapers never squeeze horizontally or vertically.
+        let src_aspect = sz.width / sz.height;
+        let tgt_aspect = target_aspect.max(0.2);
+        let (sx, sy, sw, sh) = if src_aspect > tgt_aspect {
+            let crop_w = sz.height * tgt_aspect;
+            ((sz.width - crop_w) * 0.5, 0.0, crop_w, sz.height)
+        } else {
+            let crop_h = sz.width / tgt_aspect;
+            (0.0, (sz.height - crop_h) * 0.5, sz.width, crop_h)
+        };
+
+        let geom = self.build_rounded_quad_geometry(
+            x_left, x_right, center_y, left_h, right_h, radius,
+        )?;
+        let mask: windows::Win32::Graphics::Direct2D::ID2D1Geometry =
+            windows::core::Interface::cast(&geom)?;
+        let bounds = D2D_RECT_F {
+            left: x_left - 1.0,
+            top: center_y - max_h * 0.5 - 1.0,
+            right: x_right + 1.0,
+            bottom: center_y + max_h * 0.5 + 1.0,
+        };
+        let layer_params = D2D1_LAYER_PARAMETERS {
+            contentBounds: bounds,
+            geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+        };
+
+        unsafe {
+            let layer = self.rt.CreateLayer(None)?;
+            self.rt.PushLayer(&layer_params, &layer);
+            let taper = (left_h - right_h).abs();
+            if taper < 0.75 {
+                let dst = D2D_RECT_F {
+                    left: x_left,
+                    top: center_y - max_h * 0.5,
+                    right: x_right,
+                    bottom: center_y + max_h * 0.5,
+                };
+                let src = D2D_RECT_F {
+                    left: sx,
+                    top: sy,
+                    right: sx + sw,
+                    bottom: sy + sh,
+                };
+                self.rt.DrawBitmap(
+                    &bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            } else {
+                // Perspective-sliced strips: genuine 3D taper with zero seams or shear
+                let slices = 16_usize;
+                for i in 0..slices {
+                    let u0 = i as f32 / slices as f32;
+                    let u1 = (i + 1) as f32 / slices as f32;
+                    let um = (u0 + u1) * 0.5;
+                    let h = left_h + (right_h - left_h) * um;
+                    let pad = 0.4_f32;
+                    let dst = D2D_RECT_F {
+                        left: x_left + w * u0 - if i > 0 { pad } else { 0.0 },
+                        top: center_y - h * 0.5,
+                        right: x_left + w * u1 + if i + 1 < slices { pad } else { 0.0 },
+                        bottom: center_y + h * 0.5,
+                    };
+                    let src = D2D_RECT_F {
+                        left: sx + sw * u0,
+                        top: sy,
+                        right: sx + sw * u1,
+                        bottom: sy + sh,
+                    };
+                    self.rt.DrawBitmap(
+                        &bmp,
+                        Some(&dst),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&src),
+                    );
+                }
+            }
+            if dim_alpha > 0.01 {
+                if let Ok(veil) = self.solid_brush(D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: dim_alpha,
+                }) {
+                    self.rt.FillGeometry(&geom, &veil, None);
+                }
+            }
+            self.rt.PopLayer();
+            std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
+            std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+        }
+        Ok(true)
+    }
+
     pub fn push_clip(&self, rect: RectF) {
         unsafe {
             self.rt
