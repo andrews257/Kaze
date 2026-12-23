@@ -1223,10 +1223,12 @@ unsafe extern "system" fn wnd_proc(
                         }
                         ActiveDrag::MediaSeek => {
                             let dur = rt.state.live.media.duration_secs;
+                            rt.state.media_seek_has_dragged = false;
                             if let Some(ratio) = rt.state.media_seek_preview_ratio.take() {
                                 if rt.state.can_seek_media() && dur > 0.5 {
                                     let target_secs = (ratio.clamp(0.0, 1.0) as f64) * dur;
                                     rt.state.begin_media_seek(target_secs);
+                                    ensure_anim_timer(rt);
                                     let _ = rt
                                         .worker
                                         .tx
@@ -2439,7 +2441,10 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
         }
         ActiveDrag::MediaSeek => {
             if let Some(t) = AppState::slider_ratio(rt.state.media_seek_rect, dip_x) {
+                rt.state.media_seek_has_dragged = true;
                 rt.state.media_seek_preview_ratio = Some(t);
+                rt.state.media_seek_anim.set(t);
+                rt.state.media_seek_anim_init = true;
                 rt.state.dirty = true;
             }
         }
@@ -3285,8 +3290,10 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             if rt.state.can_seek_media() {
                 if let Some(t) = AppState::slider_ratio(rt.state.media_seek_rect, dip_x) {
                     rt.state.active_drag = Some(ActiveDrag::MediaSeek);
+                    rt.state.media_seek_has_dragged = false;
                     rt.state.media_seek_preview_ratio = Some(t);
                     rt.state.dirty = true;
+                    ensure_anim_timer(rt);
                 }
             }
         }

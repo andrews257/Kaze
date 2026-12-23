@@ -1196,6 +1196,9 @@ pub struct AppState {
     pub media_clock_slew: f64,
     pub media_seek_rect: Option<RectF>,
     pub media_seek_preview_ratio: Option<f32>,
+    pub media_seek_anim: Spring,
+    pub media_seek_anim_init: bool,
+    pub media_seek_has_dragged: bool,
     pub pending_seek: Option<(f64, Instant)>,
     pub lyric_manual_scroll: Option<(f32, Instant)>,
     pub active_lyric_idx: Option<usize>,
@@ -1500,6 +1503,9 @@ impl AppState {
             media_clock_slew: 0.0,
             media_seek_rect: None,
             media_seek_preview_ratio: None,
+            media_seek_anim: Spring::new(0.0),
+            media_seek_anim_init: false,
+            media_seek_has_dragged: false,
             pending_seek: None,
             lyric_manual_scroll: None,
             active_lyric_idx: None,
@@ -1860,6 +1866,9 @@ impl AppState {
         target_pos = target_pos.max(0.0);
 
         let track_changed = self.live.media.art_key != prev_art_key;
+        if track_changed {
+            self.media_seek_anim_init = false;
+        }
         let play_toggled = self.live.media.playing != prev_media_playing;
 
         if let Some((seek_target, deadline)) = self.pending_seek {
@@ -2867,6 +2876,7 @@ impl AppState {
             || (self.audio_out_scroll_anim - self.audio_out_scroll_target).abs() > 0.25
             || (self.audio_in_scroll_anim - self.audio_in_scroll_target).abs() > 0.25
             || self.audio_picker_is_animating()
+            || self.media_seek_is_animating()
             || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.25
             || (self.feedback_scroll_anim - self.feedback_scroll_target).abs() > 0.25
             || (self.behavior_scroll_anim - self.behavior_scroll_target).abs() > 0.25
@@ -2879,6 +2889,25 @@ impl AppState {
             || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
             || weather_loading
             || picker_scanning
+    }
+
+    pub fn visual_media_seek_ratio(&self, target_ratio: f32) -> f32 {
+        let clamped = target_ratio.clamp(0.0, 1.0);
+        if !self.media_seek_anim_init
+            || (self.active_drag == Some(ActiveDrag::MediaSeek) && self.media_seek_has_dragged)
+        {
+            clamped
+        } else {
+            self.media_seek_anim.value.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn media_seek_is_animating(&self) -> bool {
+        if !self.media_seek_anim_init || self.live.media.duration_secs <= 0.5 {
+            return false;
+        }
+        let target = (self.current_playback_pos() / self.live.media.duration_secs).clamp(0.0, 1.0) as f32;
+        self.media_seek_anim.is_moving(target, 0.0008)
     }
 
     pub fn audio_picker_is_animating(&self) -> bool {
@@ -3757,6 +3786,30 @@ impl AppState {
         self.volume_anim = self.volume_fluid.level.value.clamp(0.0, 1.0);
         self.brightness_anim = self.brightness_fluid.level.value.clamp(0.0, 1.0);
         self.mic_volume_anim = self.mic_volume_fluid.level.value.clamp(0.0, 1.0);
+        // Smooth damped spring for music progress bar click-to-seek (1:1 when actively dragging).
+        let dur = self.live.media.duration_secs;
+        if dur <= 0.5 {
+            self.media_seek_anim_init = false;
+        } else {
+            let seek_target = (self.current_playback_pos() / dur).clamp(0.0, 1.0) as f32;
+            if !self.media_seek_anim_init {
+                self.media_seek_anim.set(seek_target);
+                self.media_seek_anim_init = true;
+            } else if self.active_drag == Some(ActiveDrag::MediaSeek)
+                && self.media_seek_has_dragged
+            {
+                self.media_seek_anim.set(seek_target);
+            } else if (seek_target - self.media_seek_anim.value).abs() <= 0.015
+                && self.media_seek_anim.velocity.abs() <= 0.05
+            {
+                // Track normal playback 1:1 without unnecessary spring lag.
+                self.media_seek_anim.set(seek_target);
+            } else {
+                any_moved |= self
+                    .media_seek_anim
+                    .step(seek_target, dt, 280.0, 30.0, 0.0008);
+            }
+        }
         let sort_target = if self.stats_sort == StatsSort::Cpu {
             0.0
         } else {

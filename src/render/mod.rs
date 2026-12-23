@@ -3469,9 +3469,10 @@ impl GlassRenderer {
         let dyn_rect = RectF::new(rect.x, cy - dyn_h * 0.5, rect.w, dyn_h);
         let eff_amp = max_amp * (1.0 - scrub_t * 0.65);
         let thumb_alpha = if show_thumb { 1.0 } else { scrub_t };
+        let display_ratio = state.visual_media_seek_ratio(ratio);
         self.draw_wavy_progress_bar_inner(
             dyn_rect,
-            ratio,
+            display_ratio,
             state.wave_bars,
             state.beat_kick,
             eff_amp,
@@ -3489,7 +3490,7 @@ impl GlassRenderer {
             let label = format!("{}:{:02}", total / 60, total % 60);
             let pill_w = 40.0;
             let pill_h = 18.0;
-            let head_x = (rect.x + rect.w * ratio.clamp(0.0, 1.0)).clamp(rect.x, rect.x + rect.w);
+            let head_x = (rect.x + rect.w * display_ratio.clamp(0.0, 1.0)).clamp(rect.x, rect.x + rect.w);
             let pill_x = (head_x - pill_w * 0.5)
                 .clamp(rect.x, (rect.x + rect.w - pill_w).max(rect.x));
             let pill_y = cy - pill_h - 10.0;
@@ -3564,9 +3565,10 @@ impl GlassRenderer {
         let dyn_rect = RectF::new(rect.x, cy - dyn_h * 0.5, rect.w, dyn_h);
         let eff_amp = max_amp * (1.0 - scrub_t * 0.65);
         let thumb_alpha = if show_thumb { 1.0 } else { scrub_t };
+        let display_ratio = state.visual_media_seek_ratio(ratio);
         self.draw_wavy_progress_bar_inner(
             dyn_rect,
-            ratio,
+            display_ratio,
             state.wave_bars,
             state.beat_kick,
             eff_amp,
@@ -3584,7 +3586,7 @@ impl GlassRenderer {
             let label = format!("{}:{:02}", total / 60, total % 60);
             let pill_w = 40.0;
             let pill_h = 18.0;
-            let head_x = (rect.x + rect.w * ratio.clamp(0.0, 1.0)).clamp(rect.x, rect.x + rect.w);
+            let head_x = (rect.x + rect.w * display_ratio.clamp(0.0, 1.0)).clamp(rect.x, rect.x + rect.w);
             let pill_x = (head_x - pill_w * 0.5)
                 .clamp(rect.x, (rect.x + rect.w - pill_w).max(rect.x));
             let pill_y = cy - pill_h - 10.0;
