@@ -1218,27 +1218,30 @@ fn draw_focus_toast_overlay(
         action: HitAction::OpenFocusSubView,
     });
 
+    let glass = (1.0 - tokens.oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let bg_top = if tokens.oled_t > 0.5 {
-        rgba(18, 18, 22, 0.96 * alpha)
+        rgba(14, 14, 17, 0.96 * alpha)
     } else {
         rgba(20, 24, 34, 0.94 * alpha)
     };
     let bg_bot = if tokens.oled_t > 0.5 {
-        rgba(10, 10, 14, 0.98 * alpha)
+        rgba(7, 7, 10, 0.98 * alpha)
     } else {
         rgba(12, 15, 22, 0.96 * alpha)
     };
+    // Glass border ONLY in Liquid Glass mode — completely borderless in OLED Black.
     let mut rim = semantic;
-    rim.a = alpha * (0.48 + 0.22 * pulse);
-    renderer.draw_glass_card(pill, 17.0, bg_top, bg_bot, rim, rgba(255, 255, 255, 0.08 * alpha))?;
+    rim.a = alpha * (0.36 + 0.14 * pulse) * glass;
+    let rim_bot = rgba(255, 255, 255, 0.08 * alpha * glass);
+    renderer.draw_glass_card(pill, 17.0, bg_top, bg_bot, rim, rim_bot)?;
 
     let dcx = pill.x + 16.0;
     let dcy = pill.y + pill.h * 0.5;
     let mut glow_in = semantic;
-    glow_in.a = alpha * (0.35 + 0.22 * pulse);
+    glow_in.a = alpha * (0.24 + 0.14 * pulse) * (0.55 + 0.45 * glass);
     let mut glow_out = semantic;
     glow_out.a = 0.0;
-    renderer.draw_radial_glow(dcx, dcy, 16.0, 16.0, glow_in, glow_out)?;
+    renderer.draw_radial_glow(dcx, dcy, 14.0, 14.0, glow_in, glow_out)?;
     renderer.draw_rounded_card(
         RectF::new(dcx - 3.5, dcy - 3.5, 7.0, 7.0),
         3.5,
@@ -1299,18 +1302,20 @@ fn draw_toast_overlay(
         pill_w,
         pill_h,
     );
-    let rim = if toast.is_error {
+    let glass = (1.0 - tokens.oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let mut rim = if toast.is_error {
         tokens.danger
     } else {
         tokens.accent_stroke
     };
+    rim.a *= glass;
     let bg_top = if tokens.oled_t > 0.5 {
-        rgba(18, 18, 22, 0.96)
+        rgba(14, 14, 17, 0.96)
     } else {
         rgba(22, 26, 36, 0.94)
     };
     let bg_bot = if tokens.oled_t > 0.5 {
-        rgba(10, 10, 14, 0.98)
+        rgba(7, 7, 10, 0.98)
     } else {
         rgba(12, 15, 22, 0.96)
     };

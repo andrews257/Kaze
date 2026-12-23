@@ -21,7 +21,8 @@ fn color_alpha(c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
 }
 
 fn amber_color(alpha: f32) -> D2D1_COLOR_F {
-    rgba(251, 191, 36, alpha)
+    // Softer, less glaring amber for break mode across both appearances.
+    rgba(235, 178, 56, alpha)
 }
 
 fn emerald_color(alpha: f32) -> D2D1_COLOR_F {
@@ -139,75 +140,112 @@ pub fn draw_focus_subview(
     } else {
         ("Ready".to_string(), tokens.text_muted)
     };
+    state.set_focus_badge_label(&badge_text);
+    let badge_t = state.spring_focus_badge.value.clamp(0.0, 1.0);
+    let glass = (1.0 - tokens.oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let badge_w = (renderer.measure_text_width(&badge_text, &renderer.font_micro) + 20.0).max(56.0);
     let badge_rect = RectF::new(content.x + 208.0, content.y + 4.0, badge_w, 20.0);
+    let badge_rim = if glass > 0.02 {
+        Some(color_alpha(
+            badge_color,
+            (if active_session || finished_recent { 0.36 } else { 0.16 }) * glass,
+        ))
+    } else {
+        None
+    };
     renderer.draw_rounded_card(
         badge_rect,
         10.0,
-        color_alpha(badge_color, if active_session || finished_recent { 0.16 } else { 0.08 }),
-        Some(color_alpha(
-            badge_color,
-            if active_session || finished_recent { 0.42 } else { 0.18 },
-        )),
+        color_alpha(badge_color, if active_session || finished_recent { 0.14 } else { 0.08 }),
+        badge_rim,
     )?;
+    let badge_text_col = if active_session || finished_recent {
+        badge_color
+    } else {
+        tokens.text_secondary
+    };
+    if let Some(prev) = state.focus_badge_prev.clone() {
+        let mut p_col = badge_text_col;
+        p_col.a *= (1.0 - badge_t).clamp(0.0, 1.0);
+        renderer.draw_text(
+            &prev,
+            &renderer.font_micro,
+            RectF::new(badge_rect.x, badge_rect.y - badge_t * 4.0, badge_rect.w, badge_rect.h),
+            p_col,
+            TextAlign::Center,
+        )?;
+    }
+    let mut b_col = badge_text_col;
+    b_col.a *= badge_t;
     renderer.draw_text(
-        &badge_text,
+        &state.focus_badge_cur,
         &renderer.font_micro,
-        badge_rect,
-        if active_session || finished_recent {
-            badge_color
-        } else {
-            tokens.text_secondary
-        },
+        RectF::new(
+            badge_rect.x,
+            badge_rect.y + (1.0 - badge_t) * 4.0,
+            badge_rect.w,
+            badge_rect.h,
+        ),
+        b_col,
         TextAlign::Center,
     )?;
 
-    // Sound toggle button on top-right
+    // Sound toggle button on top-right with smooth on/off & press animations
     let snd_rect = RectF::new(content.x + content.w - 30.0, content.y, 30.0, 28.0);
     let snd_hover = if interactive {
         state.hover_t(HitAction::ToggleTimerSound)
     } else {
         0.0
     };
+    let snd_press = if interactive {
+        state.press_t(HitAction::ToggleTimerSound)
+    } else {
+        0.0
+    };
+    let snd_t = state.focus_sound_anim.clamp(0.0, 1.0);
+    let sp_s = snd_press * 1.1;
+    let snd_draw = RectF::new(
+        snd_rect.x + sp_s,
+        snd_rect.y + sp_s,
+        snd_rect.w - sp_s * 2.0,
+        snd_rect.h - sp_s * 2.0,
+    );
     push_hit(state, interactive, snd_rect, HitAction::ToggleTimerSound);
+    let snd_top = lerp_color(
+        lerp_color(tokens.card_top, tokens.accent_soft_top, snd_t),
+        tokens.card_hover_top,
+        snd_hover * 0.55,
+    );
+    let snd_bot = lerp_color(
+        lerp_color(tokens.card_bottom, tokens.accent_soft_bottom, snd_t),
+        tokens.card_hover_bottom,
+        snd_hover * 0.55,
+    );
+    let snd_rim_top = lerp_color(tokens.card_rim_top, tokens.accent_stroke, snd_t * glass);
     renderer.draw_glass_card(
-        snd_rect,
+        snd_draw,
         9.0,
-        lerp_color(
-            if state.config.timer_sound_enabled {
-                tokens.accent_soft_top
-            } else {
-                tokens.card_top
-            },
-            tokens.card_hover_top,
-            snd_hover * 0.6,
-        ),
-        lerp_color(
-            if state.config.timer_sound_enabled {
-                tokens.accent_soft_bottom
-            } else {
-                tokens.card_bottom
-            },
-            tokens.card_hover_bottom,
-            snd_hover * 0.6,
-        ),
-        if state.config.timer_sound_enabled {
-            tokens.accent_stroke
-        } else {
-            tokens.card_rim_top
-        },
+        snd_top,
+        snd_bot,
+        snd_rim_top,
         tokens.card_rim_bottom,
     )?;
+    if snd_t > 0.02 && glass > 0.02 {
+        renderer.draw_radial_glow(
+            snd_draw.x + snd_draw.w * 0.5,
+            snd_draw.y + snd_draw.h * 0.5,
+            18.0,
+            16.0,
+            color_alpha(tokens.accent, 0.14 * snd_t * glass),
+            color_alpha(tokens.accent, 0.0),
+        )?;
+    }
     icons::draw_speaker(
         renderer,
-        snd_rect.x + snd_rect.w * 0.5 - 1.5,
-        snd_rect.y + snd_rect.h * 0.5,
+        snd_draw.x + snd_draw.w * 0.5 - 1.5,
+        snd_draw.y + snd_draw.h * 0.5,
         !state.config.timer_sound_enabled,
-        if state.config.timer_sound_enabled {
-            tokens.accent
-        } else {
-            tokens.text_muted
-        },
+        lerp_color(tokens.text_muted, tokens.accent, snd_t),
     )?;
 
     // --- 2. Main Split Stage ---
@@ -219,42 +257,71 @@ pub fn draw_focus_subview(
     let right_w = content.w - left_w - gap;
 
     let hero_card = RectF::new(content.x, stage_y, left_w, stage_h);
+    let hero_rim_top = if (active_session || finished_recent) && glass > 0.01 {
+        lerp_color(
+            tokens.card_rim_top,
+            color_alpha(accent_live, if on_break { 0.34 } else { 0.40 }),
+            glass * (0.35 + 0.65 * state.focus_glow_anim.clamp(0.0, 1.0)),
+        )
+    } else {
+        tokens.card_rim_top
+    };
     renderer.draw_glass_card(
         hero_card,
         14.0,
         tokens.card_top,
         tokens.card_bottom,
-        if active_session || finished_recent {
-            color_alpha(accent_live, 0.42)
-        } else {
-            tokens.card_rim_top
-        },
+        hero_rim_top,
         tokens.card_rim_bottom,
     )?;
 
-    // Subtle ambient glow inside hero card
-    renderer.push_clip(hero_card);
+    // Smooth ambient glow inside hero card (rounded-clipped in Glass, bounded cleanly in OLED)
     let pulse = 0.5 + 0.5 * state.focus_banner_phase.sin();
-    let glow_alpha = if on_break && state.focus_running {
-        0.13 + 0.08 * pulse
-    } else if active_session || finished_recent {
-        0.11
+    let glow_anim = state.focus_glow_anim.clamp(0.0, 1.0);
+    let base_glow = if on_break {
+        (0.065 + 0.035 * pulse) * glow_anim
+    } else if finished_recent {
+        0.11 * glow_anim
     } else {
-        0.05
+        0.045 + 0.065 * glow_anim
     };
-    renderer.draw_radial_glow(
-        hero_card.x + hero_card.w * 0.5,
-        hero_card.y + hero_card.h * 0.46,
-        125.0,
-        66.0,
-        color_alpha(accent_live, glow_alpha),
-        color_alpha(accent_live, 0.0),
-    )?;
-    renderer.pop_clip();
+    let glow_alpha = base_glow * (0.65 + 0.35 * glass);
+    if glow_alpha > 0.004 {
+        if glass > 0.02 {
+            renderer.draw_rounded_radial_glow(
+                hero_card,
+                14.0,
+                hero_card.x + hero_card.w * 0.5,
+                hero_card.y + hero_card.h * 0.46,
+                122.0,
+                64.0,
+                color_alpha(accent_live, glow_alpha),
+                color_alpha(accent_live, 0.0),
+            )?;
+        } else {
+            renderer.draw_radial_glow(
+                hero_card.x + hero_card.w * 0.5,
+                hero_card.y + hero_card.h * 0.46,
+                (hero_card.w * 0.44).min(108.0),
+                (hero_card.h * 0.44).min(56.0),
+                color_alpha(accent_live, glow_alpha),
+                color_alpha(accent_live, 0.0),
+            )?;
+        }
+    }
 
-    if active_session {
+    let active_t = state.focus_active_anim.clamp(0.0, 1.0);
+    let wheels_a = (1.0 - active_t).clamp(0.0, 1.0);
+    let clock_a = active_t;
+    let wheels_interactive = interactive && wheels_a > 0.55;
+    if !wheels_interactive {
         state.focus_wheel_rect = None;
         state.focus_hour_wheel_rect = None;
+    }
+
+    if clock_a > 0.01 {
+        let ease = clock_a * clock_a * (3.0 - 2.0 * clock_a);
+        let clock_tokens = tokens.with_alpha(ease);
         let rem_secs = state.focus_phase_remaining_secs.ceil().max(0.0) as u32;
         let hh = rem_secs / 3600;
         let mm = (rem_secs % 3600) / 60;
@@ -265,144 +332,231 @@ pub fn draw_focus_subview(
             format!("{mm:02}:{ss:02}")
         };
         let t_cx = hero_card.x + hero_card.w * 0.5;
-        let t_cy = hero_card.y + 48.0;
-        let scale = if hh > 0 { 1.24 } else { 1.48 };
-        let xf = renderer.push_scale_at(scale, t_cx, t_cy);
-        let _ = renderer.draw_text(
-            &time_str,
-            &renderer.font_big,
-            RectF::new(hero_card.x, t_cy - 24.0, hero_card.w, 48.0),
-            tokens.text_primary,
-            TextAlign::Center,
-        );
-        renderer.restore_transform(xf);
-        let sub_text = if on_break {
-            "Step back, stretch & breathe".to_string()
-        } else {
-            let (part, total) = state.focus_current_part_info();
-            let block_str = format_compact_dur(state.focus_phase_duration_secs);
-            if total > 1 {
-                format!("Focus part {part} of {total}  ·  {block_str} block")
-            } else {
-                format!("{block_str} continuous focus")
-            }
-        };
-        renderer.draw_text(
-            &sub_text,
-            &renderer.font_small,
-            RectF::new(hero_card.x + 12.0, hero_card.y + 82.0, hero_card.w - 24.0, 22.0),
-            if on_break {
-                amber_color(0.95)
-            } else {
-                tokens.text_secondary
-            },
-            TextAlign::Center,
-        )?;
-
-        // Subtle total session remaining readout
-        let rem_total = state.focus_remaining_secs.ceil().max(0.0) as u32;
-        let total_hint = if on_break {
-            format!("{} focus left after break", format_compact_dur(rem_total))
-        } else if state.focus_break_count > 0 {
-            format!("{} focus remaining", format_compact_dur(rem_total))
-        } else {
-            String::new()
-        };
-        if !total_hint.is_empty() {
-            renderer.draw_text(
-                &total_hint,
-                &renderer.font_micro,
-                RectF::new(hero_card.x + 12.0, hero_card.y + 104.0, hero_card.w - 24.0, 18.0),
-                tokens.text_muted,
+        let t_cy = hero_card.y + 48.0 + (1.0 - ease) * 8.0;
+        let base_scale = if hh > 0 { 1.24 } else { 1.48 };
+        let scale = base_scale * (0.92 + 0.08 * ease);
+        renderer.fade(hero_card, ease, || -> Result<()> {
+            let xf = renderer.push_scale_at(scale, t_cx, t_cy);
+            let _ = renderer.draw_text(
+                &time_str,
+                &renderer.font_big,
+                RectF::new(hero_card.x, t_cy - 24.0, hero_card.w, 48.0),
+                clock_tokens.text_primary,
                 TextAlign::Center,
-            )?;
-        }
-    } else {
-        // Dual tactile vertical scroll wheels: Hours (0..=6) : Minutes (0..=59) + quick presets
-        let wheels_outer = RectF::new(hero_card.x + 12.0, hero_card.y + 7.0, hero_card.w - 24.0, 92.0);
-        let band_h = 30.0;
-        let band_cy = wheels_outer.y + wheels_outer.h * 0.5;
-        let band = RectF::new(wheels_outer.x + 4.0, band_cy - band_h * 0.5, wheels_outer.w - 8.0, band_h);
-        renderer.draw_sunken_field(band, 9.0, tokens)?;
-        renderer.draw_rounded_card(
-            band,
-            9.0,
-            color_alpha(tokens.accent, 0.08),
-            Some(color_alpha(tokens.accent_stroke, 0.42)),
-        )?;
-
-        let half_w = (wheels_outer.w - 14.0) * 0.5;
-        let hour_rect = RectF::new(wheels_outer.x, wheels_outer.y, half_w, wheels_outer.h);
-        let min_rect = RectF::new(wheels_outer.x + half_w + 14.0, wheels_outer.y, half_w, wheels_outer.h);
-        state.focus_hour_wheel_rect = if interactive { Some(hour_rect) } else { None };
-        state.focus_wheel_rect = if interactive { Some(min_rect) } else { None };
-
-        draw_single_wheel(
-            renderer,
-            state,
-            tokens,
-            hour_rect,
-            state.focus_hour_wheel_pos,
-            0,
-            6,
-            "hr",
-            false,
-            HitAction::FocusHourWheelDrag,
-            HitAction::FocusHourWheelStep(-1),
-            HitAction::FocusHourWheelStep(1),
-            interactive,
-        )?;
-        // Subtle colon divider between Hours and Minutes
-        renderer.draw_text(
-            ":",
-            &renderer.font_title,
-            RectF::new(wheels_outer.x + half_w, band_cy - 14.0, 14.0, 26.0),
-            color_alpha(tokens.text_secondary, 0.65),
-            TextAlign::Center,
-        )?;
-        draw_single_wheel(
-            renderer,
-            state,
-            tokens,
-            min_rect,
-            state.focus_wheel_pos,
-            0,
-            59,
-            "min",
-            true,
-            HitAction::FocusWheelDrag,
-            HitAction::FocusWheelStep(-1),
-            HitAction::FocusWheelStep(1),
-            interactive,
-        )?;
-
-        // Preset chips along the bottom of the hero card (including 1h & 1.5h)
-        let presets = [(15u32, "15m"), (25, "25m"), (45, "45m"), (60, "1h"), (90, "1.5h")];
-        let chip_w = 43.0;
-        let chip_gap = 5.0;
-        let row_w = presets.len() as f32 * chip_w + (presets.len() - 1) as f32 * chip_gap;
-        let mut px = hero_card.x + (hero_card.w - row_w) * 0.5;
-        let py = hero_card.y + hero_card.h - 28.0;
-        let cur_mins = (state.focus_duration_secs as f32 / 60.0).round() as u32;
-        for (mins, label) in presets {
-            let chip = RectF::new(px, py, chip_w, 21.0);
-            px += chip_w + chip_gap;
-            let action = HitAction::SetFocusPreset(mins * 60);
-            let is_active = cur_mins == mins;
-            push_hit(state, interactive, chip, action);
-            renderer.draw_interactive_card(state, chip, 7.0, is_active, action, tokens)?;
-            renderer.draw_text(
-                label,
-                &renderer.font_micro,
-                chip,
-                if is_active {
-                    tokens.accent
+            );
+            renderer.restore_transform(xf);
+            let sub_text = if on_break {
+                "Step back, stretch & breathe".to_string()
+            } else {
+                let (part, total) = state.focus_current_part_info();
+                let block_str = format_compact_dur(state.focus_phase_duration_secs);
+                if total > 1 {
+                    format!("Focus part {part} of {total}  ·  {block_str} block")
                 } else {
-                    tokens.text_muted
+                    format!("{block_str} continuous focus")
+                }
+            };
+            renderer.draw_text(
+                &sub_text,
+                &renderer.font_small,
+                RectF::new(
+                    hero_card.x + 12.0,
+                    hero_card.y + 82.0 + (1.0 - ease) * 6.0,
+                    hero_card.w - 24.0,
+                    22.0,
+                ),
+                if on_break {
+                    amber_color(0.95 * ease)
+                } else {
+                    clock_tokens.text_secondary
                 },
                 TextAlign::Center,
             )?;
-        }
+
+            // Subtle total session remaining readout
+            let rem_total = state.focus_remaining_secs.ceil().max(0.0) as u32;
+            let total_hint = if on_break {
+                format!("{} focus left after break", format_compact_dur(rem_total))
+            } else if state.focus_break_count > 0 {
+                format!("{} focus remaining", format_compact_dur(rem_total))
+            } else {
+                String::new()
+            };
+            if !total_hint.is_empty() {
+                renderer.draw_text(
+                    &total_hint,
+                    &renderer.font_micro,
+                    RectF::new(
+                        hero_card.x + 12.0,
+                        hero_card.y + 104.0 + (1.0 - ease) * 5.0,
+                        hero_card.w - 24.0,
+                        18.0,
+                    ),
+                    clock_tokens.text_muted,
+                    TextAlign::Center,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+
+    if wheels_a > 0.01 {
+        let ease = wheels_a * wheels_a * (3.0 - 2.0 * wheels_a);
+        let wheel_tokens = tokens.with_alpha(ease);
+        let w_cx = hero_card.x + hero_card.w * 0.5;
+        let w_cy = hero_card.y + hero_card.h * 0.5;
+        let w_scale = 0.94 + 0.06 * ease;
+        let w_shift = (1.0 - ease) * -6.0;
+        let mut wheel_res = Ok(());
+        renderer.fade(hero_card, ease, || -> Result<()> {
+            let xf = renderer.push_scale_at(w_scale, w_cx, w_cy + w_shift);
+            wheel_res = (|| -> Result<()> {
+                // Dual tactile vertical scroll wheels: Hours (0..=6) : Minutes (0..=59) + quick presets
+                let wheels_outer = RectF::new(
+                    hero_card.x + 12.0,
+                    hero_card.y + 7.0 + w_shift,
+                    hero_card.w - 24.0,
+                    92.0,
+                );
+                let band_h = 30.0;
+                let band_cy = wheels_outer.y + wheels_outer.h * 0.5;
+                let band = RectF::new(
+                    wheels_outer.x + 4.0,
+                    band_cy - band_h * 0.5,
+                    wheels_outer.w - 8.0,
+                    band_h,
+                );
+                renderer.draw_sunken_field(band, 9.0, &wheel_tokens)?;
+                renderer.draw_rounded_card(
+                    band,
+                    9.0,
+                    color_alpha(wheel_tokens.accent, 0.08 * ease),
+                    Some(color_alpha(wheel_tokens.accent_stroke, 0.42 * ease)),
+                )?;
+
+                let half_w = (wheels_outer.w - 14.0) * 0.5;
+                let hour_rect = RectF::new(wheels_outer.x, wheels_outer.y, half_w, wheels_outer.h);
+                let min_rect = RectF::new(
+                    wheels_outer.x + half_w + 14.0,
+                    wheels_outer.y,
+                    half_w,
+                    wheels_outer.h,
+                );
+                if wheels_interactive {
+                    state.focus_hour_wheel_rect = Some(hour_rect);
+                    state.focus_wheel_rect = Some(min_rect);
+                }
+
+                draw_single_wheel(
+                    renderer,
+                    state,
+                    &wheel_tokens,
+                    hour_rect,
+                    state.focus_hour_wheel_pos,
+                    0,
+                    6,
+                    "hr",
+                    false,
+                    HitAction::FocusHourWheelDrag,
+                    HitAction::FocusHourWheelStep(-1),
+                    HitAction::FocusHourWheelStep(1),
+                    wheels_interactive,
+                )?;
+                // Subtle colon divider between Hours and Minutes
+                renderer.draw_text(
+                    ":",
+                    &renderer.font_title,
+                    RectF::new(wheels_outer.x + half_w, band_cy - 14.0, 14.0, 26.0),
+                    color_alpha(wheel_tokens.text_secondary, 0.65 * ease),
+                    TextAlign::Center,
+                )?;
+                draw_single_wheel(
+                    renderer,
+                    state,
+                    &wheel_tokens,
+                    min_rect,
+                    state.focus_wheel_pos,
+                    0,
+                    59,
+                    "min",
+                    true,
+                    HitAction::FocusWheelDrag,
+                    HitAction::FocusWheelStep(-1),
+                    HitAction::FocusWheelStep(1),
+                    wheels_interactive,
+                )?;
+
+                // Preset dock along the bottom of the hero card with stretchy sliding pill
+                let presets = [(15u32, "15m"), (25, "25m"), (45, "45m"), (60, "1h"), (90, "1.5h")];
+                let chip_w = 43.0;
+                let chip_gap = 3.0;
+                let dock_pad = 2.0;
+                let dock_w = presets.len() as f32 * chip_w
+                    + (presets.len() - 1) as f32 * chip_gap
+                    + dock_pad * 2.0;
+                let dock_rect = RectF::new(
+                    hero_card.x + (hero_card.w - dock_w) * 0.5,
+                    hero_card.y + hero_card.h - 29.0 + w_shift,
+                    dock_w,
+                    23.0,
+                );
+                renderer.draw_sunken_field(dock_rect, 8.0, &wheel_tokens)?;
+
+                let stride = chip_w + chip_gap;
+                let pill_a = state.focus_sub_preset_alpha.clamp(0.0, 1.0) * ease;
+                if pill_a > 0.01 {
+                    let p_start = state.focus_sub_preset_pill.start.value;
+                    let p_end = state.focus_sub_preset_pill.end.value;
+                    let pill_rect = RectF::new(
+                        dock_rect.x + dock_pad + p_start * stride,
+                        dock_rect.y + dock_pad,
+                        ((p_end - p_start) * stride - chip_gap).max(chip_w * 0.4),
+                        dock_rect.h - dock_pad * 2.0,
+                    );
+                    let pill_tokens = tokens.with_alpha(pill_a);
+                    renderer.draw_selection_pill(pill_rect, &pill_tokens)?;
+                }
+
+                let mut px = dock_rect.x + dock_pad;
+                let cur_mins = (state.focus_duration_secs as f32 / 60.0).round() as u32;
+                for (mins, label) in presets {
+                    let chip = RectF::new(
+                        px,
+                        dock_rect.y + dock_pad,
+                        chip_w,
+                        dock_rect.h - dock_pad * 2.0,
+                    );
+                    px += stride;
+                    let action = HitAction::SetFocusPreset(mins * 60);
+                    let is_active = cur_mins == mins;
+                    let hover = if wheels_interactive {
+                        state.hover_t(action)
+                    } else {
+                        0.0
+                    };
+                    push_hit(state, wheels_interactive, chip, action);
+                    if !is_active && hover > 0.01 {
+                        let mut hc = wheel_tokens.nav_pill_hover;
+                        hc.a *= hover;
+                        renderer.draw_rounded_card(chip, 6.0, hc, None)?;
+                    }
+                    renderer.draw_text(
+                        label,
+                        &renderer.font_micro,
+                        chip,
+                        if is_active {
+                            wheel_tokens.text_primary
+                        } else {
+                            lerp_color(wheel_tokens.text_muted, wheel_tokens.text_secondary, hover)
+                        },
+                        TextAlign::Center,
+                    )?;
+                }
+                Ok(())
+            })();
+            renderer.restore_transform(xf);
+            wheel_res
+        })?;
     }
 
     // --- 3. Right Config Cards (Breaks + Break Length + Summary) ---
@@ -530,23 +684,26 @@ pub fn draw_focus_subview(
     } else {
         tokens.accent
     };
+    let p_glow = (0.14 + start_hover * 0.22) * (0.40 + 0.60 * glass) * (0.55 + 0.45 * state.focus_glow_anim);
     renderer.draw_radial_glow(
         start_rect.x + start_rect.w * 0.5,
         start_rect.y + start_rect.h * 0.5,
-        start_rect.w * 0.58 + start_hover * 8.0,
-        start_rect.h * 0.72 + start_hover * 5.0,
-        color_alpha(primary_fill, 0.14 + start_hover * 0.22),
+        start_rect.w * 0.58 + start_hover * 6.0,
+        start_rect.h * 0.72 + start_hover * 4.0,
+        color_alpha(primary_fill, p_glow),
         color_alpha(primary_fill, 0.0),
     )?;
-    renderer.draw_rounded_card(
+    renderer.draw_accent_glass_disc(
         start_draw,
         10.0,
-        lerp_color(primary_fill, tokens.text_primary, start_hover * 0.12),
-        if start_hover > 0.01 {
-            Some(color_alpha(tokens.card_catchlight, start_hover * 0.85))
-        } else {
-            None
-        },
+        primary_fill,
+        primary_fill,
+        tokens.card_rim_top,
+        tokens.card_rim_bottom,
+        primary_fill,
+        1.0,
+        start_hover,
+        tokens.oled_t,
     )?;
     let start_label = if state.focus_running {
         "Pause"
@@ -555,15 +712,36 @@ pub fn draw_focus_subview(
     } else {
         "Start Focus"
     };
+    state.set_focus_btn_label(start_label);
+    let btn_t = state.spring_focus_btn.value.clamp(0.0, 1.0);
+    let btn_text_col = if on_break && state.focus_running {
+        rgba(22, 16, 4, 0.96)
+    } else {
+        tokens.accent_text_on
+    };
+    if let Some(prev) = state.focus_btn_prev.clone() {
+        let mut p_col = btn_text_col;
+        p_col.a *= (1.0 - btn_t).clamp(0.0, 1.0);
+        renderer.draw_text(
+            &prev,
+            &renderer.font_label,
+            RectF::new(start_draw.x, start_draw.y - btn_t * 4.5, start_draw.w, start_draw.h),
+            p_col,
+            TextAlign::Center,
+        )?;
+    }
+    let mut b_col = btn_text_col;
+    b_col.a *= btn_t;
     renderer.draw_text(
-        start_label,
+        &state.focus_btn_cur,
         &renderer.font_label,
-        start_draw,
-        if on_break && state.focus_running {
-            rgba(22, 16, 4, 0.96)
-        } else {
-            tokens.accent_text_on
-        },
+        RectF::new(
+            start_draw.x,
+            start_draw.y + (1.0 - btn_t) * 4.5,
+            start_draw.w,
+            start_draw.h,
+        ),
+        b_col,
         TextAlign::Center,
     )?;
 
@@ -861,13 +1039,13 @@ pub fn draw_segmented_focus_bar(
     let pulse = 0.5 + 0.5 * state.focus_banner_phase.sin();
     let bar_fill_anim = state.focus_progress_anim.clamp(0.0, 1.0);
 
-    // Determine per-segment fill and per-break state
+    // Determine per-segment fill and per-break state (allow smooth drain on reset)
     let seg_fill = |idx: u32| -> f32 {
         if finished_recent {
             return 1.0;
         }
         if !active_session {
-            return 0.0;
+            return if idx == 0 { bar_fill_anim } else { 0.0 };
         }
         match state.focus_phase {
             FocusPhase::Focus { segment } => {

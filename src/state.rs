@@ -1067,6 +1067,24 @@ pub struct AppState {
     pub focus_phase_duration_secs: u32,
     pub focus_phase_remaining_secs: f32,
     pub focus_progress_anim: f32,
+    pub focus_active_anim: f32,
+    pub focus_glow_anim: f32,
+    pub focus_sound_anim: f32,
+    pub focus_clock_anim: f32,
+    pub focus_clock_sliding: bool,
+    pub focus_today_preset_pill: StretchyPill,
+    pub focus_today_preset_alpha: f32,
+    pub focus_sub_preset_pill: StretchyPill,
+    pub focus_sub_preset_alpha: f32,
+    pub focus_today_title_cur: String,
+    pub focus_today_title_prev: Option<String>,
+    pub spring_focus_today_title: Spring,
+    pub focus_btn_cur: String,
+    pub focus_btn_prev: Option<String>,
+    pub spring_focus_btn: Spring,
+    pub focus_badge_cur: String,
+    pub focus_badge_prev: Option<String>,
+    pub spring_focus_badge: Spring,
     pub focus_wheel_pos: f32,
     pub focus_wheel_target: f32,
     pub focus_wheel_drag_start_y: f32,
@@ -1195,6 +1213,7 @@ impl AppState {
         } else {
             0.0
         };
+        let init_focus_sound = if config.timer_sound_enabled { 1.0 } else { 0.0 };
         let init_posture = if config.posture == Posture::FloatingPill {
             1.0
         } else {
@@ -1338,6 +1357,24 @@ impl AppState {
             focus_phase_duration_secs: 25 * 60,
             focus_phase_remaining_secs: (25 * 60) as f32,
             focus_progress_anim: 0.0,
+            focus_active_anim: 0.0,
+            focus_glow_anim: 0.0,
+            focus_sound_anim: init_focus_sound,
+            focus_clock_anim: 1500.0,
+            focus_clock_sliding: false,
+            focus_today_preset_pill: StretchyPill::new(2.0, 3.0),
+            focus_today_preset_alpha: 1.0,
+            focus_sub_preset_pill: StretchyPill::new(1.0, 2.0),
+            focus_sub_preset_alpha: 1.0,
+            focus_today_title_cur: "Focus Timer".to_string(),
+            focus_today_title_prev: None,
+            spring_focus_today_title: Spring::new(1.0),
+            focus_btn_cur: "Start".to_string(),
+            focus_btn_prev: None,
+            spring_focus_btn: Spring::new(1.0),
+            focus_badge_cur: "Ready".to_string(),
+            focus_badge_prev: None,
+            spring_focus_badge: Spring::new(1.0),
             focus_wheel_pos: 25.0,
             focus_wheel_target: 25.0,
             focus_wheel_drag_start_y: 0.0,
@@ -2512,6 +2549,61 @@ impl AppState {
             && self.live.today.weather.loading;
         let picker_scanning = self.is_picker_scanning_visible();
 
+        let focus_today_presets = [300u32, 900, 1500, 2700];
+        let focus_sub_presets = [900u32, 1500, 2700, 3600, 5400];
+        let today_preset_idx = focus_today_presets
+            .iter()
+            .position(|&s| s == self.focus_duration_secs);
+        let sub_cur_mins = (self.focus_duration_secs as f32 / 60.0).round() as u32;
+        let sub_preset_idx = focus_sub_presets
+            .iter()
+            .position(|&s| s / 60 == sub_cur_mins);
+        let target_today_preset_a = if today_preset_idx.is_some() { 1.0 } else { 0.0 };
+        let target_sub_preset_a = if sub_preset_idx.is_some() { 1.0 } else { 0.0 };
+        let focus_glow_target = if self.focus_running
+            || self
+                .focus_finished_flash
+                .map(|t| t.elapsed().as_secs_f32() < 4.5)
+                .unwrap_or(false)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let focus_sound_target = if self.config.timer_sound_enabled { 1.0 } else { 0.0 };
+        let focus_fp_target = if self.focus_has_started || self.focus_running {
+            self.focus_phase_progress()
+        } else if self.focus_finished_flash.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let focus_active_target = if self.focus_has_started || self.focus_running {
+            1.0
+        } else {
+            0.0
+        };
+        let focus_anim_moving = (self.focus_glow_anim - focus_glow_target).abs() > 0.003
+            || (self.focus_active_anim - focus_active_target).abs() > 0.003
+            || (self.focus_sound_anim - focus_sound_target).abs() > 0.003
+            || (self.focus_progress_anim - focus_fp_target).abs() > 0.001
+            || self.focus_clock_sliding
+            || (self.focus_today_preset_alpha - target_today_preset_a).abs() > 0.005
+            || (self.focus_sub_preset_alpha - target_sub_preset_a).abs() > 0.005
+            || today_preset_idx.is_some_and(|i| {
+                let p = i as f32;
+                self.focus_today_preset_pill
+                    .is_moving(p, p + 1.0, SETTINGS_SELECTION_EPSILON)
+            })
+            || sub_preset_idx.is_some_and(|i| {
+                let p = i as f32;
+                self.focus_sub_preset_pill
+                    .is_moving(p, p + 1.0, SETTINGS_SELECTION_EPSILON)
+            })
+            || self.spring_focus_today_title.is_moving(1.0, 0.004)
+            || self.spring_focus_btn.is_moving(1.0, 0.004)
+            || self.spring_focus_badge.is_moving(1.0, 0.004);
+
         self.spring_w.is_moving(tw, 0.35)
             || self.spring_h.is_moving(th, 0.35)
             || self.spring_hide.is_moving(target_hide, 0.004)
@@ -2520,6 +2612,7 @@ impl AppState {
             || (self.focus_hour_wheel_pos - self.focus_hour_wheel_target).abs() > 0.004
             || self.spring_focus_breaks_num.is_moving(1.0, 0.004)
             || self.spring_focus_break_dur_num.is_moving(1.0, 0.004)
+            || focus_anim_moving
             || self.is_focus_banner_active()
             || (self.focus_running
                 && self.expanded
@@ -2676,12 +2769,16 @@ impl AppState {
     }
 
     pub fn set_focus_duration_secs(&mut self, secs: u32) {
+        let prev_rem = self.focus_animated_display_secs();
         let clamped = secs.clamp(60, 6 * 3600 + 59 * 60);
         self.focus_duration_secs = clamped;
         let total_mins = (clamped as f32 / 60.0).round() as u32;
         self.focus_hour_wheel_target = (total_mins / 60).clamp(0, 6) as f32;
         self.focus_wheel_target = (total_mins % 60) as f32;
         self.reset_focus_timer();
+        // Smoothly roll the displayed countdown clock from the previous preset duration.
+        self.focus_clock_anim = prev_rem;
+        self.focus_clock_sliding = (prev_rem - clamped as f32).abs() > 0.5;
     }
 
     pub fn sync_focus_wheels_instant(&mut self) {
@@ -2734,6 +2831,7 @@ impl AppState {
     }
 
     pub fn reset_focus_timer(&mut self) {
+        let prev_rem = self.focus_display_remaining_secs();
         let seg0 = Self::focus_segment_secs(self.focus_duration_secs, self.focus_break_count, 0);
         self.focus_running = false;
         self.focus_has_started = false;
@@ -2741,11 +2839,51 @@ impl AppState {
         self.focus_phase_duration_secs = seg0;
         self.focus_phase_remaining_secs = seg0 as f32;
         self.focus_remaining_secs = self.focus_duration_secs as f32;
-        self.focus_progress_anim = 0.0;
+        // Keep focus_progress_anim & start focus_clock_anim from previous remaining time so reset animates smoothly.
+        self.focus_clock_anim = prev_rem;
+        self.focus_clock_sliding = (prev_rem - self.focus_duration_secs as f32).abs() > 0.5;
         self.focus_finished_flash = None;
         self.focus_sound_pending = None;
         self.save_focus_timer_state();
         self.dirty = true;
+    }
+
+    pub fn focus_animated_display_secs(&self) -> f32 {
+        if self.focus_clock_sliding {
+            self.focus_clock_anim.max(0.0)
+        } else {
+            self.focus_display_remaining_secs()
+        }
+    }
+
+    pub fn set_focus_today_title(&mut self, next: &str) {
+        if self.focus_today_title_cur != next {
+            self.focus_today_title_prev = Some(std::mem::replace(
+                &mut self.focus_today_title_cur,
+                next.to_string(),
+            ));
+            self.spring_focus_today_title.set(0.0);
+        }
+    }
+
+    pub fn set_focus_btn_label(&mut self, next: &str) {
+        if self.focus_btn_cur != next {
+            self.focus_btn_prev = Some(std::mem::replace(
+                &mut self.focus_btn_cur,
+                next.to_string(),
+            ));
+            self.spring_focus_btn.set(0.0);
+        }
+    }
+
+    pub fn set_focus_badge_label(&mut self, next: &str) {
+        if self.focus_badge_cur != next {
+            self.focus_badge_prev = Some(std::mem::replace(
+                &mut self.focus_badge_cur,
+                next.to_string(),
+            ));
+            self.spring_focus_badge.set(0.0);
+        }
     }
 
     pub fn toggle_focus_timer(&mut self) {
@@ -3054,7 +3192,7 @@ impl AppState {
         };
         let fp_diff = target_fp - self.focus_progress_anim;
         if fp_diff.abs() > 0.0005 {
-            self.focus_progress_anim += fp_diff * (1.0 - (-12.0 * dt).exp());
+            self.focus_progress_anim += fp_diff * (1.0 - (-10.0 * dt).exp());
             if (target_fp - self.focus_progress_anim).abs() <= 0.0005 {
                 self.focus_progress_anim = target_fp;
             } else {
@@ -3062,6 +3200,116 @@ impl AppState {
             }
         } else {
             self.focus_progress_anim = target_fp;
+        }
+
+        // Smooth crossfade between scroll wheels (0.0) and active countdown clock (1.0) in Focus sub-page.
+        let focus_active_target = if self.focus_has_started || self.focus_running {
+            1.0
+        } else {
+            0.0
+        };
+        let fa_diff = focus_active_target - self.focus_active_anim;
+        if fa_diff.abs() > 0.003 {
+            self.focus_active_anim += fa_diff * (1.0 - (-11.0 * dt).exp());
+            any_moved = true;
+        } else {
+            self.focus_active_anim = focus_active_target;
+        }
+
+        // Smooth ambient glow fade for start/pause/reset/complete.
+        let focus_glow_target = if self.focus_running
+            || self
+                .focus_finished_flash
+                .map(|t| t.elapsed().as_secs_f32() < 4.5)
+                .unwrap_or(false)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let fg_diff = focus_glow_target - self.focus_glow_anim;
+        if fg_diff.abs() > 0.003 {
+            self.focus_glow_anim += fg_diff * (1.0 - (-9.5 * dt).exp());
+            any_moved = true;
+        } else {
+            self.focus_glow_anim = focus_glow_target;
+        }
+
+        // Smooth sound toggle transition in Focus sub-page.
+        let focus_sound_target = if self.config.timer_sound_enabled { 1.0 } else { 0.0 };
+        let fs_diff = focus_sound_target - self.focus_sound_anim;
+        if fs_diff.abs() > 0.003 {
+            self.focus_sound_anim += fs_diff * (1.0 - (-14.0 * dt).exp());
+            any_moved = true;
+        } else {
+            self.focus_sound_anim = focus_sound_target;
+        }
+
+        // Smooth countdown roll back to full duration when reset is clicked.
+        if self.focus_clock_sliding {
+            let target_rem = self.focus_display_remaining_secs();
+            let rem_diff = target_rem - self.focus_clock_anim;
+            if rem_diff.abs() <= 0.4 {
+                self.focus_clock_anim = target_rem;
+                self.focus_clock_sliding = false;
+            } else {
+                self.focus_clock_anim += rem_diff * (1.0 - (-11.0 * dt).exp());
+                any_moved = true;
+            }
+        } else {
+            self.focus_clock_anim = self.focus_display_remaining_secs();
+        }
+
+        // Stretchy preset pills on Today's Focus card & Focus sub-page.
+        let today_presets = [300u32, 900, 1500, 2700];
+        let sub_presets = [900u32, 1500, 2700, 3600, 5400];
+        let today_idx = today_presets.iter().position(|&s| s == self.focus_duration_secs);
+        let sub_mins = (self.focus_duration_secs as f32 / 60.0).round() as u32;
+        let sub_idx = sub_presets.iter().position(|&s| s / 60 == sub_mins);
+        let target_today_a = if today_idx.is_some() { 1.0 } else { 0.0 };
+        let target_sub_a = if sub_idx.is_some() { 1.0 } else { 0.0 };
+        if (self.focus_today_preset_alpha - target_today_a).abs() > 0.005 {
+            self.focus_today_preset_alpha +=
+                (target_today_a - self.focus_today_preset_alpha) * (1.0 - (-14.0 * dt).exp());
+            any_moved = true;
+        } else {
+            self.focus_today_preset_alpha = target_today_a;
+        }
+        if (self.focus_sub_preset_alpha - target_sub_a).abs() > 0.005 {
+            self.focus_sub_preset_alpha +=
+                (target_sub_a - self.focus_sub_preset_alpha) * (1.0 - (-14.0 * dt).exp());
+            any_moved = true;
+        } else {
+            self.focus_sub_preset_alpha = target_sub_a;
+        }
+        if let Some(i) = today_idx {
+            let p = i as f32;
+            any_moved |= self
+                .focus_today_preset_pill
+                .step(p, p + 1.0, dt, SETTINGS_SELECTION_EPSILON);
+        }
+        if let Some(i) = sub_idx {
+            let p = i as f32;
+            any_moved |= self
+                .focus_sub_preset_pill
+                .step(p, p + 1.0, dt, SETTINGS_SELECTION_EPSILON);
+        }
+
+        // Crossfade/slide springs for Focus status/title/button text.
+        if self.spring_focus_today_title.step(1.0, dt, 420.0, 36.0, 0.004) {
+            any_moved = true;
+        } else {
+            self.focus_today_title_prev = None;
+        }
+        if self.spring_focus_btn.step(1.0, dt, 460.0, 38.0, 0.004) {
+            any_moved = true;
+        } else {
+            self.focus_btn_prev = None;
+        }
+        if self.spring_focus_badge.step(1.0, dt, 420.0, 36.0, 0.004) {
+            any_moved = true;
+        } else {
+            self.focus_badge_prev = None;
         }
         any_moved |= self
             .spring_settings

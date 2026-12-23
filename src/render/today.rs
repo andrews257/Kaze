@@ -438,52 +438,83 @@ fn draw_today_main(
         .map(|t| t.elapsed().as_secs_f32() < 4.0)
         .unwrap_or(false)
         && !active_session;
+    let glass = (1.0 - tokens.oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let accent_live = if on_break {
-        rgba(251, 191, 36, 1.0)
+        // Softer, less glaring amber for break mode in both appearances.
+        rgba(235, 178, 56, 1.0)
+    } else if finished_recent {
+        rgba(52, 211, 153, 1.0)
     } else {
         tokens.accent
     };
 
+    // Golden/emerald break border ONLY in Liquid Glass mode — never in OLED Black.
+    let card_rim_top = if (finished_recent || on_break) && glass > 0.01 {
+        let mut r = accent_live;
+        r.a = (if on_break { 0.42 } else { 0.48 }) * glass;
+        lerp_color(tokens.card_rim_top, r, glass)
+    } else {
+        tokens.card_rim_top
+    };
     renderer.draw_glass_card(
         foc_card,
         13.0,
-        if finished_recent {
-            tokens.accent_soft_top
+        if finished_recent && glass > 0.01 {
+            lerp_color(tokens.card_top, tokens.accent_soft_top, glass * 0.65)
         } else {
             tokens.card_top
         },
-        if finished_recent {
-            tokens.accent_soft_bottom
+        if finished_recent && glass > 0.01 {
+            lerp_color(tokens.card_bottom, tokens.accent_soft_bottom, glass * 0.65)
         } else {
             tokens.card_bottom
         },
-        if finished_recent || on_break {
-            accent_live
-        } else {
-            tokens.card_rim_top
-        },
+        card_rim_top,
         tokens.card_rim_bottom,
     )?;
 
-    let glow_t = state.toggle_t(HitAction::ToggleFocusTimer, state.focus_running || finished_recent);
+    // Smooth animated glow from the left — rounded-clipped in Glass and naturally contained in OLED
+    // so it never hits a hard invisible rectangle edge.
+    let glow_t = state.focus_glow_anim.clamp(0.0, 1.0);
     if glow_t > 0.005 {
-        renderer.push_clip(foc_card);
+        let base_a = if finished_recent {
+            0.16 * glass + 0.10 * (1.0 - glass)
+        } else if on_break {
+            0.095 * glass + 0.065 * (1.0 - glass)
+        } else {
+            0.12 * glass + 0.08 * (1.0 - glass)
+        };
         let mut inner = accent_live;
-        inner.a = (if finished_recent { 0.22 } else if on_break { 0.17 } else { 0.13 }) * glow_t;
+        inner.a = base_a * glow_t;
         let mut outer = accent_live;
         outer.a = 0.0;
-        renderer.draw_radial_glow(
-            foc_card.x + 56.0,
-            foc_card.y + foc_card.h * 0.52,
-            110.0,
-            58.0,
-            inner,
-            outer,
-        )?;
-        renderer.pop_clip();
+        if glass > 0.02 {
+            renderer.draw_rounded_radial_glow(
+                foc_card,
+                13.0,
+                foc_card.x + 62.0,
+                foc_card.y + foc_card.h * 0.52,
+                118.0,
+                56.0,
+                inner,
+                outer,
+            )?;
+        } else {
+            // In OLED Black there is no border, so keep the radial glow fully inside the card bounds.
+            let rx = (foc_card.w * 0.42).min(96.0);
+            let ry = (foc_card.h * 0.46).min(42.0);
+            renderer.draw_radial_glow(
+                foc_card.x + rx * 0.92,
+                foc_card.y + foc_card.h * 0.52,
+                rx,
+                ry,
+                inner,
+                outer,
+            )?;
+        }
     }
 
-    // Header: Title + clickable `>` expand button to open the full Focus Timer subpage
+    // Header: Title with smooth crossfade/slide transition + clickable `>` expand button
     let foc_title = if finished_recent {
         "Session Complete!"
     } else if on_break {
@@ -492,6 +523,18 @@ fn draw_today_main(
         "Focus Running"
     } else {
         "Focus Timer"
+    };
+    state.set_focus_today_title(foc_title);
+    let title_t = state.spring_focus_today_title.value.clamp(0.0, 1.0);
+    let title_col = if finished_recent || state.focus_running || on_break {
+        accent_live
+    } else {
+        let open_h = if interactive {
+            state.hover_t(HitAction::OpenFocusSubView)
+        } else {
+            0.0
+        };
+        lerp_color(tokens.text_primary, tokens.accent, open_h * 0.45)
     };
     let open_rect = RectF::new(foc_card.x + 8.0, foc_card.y + 6.0, 128.0, 22.0);
     let open_hover = if interactive {
@@ -505,15 +548,30 @@ fn draw_today_main(
             action: HitAction::OpenFocusSubView,
         });
     }
+    let title_rect = RectF::new(foc_card.x + 14.0, foc_card.y + 8.0, 118.0, 20.0);
+    if let Some(prev) = state.focus_today_title_prev.clone() {
+        let mut p_col = title_col;
+        p_col.a *= (1.0 - title_t).clamp(0.0, 1.0);
+        renderer.draw_text(
+            &prev,
+            &renderer.font_label,
+            RectF::new(title_rect.x, title_rect.y - title_t * 5.0, title_rect.w, title_rect.h),
+            p_col,
+            TextAlign::LeftCenter,
+        )?;
+    }
+    let mut c_col = title_col;
+    c_col.a *= title_t;
     renderer.draw_text(
-        foc_title,
+        &state.focus_today_title_cur,
         &renderer.font_label,
-        RectF::new(foc_card.x + 14.0, foc_card.y + 8.0, 112.0, 20.0),
-        if finished_recent || state.focus_running || on_break {
-            accent_live
-        } else {
-            lerp_color(tokens.text_primary, tokens.accent, open_hover * 0.45)
-        },
+        RectF::new(
+            title_rect.x,
+            title_rect.y + (1.0 - title_t) * 5.0,
+            title_rect.w,
+            title_rect.h,
+        ),
+        c_col,
         TextAlign::LeftCenter,
     )?;
 
@@ -535,32 +593,57 @@ fn draw_today_main(
         lerp_color(tokens.text_secondary, tokens.accent, open_hover),
     )?;
 
-    // Preset chips: 5m, 15m, 25m, 45m (shifted cleanly left of the `>` button)
+    // Preset dock: 5m, 15m, 25m, 45m with stretchy sliding selection pill
     let presets = [(300u32, "5m"), (900, "15m"), (1500, "25m"), (2700, "45m")];
-    let chip_w = 35.0;
-    let chip_gap = 4.0;
-    let mut cx = expand_btn.x - 6.0 - (presets.len() as f32 * chip_w + 3.0 * chip_gap);
+    let chip_w = 34.0;
+    let chip_gap = 2.0;
+    let dock_pad = 2.0;
+    let dock_w = presets.len() as f32 * chip_w + (presets.len() - 1) as f32 * chip_gap + dock_pad * 2.0;
+    let dock_rect = RectF::new(expand_btn.x - 6.0 - dock_w, foc_card.y + 7.0, dock_w, 22.0);
+    renderer.draw_sunken_field(dock_rect, 8.0, tokens)?;
+
+    let stride = chip_w + chip_gap;
+    let pill_a = state.focus_today_preset_alpha.clamp(0.0, 1.0);
+    if pill_a > 0.01 {
+        let p_start = state.focus_today_preset_pill.start.value;
+        let p_end = state.focus_today_preset_pill.end.value;
+        let pill_rect = RectF::new(
+            dock_rect.x + dock_pad + p_start * stride,
+            dock_rect.y + dock_pad,
+            ((p_end - p_start) * stride - chip_gap).max(chip_w * 0.4),
+            dock_rect.h - dock_pad * 2.0,
+        );
+        let pill_tokens = tokens.with_alpha(pill_a);
+        renderer.draw_selection_pill(pill_rect, &pill_tokens)?;
+    }
+
+    let mut cx = dock_rect.x + dock_pad;
     for (secs, label) in presets {
-        let chip = RectF::new(cx, foc_card.y + 7.0, chip_w, 22.0);
-        cx += chip_w + chip_gap;
+        let chip = RectF::new(cx, dock_rect.y + dock_pad, chip_w, dock_rect.h - dock_pad * 2.0);
+        cx += stride;
         let action = HitAction::SetFocusPreset(secs);
         let active = state.focus_duration_secs == secs;
+        let hover = if interactive { state.hover_t(action) } else { 0.0 };
         state.hit_regions.push(HitRegion { rect: chip, action });
-        renderer.draw_interactive_card(state, chip, 7.0, active, action, tokens)?;
+        if !active && hover > 0.01 {
+            let mut hc = tokens.nav_pill_hover;
+            hc.a *= hover;
+            renderer.draw_rounded_card(chip, 6.0, hc, None)?;
+        }
         renderer.draw_text(
             label,
             &renderer.font_small,
             chip,
             if active {
-                tokens.accent
+                tokens.text_primary
             } else {
-                tokens.text_muted
+                lerp_color(tokens.text_muted, tokens.text_secondary, hover)
             },
             TextAlign::Center,
         )?;
     }
 
-    let rem_secs = state.focus_display_remaining_secs().ceil().max(0.0) as u32;
+    let rem_secs = state.focus_animated_display_secs().ceil().max(0.0) as u32;
     let hh = rem_secs / 3600;
     let mm = (rem_secs % 3600) / 60;
     let ss = rem_secs % 60;
@@ -593,16 +676,16 @@ fn draw_today_main(
         rect: start_rect,
         action: HitAction::ToggleFocusTimer,
     });
-    let glow_scale = 1.0 - tokens.oled_t * 0.55;
+    let glow_scale = (0.35 + 0.65 * glass) * (0.55 + 0.45 * glow_t);
     let mut g_in = tokens.accent;
-    g_in.a = (0.14 + start_hover * 0.28) * glow_scale;
+    g_in.a = (0.14 + start_hover * 0.24) * glow_scale;
     let mut g_out = tokens.accent;
     g_out.a = 0.0;
     renderer.draw_radial_glow(
         start_rect.x + start_rect.w * 0.5,
         start_rect.y + start_rect.h * 0.5,
-        start_rect.w * 0.62 + start_hover * 8.0,
-        start_rect.h * 0.72 + start_hover * 6.0,
+        start_rect.w * 0.58 + start_hover * 6.0,
+        start_rect.h * 0.68 + start_hover * 4.0,
         g_in,
         g_out,
     )?;
@@ -618,17 +701,38 @@ fn draw_today_main(
         start_hover,
         tokens.oled_t,
     )?;
+    let btn_label = if state.focus_running {
+        "Pause"
+    } else if rem_secs < state.focus_duration_secs && rem_secs > 0 {
+        "Resume"
+    } else {
+        "Start"
+    };
+    state.set_focus_btn_label(btn_label);
+    let btn_t = state.spring_focus_btn.value.clamp(0.0, 1.0);
+    if let Some(prev) = state.focus_btn_prev.clone() {
+        let mut p_col = tokens.accent_text_on;
+        p_col.a *= (1.0 - btn_t).clamp(0.0, 1.0);
+        renderer.draw_text(
+            &prev,
+            &renderer.font_small,
+            RectF::new(start_draw.x, start_draw.y - btn_t * 4.0, start_draw.w, start_draw.h),
+            p_col,
+            TextAlign::Center,
+        )?;
+    }
+    let mut b_col = tokens.accent_text_on;
+    b_col.a *= btn_t;
     renderer.draw_text(
-        if state.focus_running {
-            "Pause"
-        } else if rem_secs < state.focus_duration_secs && rem_secs > 0 {
-            "Resume"
-        } else {
-            "Start"
-        },
+        &state.focus_btn_cur,
         &renderer.font_small,
-        start_draw,
-        tokens.accent_text_on,
+        RectF::new(
+            start_draw.x,
+            start_draw.y + (1.0 - btn_t) * 4.0,
+            start_draw.w,
+            start_draw.h,
+        ),
+        b_col,
         TextAlign::Center,
     )?;
 
