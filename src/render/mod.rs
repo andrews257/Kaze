@@ -207,10 +207,10 @@ pub struct GlassRenderer {
     cached_clip_bmps: RefCell<HashMap<u64, (ID2D1Bitmap, ID2D1BitmapBrush)>>,
     cached_lin2_brushes: RefCell<HashMap<[u32; 8], ID2D1LinearGradientBrush>>,
     cached_lin3_brushes: RefCell<HashMap<[u32; 12], ID2D1LinearGradientBrush>>,
-    cached_multi_lin3_brushes: RefCell<HashMap<[u32; 15], ID2D1LinearGradientBrush>>,
     cached_rad2_brushes: RefCell<HashMap<[u32; 8], ID2D1RadialGradientBrush>>,
     lyrics_mesh_bmp: RefCell<Option<ID2D1Bitmap>>,
     lyrics_mesh_buf: RefCell<Vec<u8>>,
+    lyrics_mesh_f32: RefCell<Vec<f32>>,
     cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
     lyric_layouts: RefCell<std::collections::VecDeque<LyricLayout>>,
     last_measured_lyric: String,
@@ -557,10 +557,10 @@ impl GlassRenderer {
                 cached_clip_bmps: RefCell::new(HashMap::new()),
                 cached_lin2_brushes: RefCell::new(HashMap::with_capacity(64)),
                 cached_lin3_brushes: RefCell::new(HashMap::with_capacity(32)),
-                cached_multi_lin3_brushes: RefCell::new(HashMap::with_capacity(16)),
                 cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
                 lyrics_mesh_bmp: RefCell::new(None),
-                lyrics_mesh_buf: RefCell::new(Vec::with_capacity(240 * 140 * 4)),
+                lyrics_mesh_buf: RefCell::new(Vec::with_capacity(192 * 112 * 4)),
+                lyrics_mesh_f32: RefCell::new(Vec::with_capacity(192 * 112 * 4 * 2)),
                 cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
                 lyric_layouts: RefCell::default(),
                 last_measured_lyric: String::new(),
@@ -614,7 +614,6 @@ impl GlassRenderer {
         self.cached_clip_bmps.borrow_mut().clear();
         self.cached_lin2_brushes.borrow_mut().clear();
         self.cached_lin3_brushes.borrow_mut().clear();
-        self.cached_multi_lin3_brushes.borrow_mut().clear();
         self.cached_rad2_brushes.borrow_mut().clear();
         self.lyrics_mesh_bmp.borrow_mut().take();
         // Lyric layouts hold drawing-effect references to the previous love_rose_brush.
@@ -1414,23 +1413,25 @@ impl GlassRenderer {
         Ok(())
     }
 
-    /// Renders a precomputed, dithered `f32 -> BGRA8` premultiplied fluid mesh bitmap
-    /// across `rect` with linear interpolation. Avoids Direct2D's un-dithered 8-bit
-    /// radial gradient contour rings completely while staying fast via a reused bitmap.
+    /// Renders an Apple Music–style continuous fluid color mesh derived purely from
+    /// Kaze's extracted `ArtLiquidPalette` (no radial circles, no blurred album art).
+    /// Evaluates a domain-warped 5-color silk field in `f32`, applies a wide separable
+    /// Gaussian blur in `f32`, dithers down to premultiplied `BGRA8`, and upscales
+    /// linearly from a single reused bitmap.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_lyrics_mesh_bitmap(
+    pub fn draw_apple_fluid_mesh(
         &self,
         rect: RectF,
         body_y: f32,
         view_alpha: f32,
         oled: bool,
-        g_top: D2D1_COLOR_F,
-        g_mid: D2D1_COLOR_F,
-        g_bot: D2D1_COLOR_F,
-        pools: &[(D2D1_COLOR_F, f32, f32, f32, f32, f32)],
+        palette: &ArtLiquidPalette,
+        phase: f32,
+        pulse: f32,
     ) -> Result<()> {
-        const W: usize = 240;
-        const H: usize = 140;
+        const W: usize = 192;
+        const H: usize = 112;
+        const PLANE: usize = W * H * 4;
         let opacity = view_alpha.clamp(0.0, 1.0);
         if opacity <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 {
             return Ok(());
@@ -1438,119 +1439,206 @@ impl GlassRenderer {
 
         let top_floor = if oled { body_y + 12.0 } else { body_y };
         let avail_h = (rect.h - top_floor).max(60.0);
-        let grad_top_y = if oled {
-            top_floor + avail_h * 0.06
-        } else {
-            top_floor
+        let aspect = (rect.w / rect.h.max(1.0)).clamp(0.8, 3.0);
+
+        // Counter-rotating flow axes for organic Apple Music–style cloud drift.
+        // All phase multipliers are integers because `state.liquid_phase` wraps mod TAU.
+        let (sa, ca) = phase.sin_cos();
+        let (sb, cb) = (-phase + 1.35).sin_cos();
+        let warp_amp = 1.0 + pulse * 0.24;
+
+        // Slightly deeper dark tones in OLED Black so lyrics stay crisp.
+        let dark_scale = if oled { 0.42 } else { 0.92 };
+        let dark_a = D2D1_COLOR_F {
+            r: palette.dark_a.r * dark_scale,
+            g: palette.dark_a.g * dark_scale,
+            b: palette.dark_a.b * dark_scale,
+            a: 1.0,
         };
-        let grad_span = (rect.y + rect.h - grad_top_y).max(1.0);
-        let mid_pos = if oled { 0.48_f32 } else { 0.34_f32 };
-        let inv_mid = 1.0 / mid_pos;
-        let inv_tail = 1.0 / (1.0 - mid_pos);
-        let fade_span = (avail_h * 0.24).max(1.0);
+        let dark_b = D2D1_COLOR_F {
+            r: palette.dark_b.r * dark_scale,
+            g: palette.dark_b.g * dark_scale,
+            b: palette.dark_b.b * dark_scale,
+            a: 1.0,
+        };
+        let light_a = palette.light_a;
+        let light_b = palette.light_b;
+        let mid = palette.mid;
 
-        let inv_rx_ry: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 6] = [
-            (pools[0].0, pools[0].1, pools[0].2, 1.0 / pools[0].3.max(1.0), 1.0 / pools[0].4.max(1.0), pools[0].5),
-            (pools[1].0, pools[1].1, pools[1].2, 1.0 / pools[1].3.max(1.0), 1.0 / pools[1].4.max(1.0), pools[1].5),
-            (pools[2].0, pools[2].1, pools[2].2, 1.0 / pools[2].3.max(1.0), 1.0 / pools[2].4.max(1.0), pools[2].5),
-            (pools[3].0, pools[3].1, pools[3].2, 1.0 / pools[3].3.max(1.0), 1.0 / pools[3].4.max(1.0), pools[3].5),
-            (pools[4].0, pools[4].1, pools[4].2, 1.0 / pools[4].3.max(1.0), 1.0 / pools[4].4.max(1.0), pools[4].5),
-            (pools[5].0, pools[5].1, pools[5].2, 1.0 / pools[5].3.max(1.0), 1.0 / pools[5].4.max(1.0), pools[5].5),
+        let mut f32_buf = self.lyrics_mesh_f32.borrow_mut();
+        f32_buf.resize(PLANE * 2, 0.0);
+        let (src, tmp) = f32_buf.split_at_mut(PLANE);
+
+        // Stage 1: Evaluate continuous domain-warped 5-color silk field.
+        let inv_wm1 = 1.0 / (W - 1) as f32;
+        let inv_hm1 = 1.0 / (H - 1) as f32;
+        let pulse_glow = pulse * 0.14;
+
+        for iy in 0..H {
+            let v = iy as f32 * inv_hm1;
+            let py = (v - 0.5) * 2.0;
+            let y = rect.y + v * rect.h;
+
+            // Spatial alpha envelope preserves OLED pure-black top bezel and Glass nav readability.
+            let alpha_env = if oled {
+                let u = ((y - top_floor) / (avail_h * 0.46)).clamp(0.0, 1.0);
+                let s = u * u * (3.0 - 2.0 * u);
+                s * (0.46 + 0.10 * v + pulse * 0.08)
+            } else {
+                let u = ((y - top_floor) / (avail_h * 0.28)).clamp(0.0, 1.0);
+                let s = u * u * (3.0 - 2.0 * u);
+                (0.20 + 0.34 * s) + 0.06 * v + pulse * 0.07
+            };
+
+            let row_off = iy * W * 4;
+            for ix in 0..W {
+                let u = ix as f32 * inv_wm1;
+                let px = (u - 0.5) * 2.0 * aspect;
+
+                // 2-octave gentle sinusoidal domain warp (continuous silk folds, zero circles).
+                let wx = px
+                    + warp_amp
+                        * (0.28 * (py * 2.3 + phase).sin()
+                            + 0.14 * (py * 4.1 - phase * 2.0 + px * 1.6).cos());
+                let wy = py
+                    + warp_amp
+                        * (0.26 * (px * 2.0 - phase).cos()
+                            + 0.13 * (px * 3.7 + phase * 2.0 - py * 1.5).sin());
+
+                // Rotating layer A: dark_a <-> light_a
+                let da = wx * ca + wy * sa;
+                let wa = 0.5 + 0.5 * (da * 1.35 + phase).sin();
+                let wa = wa * wa * (3.0 - 2.0 * wa);
+
+                // Counter-rotating layer B: dark_b <-> light_b
+                let db = wx * cb + wy * sb;
+                let wb = 0.5 + 0.5 * (db * 1.25 - phase + 0.8).cos();
+                let wb = wb * wb * (3.0 - 2.0 * wb);
+
+                // Weaving ribbon layer C: mid-tone cloud flowing through the folds
+                let wc = 0.5
+                    + 0.5
+                        * ((wx * 1.05 - wy * 1.15) * 1.10 + phase + 0.4 * (wy * 2.2).sin())
+                            .sin();
+                let wc = wc * wc * (3.0 - 2.0 * wc);
+
+                // Mix layers smoothly in floating point.
+                let r_ab = dark_a.r + (light_a.r - dark_a.r) * wa;
+                let g_ab = dark_a.g + (light_a.g - dark_a.g) * wa;
+                let b_ab = dark_a.b + (light_a.b - dark_a.b) * wa;
+
+                let r_cd = dark_b.r + (light_b.r - dark_b.r) * wb;
+                let g_cd = dark_b.g + (light_b.g - dark_b.g) * wb;
+                let b_cd = dark_b.b + (light_b.b - dark_b.b) * wb;
+
+                let mix_ab_cd = (0.5 + 0.5 * ((wx * 0.75 + wy * 0.90) + phase).sin())
+                    .clamp(0.0, 1.0);
+                let mut r = r_ab + (r_cd - r_ab) * mix_ab_cd;
+                let mut g = g_ab + (g_cd - g_ab) * mix_ab_cd;
+                let mut b = b_ab + (b_cd - b_ab) * mix_ab_cd;
+
+                let mid_mix = wc * 0.38;
+                r = r + (mid.r - r) * mid_mix;
+                g = g + (mid.g - g) * mid_mix;
+                b = b + (mid.b - b) * mid_mix;
+
+                // Beat-reactive luminous swell following the brighter cloud ridges.
+                let ridge = (wa * 0.5 + wb * 0.5) * pulse_glow;
+                let lift = 1.0 + ridge;
+                r = (r * lift).min(1.0);
+                g = (g * lift).min(1.0);
+                b = (b * lift).min(1.0);
+
+                // Subtle saturation lift so colors stay rich like Apple Music after heavy blur.
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let sat = 1.14 + pulse * 0.08;
+                r = (lum + (r - lum) * sat).clamp(0.0, 1.0);
+                g = (lum + (g - lum) * sat).clamp(0.0, 1.0);
+                b = (lum + (b - lum) * sat).clamp(0.0, 1.0);
+
+                let a = alpha_env.clamp(0.0, 1.0);
+                let idx = row_off + ix * 4;
+                src[idx] = r * a;
+                src[idx + 1] = g * a;
+                src[idx + 2] = b * a;
+                src[idx + 3] = a;
+            }
+        }
+
+        // Stage 2: Wide separable Gaussian blur in full f32 precision (radius 5, 2 passes).
+        // Weights: symmetric Gaussian sigma ~2.6 normalized to sum to 1.0.
+        const KERNEL: [f32; 11] = [
+            0.0258, 0.0528, 0.0914, 0.1337, 0.1653, 0.1820, 0.1653, 0.1337, 0.0914, 0.0528, 0.0258,
         ];
+        // Horizontal pass: src -> tmp
+        for iy in 0..H {
+            let row = iy * W * 4;
+            for ix in 0..W {
+                let mut sr = 0.0_f32;
+                let mut sg = 0.0_f32;
+                let mut sb = 0.0_f32;
+                let mut sa_acc = 0.0_f32;
+                for (k, &wk) in KERNEL.iter().enumerate() {
+                    let sx = (ix as isize + k as isize - 5).clamp(0, (W - 1) as isize) as usize;
+                    let si = row + sx * 4;
+                    sr += src[si] * wk;
+                    sg += src[si + 1] * wk;
+                    sb += src[si + 2] * wk;
+                    sa_acc += src[si + 3] * wk;
+                }
+                let di = row + ix * 4;
+                tmp[di] = sr;
+                tmp[di + 1] = sg;
+                tmp[di + 2] = sb;
+                tmp[di + 3] = sa_acc;
+            }
+        }
 
+        // Vertical pass: tmp -> premultiplied dithered BGRA8 buf
         let mut buf = self.lyrics_mesh_buf.borrow_mut();
-        buf.resize(W * H * 4, 0);
-
-        let step_x = rect.w / (W - 1) as f32;
+        buf.resize(PLANE, 0);
         let step_y = rect.h / (H - 1) as f32;
 
         for iy in 0..H {
             let y = rect.y + iy as f32 * step_y;
-            let row_off = iy * W * 4;
-
+            let row = iy * W * 4;
             if oled && y <= top_floor {
-                buf[row_off..row_off + W * 4].fill(0);
+                buf[row..row + W * 4].fill(0);
                 continue;
             }
-
-            let top_fade = if oled {
-                let u = ((y - top_floor) / fade_span).clamp(0.0, 1.0);
-                u * u * (3.0 - 2.0 * u)
-            } else {
-                1.0
-            };
-
-            let gy = ((y - grad_top_y) / grad_span).clamp(0.0, 1.0);
-            let (base_r, base_g, base_b, base_a) = if gy < mid_pos {
-                let t = gy * inv_mid;
-                (
-                    g_top.r + (g_mid.r - g_top.r) * t,
-                    g_top.g + (g_mid.g - g_top.g) * t,
-                    g_top.b + (g_mid.b - g_top.b) * t,
-                    g_top.a + (g_mid.a - g_top.a) * t,
-                )
-            } else {
-                let t = (gy - mid_pos) * inv_tail;
-                (
-                    g_mid.r + (g_bot.r - g_mid.r) * t,
-                    g_mid.g + (g_bot.g - g_mid.g) * t,
-                    g_mid.b + (g_bot.b - g_mid.b) * t,
-                    g_mid.a + (g_bot.a - g_mid.a) * t,
-                )
-            };
-
-            let base_pr = base_r * base_a;
-            let base_pg = base_g * base_a;
-            let base_pb = base_b * base_a;
             let fy = iy as f32;
-
             for ix in 0..W {
-                let x = rect.x + ix as f32 * step_x;
-                let mut pr = base_pr;
-                let mut pg = base_pg;
-                let mut pb = base_pb;
-                let mut aa = base_a;
-
-                for &(col, px, py, inv_rx, inv_ry, alpha) in &inv_rx_ry {
-                    let dx = (x - px) * inv_rx;
-                    let dy = (y - py) * inv_ry;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 < 1.0 {
-                        let t = 1.0 - d2;
-                        let pa = alpha * (t * t * t);
-                        let inv = 1.0 - pa;
-                        pr = pr * inv + col.r * pa;
-                        pg = pg * inv + col.g * pa;
-                        pb = pb * inv + col.b * pa;
-                        aa = aa * inv + pa;
-                    }
+                let mut sr = 0.0_f32;
+                let mut sg = 0.0_f32;
+                let mut sb = 0.0_f32;
+                let mut sa_acc = 0.0_f32;
+                for (k, &wk) in KERNEL.iter().enumerate() {
+                    let sy = (iy as isize + k as isize - 5).clamp(0, (H - 1) as isize) as usize;
+                    let si = (sy * W + ix) * 4;
+                    sr += tmp[si] * wk;
+                    sg += tmp[si + 1] * wk;
+                    sb += tmp[si + 2] * wk;
+                    sa_acc += tmp[si + 3] * wk;
                 }
 
-                if oled {
-                    pr *= top_fade;
-                    pg *= top_fade;
-                    pb *= top_fade;
-                    aa *= top_fade;
-                }
-
-                let idx = row_off + ix * 4;
-                if aa <= 0.0005 {
+                let idx = row + ix * 4;
+                if sa_acc <= 0.0005 {
                     buf[idx] = 0;
                     buf[idx + 1] = 0;
                     buf[idx + 2] = 0;
                     buf[idx + 3] = 0;
                 } else {
-                    // Interleaved gradient noise breaks 8-bit contour rings even after linear upscale.
+                    // Interleaved gradient noise breaks 8-bit contour bands cleanly.
                     let fx = ix as f32;
                     let ign = (52.982_918_f32
                         * (0.067_110_56_f32 * fx + 0.005_837_15_f32 * fy).fract())
                         .fract();
                     let d = (ign - 0.5) * 1.5;
-                    let a_u8 = (aa * 255.0 + d).round().clamp(0.0, 255.0) as u8;
+                    let a_u8 = (sa_acc * 255.0 + d).round().clamp(0.0, 255.0) as u8;
                     let a_max = a_u8 as f32;
-                    buf[idx] = (pb * 255.0 + d).round().clamp(0.0, a_max) as u8;
-                    buf[idx + 1] = (pg * 255.0 + d).round().clamp(0.0, a_max) as u8;
-                    buf[idx + 2] = (pr * 255.0 + d).round().clamp(0.0, a_max) as u8;
+                    buf[idx] = (sb * 255.0 + d).round().clamp(0.0, a_max) as u8;
+                    buf[idx + 1] = (sg * 255.0 + d).round().clamp(0.0, a_max) as u8;
+                    buf[idx + 2] = (sr * 255.0 + d).round().clamp(0.0, a_max) as u8;
                     buf[idx + 3] = a_u8;
                 }
             }
@@ -1595,43 +1683,6 @@ impl GlassRenderer {
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
-        }
-        Ok(())
-    }
-
-    // The lyric backdrop is rectangular. Keep its animated opacity separate
-    // from the color stops so a reveal can reuse the same gradient brush.
-    fn draw_lyrics_gradient(
-        &self,
-        rect: RectF,
-        p0: D2D_POINT_2F,
-        p1: D2D_POINT_2F,
-        stops: &[D2D1_GRADIENT_STOP; 3],
-        opacity: f32,
-    ) -> Result<()> {
-        let key = multi3_key(stops);
-        let mut cache = self.cached_multi_lin3_brushes.borrow_mut();
-        unsafe {
-            if cache.len() >= 64 && !cache.contains_key(&key) {
-                cache.clear();
-            }
-            let brush = match cache.entry(key) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let collection = self.rt.CreateGradientStopCollection(
-                        stops, D2D1_GAMMA_1_0, D2D1_EXTEND_MODE_CLAMP,
-                    )?;
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: p0,
-                        endPoint: p1,
-                    };
-                    e.insert(self.rt.CreateLinearGradientBrush(&props, None, &collection)?)
-                }
-            };
-            brush.SetStartPoint(p0);
-            brush.SetEndPoint(p1);
-            brush.SetOpacity(opacity.clamp(0.0, 1.0));
-            self.rt.FillRectangle(&to_d2d_rect(rect), &*brush);
         }
         Ok(())
     }
@@ -4004,27 +4055,6 @@ fn color3_key(a: D2D1_COLOR_F, b: D2D1_COLOR_F, c: D2D1_COLOR_F) -> [u32; 12] {
         c.g.to_bits(),
         c.b.to_bits(),
         c.a.to_bits(),
-    ]
-}
-
-#[inline]
-fn multi3_key(stops: &[D2D1_GRADIENT_STOP; 3]) -> [u32; 15] {
-    [
-        stops[0].position.to_bits(),
-        stops[0].color.r.to_bits(),
-        stops[0].color.g.to_bits(),
-        stops[0].color.b.to_bits(),
-        stops[0].color.a.to_bits(),
-        stops[1].position.to_bits(),
-        stops[1].color.r.to_bits(),
-        stops[1].color.g.to_bits(),
-        stops[1].color.b.to_bits(),
-        stops[1].color.a.to_bits(),
-        stops[2].position.to_bits(),
-        stops[2].color.r.to_bits(),
-        stops[2].color.g.to_bits(),
-        stops[2].color.b.to_bits(),
-        stops[2].color.a.to_bits(),
     ]
 }
 
