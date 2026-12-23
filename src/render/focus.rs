@@ -407,10 +407,9 @@ pub fn draw_focus_subview(
         let w_cy = hero_card.y + hero_card.h * 0.5;
         let w_scale = 0.94 + 0.06 * ease;
         let w_shift = (1.0 - ease) * -6.0;
-        let mut wheel_res = Ok(());
         renderer.fade(hero_card, ease, || -> Result<()> {
             let xf = renderer.push_scale_at(w_scale, w_cx, w_cy + w_shift);
-            wheel_res = (|| -> Result<()> {
+            let wheel_res = (|| -> Result<()> {
                 // Dual tactile vertical scroll wheels: Hours (0..=6) : Minutes (0..=59) + quick presets
                 let wheels_outer = RectF::new(
                     hero_card.x + 12.0,
