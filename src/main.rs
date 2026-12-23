@@ -794,6 +794,33 @@ unsafe extern "system" fn wnd_proc(
                 if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Controls
+                    && rt.state.controls_view == ControlsSubView::AudioPicker
+                {
+                    let pos = rt.state.mouse_pos;
+                    let over_out = matches!(
+                        (pos, rt.state.audio_out_list_rect),
+                        (Some((mx, my)), Some(r)) if r.contains(mx, my)
+                    );
+                    let over_in = matches!(
+                        (pos, rt.state.audio_in_list_rect),
+                        (Some((mx, my)), Some(r)) if r.contains(mx, my)
+                    );
+                    if over_out && rt.state.audio_out_max_scroll > 0.5 {
+                        rt.state.audio_out_scroll_target = (rt.state.audio_out_scroll_target
+                            + notches * 52.0)
+                            .clamp(0.0, rt.state.audio_out_max_scroll);
+                        rt.state.dirty = true;
+                        ensure_anim_timer(rt);
+                    } else if over_in && rt.state.audio_in_max_scroll > 0.5 {
+                        rt.state.audio_in_scroll_target = (rt.state.audio_in_scroll_target
+                            + notches * 52.0)
+                            .clamp(0.0, rt.state.audio_in_max_scroll);
+                        rt.state.dirty = true;
+                        ensure_anim_timer(rt);
+                    }
+                } else if rt.state.expanded
+                    && !rt.state.settings_open
+                    && rt.state.active_tab == TabId::Controls
                     && rt.state.controls_view != ControlsSubView::Main
                     && rt.state.picker_max_scroll > 0.5
                 {
@@ -2370,7 +2397,12 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
             }
         }
         ActiveDrag::Volume => {
-            if let Some(t) = AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y) {
+            let ratio = if rt.state.controls_view == ControlsSubView::AudioPicker {
+                AppState::slider_ratio(rt.state.volume_slider_rect, dip_x)
+            } else {
+                AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y)
+            };
+            if let Some(t) = ratio {
                 rt.state.live.audio.volume = t;
                 rt.state.live.audio.muted = false;
                 rt.state.volume_anim = t;
@@ -2695,7 +2727,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.active_drag = Some(ActiveDrag::Volume);
             // Set target without snapping volume_anim so clicking empty track animates smoothly;
             // dragging snaps 1:1 in handle_drag_move.
-            if let Some(t) = AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y) {
+            let ratio = if rt.state.controls_view == ControlsSubView::AudioPicker {
+                AppState::slider_ratio(rt.state.volume_slider_rect, dip_x)
+            } else {
+                AppState::vertical_slider_ratio(rt.state.volume_slider_rect, dip_y)
+            };
+            if let Some(t) = ratio {
                 rt.state.live.audio.volume = t;
                 rt.state.live.audio.muted = false;
                 rt.last_volume_sent = t;
@@ -2958,6 +2995,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
             rt.state.picker_scroll_target = 0.0;
             rt.state.picker_scroll_anim = 0.0;
+            rt.state.audio_out_scroll_target = 0.0;
+            rt.state.audio_out_scroll_anim = 0.0;
+            rt.state.audio_in_scroll_target = 0.0;
+            rt.state.audio_in_scroll_anim = 0.0;
+            rt.state.audio_out_pill_init = false;
+            rt.state.audio_in_pill_init = false;
             rt.state.live.picker_scanning = true;
             rt.state.dirty = true;
             let _ = rt.worker.tx.send(SystemCommand::RefreshAudioDevices);
@@ -2970,6 +3013,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.controls_view = ControlsSubView::Main;
             }
             rt.state.picker_scroll_target = 0.0;
+            rt.state.audio_out_scroll_target = 0.0;
+            rt.state.audio_in_scroll_target = 0.0;
             rt.state.wifi_password.clear();
             rt.state.wifi_password_active = false;
             rt.state.wifi_password_visible = false;
@@ -3169,18 +3214,34 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::SelectAudioOutput(idx) => {
             if let Some(dev) = rt.state.live.audio.outputs.get(idx).cloned() {
-                let _ = rt
-                    .worker
-                    .tx
-                    .send(SystemCommand::SetDefaultAudioOutput(dev.id));
+                if !dev.is_default {
+                    for item in &mut rt.state.live.audio.outputs {
+                        item.is_default = item.id == dev.id;
+                    }
+                    rt.state.live.audio.device_name = dev.name.clone();
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    let _ = rt
+                        .worker
+                        .tx
+                        .send(SystemCommand::SetDefaultAudioOutput(dev.id));
+                }
             }
         }
         HitAction::SelectAudioInput(idx) => {
             if let Some(dev) = rt.state.live.audio.inputs.get(idx).cloned() {
-                let _ = rt
-                    .worker
-                    .tx
-                    .send(SystemCommand::SetDefaultAudioInput(dev.id));
+                if !dev.is_default {
+                    for item in &mut rt.state.live.audio.inputs {
+                        item.is_default = item.id == dev.id;
+                    }
+                    rt.state.live.audio.mic_device_name = dev.name.clone();
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                    let _ = rt
+                        .worker
+                        .tx
+                        .send(SystemCommand::SetDefaultAudioInput(dev.id));
+                }
             }
         }
         HitAction::ToggleMute => {

@@ -101,7 +101,13 @@ unsafe fn enumerate_devices(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -
         });
     }
 
-    items.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.name.cmp(&b.name)));
+    // Keep natural stable order so switching default devices never teleports rows.
+    items.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
     items
 }
 

@@ -966,6 +966,19 @@ pub struct AppState {
     pub picker_scroll_target: f32,
     pub picker_scroll_anim: f32,
     pub picker_max_scroll: f32,
+    pub audio_out_scroll_target: f32,
+    pub audio_out_scroll_anim: f32,
+    pub audio_out_max_scroll: f32,
+    pub audio_out_list_rect: Option<RectF>,
+    pub audio_in_scroll_target: f32,
+    pub audio_in_scroll_anim: f32,
+    pub audio_in_max_scroll: f32,
+    pub audio_in_list_rect: Option<RectF>,
+    pub audio_out_pill: StretchyPill,
+    pub audio_out_pill_init: bool,
+    pub audio_in_pill: StretchyPill,
+    pub audio_in_pill_init: bool,
+    pub audio_device_active_t: HashMap<String, f32>,
     pub selected_wifi_ssid: Option<String>,
     pub selected_bluetooth_address: Option<u64>,
     pub wifi_password: String,
@@ -1288,6 +1301,19 @@ impl AppState {
             picker_scroll_target: 0.0,
             picker_scroll_anim: 0.0,
             picker_max_scroll: 0.0,
+            audio_out_scroll_target: 0.0,
+            audio_out_scroll_anim: 0.0,
+            audio_out_max_scroll: 0.0,
+            audio_out_list_rect: None,
+            audio_in_scroll_target: 0.0,
+            audio_in_scroll_anim: 0.0,
+            audio_in_max_scroll: 0.0,
+            audio_in_list_rect: None,
+            audio_out_pill: StretchyPill::new(0.0, 1.0),
+            audio_out_pill_init: false,
+            audio_in_pill: StretchyPill::new(0.0, 1.0),
+            audio_in_pill_init: false,
+            audio_device_active_t: HashMap::new(),
             selected_wifi_ssid: None,
             selected_bluetooth_address: None,
             wifi_password: String::new(),
@@ -2838,6 +2864,9 @@ impl AppState {
             || self.clip_copied_flash.is_some()
             || self.focus_finished_flash.is_some()
             || (self.picker_scroll_anim - self.picker_scroll_target).abs() > 0.25
+            || (self.audio_out_scroll_anim - self.audio_out_scroll_target).abs() > 0.25
+            || (self.audio_in_scroll_anim - self.audio_in_scroll_target).abs() > 0.25
+            || self.audio_picker_is_animating()
             || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.25
             || (self.feedback_scroll_anim - self.feedback_scroll_target).abs() > 0.25
             || (self.behavior_scroll_anim - self.behavior_scroll_target).abs() > 0.25
@@ -2850,6 +2879,43 @@ impl AppState {
             || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
             || weather_loading
             || picker_scanning
+    }
+
+    pub fn audio_picker_is_animating(&self) -> bool {
+        let out_moving = self
+            .audio_out_pill_init
+            && self
+                .live
+                .audio
+                .outputs
+                .iter()
+                .position(|d| d.is_default)
+                .map(|idx| self.audio_out_pill.is_moving(idx as f32, idx as f32 + 1.0, 0.002))
+                .unwrap_or(false);
+        let in_moving = self
+            .audio_in_pill_init
+            && self
+                .live
+                .audio
+                .inputs
+                .iter()
+                .position(|d| d.is_default)
+                .map(|idx| self.audio_in_pill.is_moving(idx as f32, idx as f32 + 1.0, 0.002))
+                .unwrap_or(false);
+        let dev_moving = self
+            .live
+            .audio
+            .outputs
+            .iter()
+            .chain(self.live.audio.inputs.iter())
+            .any(|dev| {
+                let target = if dev.is_default { 1.0 } else { 0.0 };
+                self.audio_device_active_t
+                    .get(&dev.id)
+                    .map(|&v| (v - target).abs() > 0.002)
+                    .unwrap_or(false)
+            });
+        out_moving || in_moving || dev_moving
     }
 
     pub fn is_picker_scanning_visible(&self) -> bool {
@@ -3761,6 +3827,61 @@ impl AppState {
             (*anim - prev).abs() > 0.01
         };
         any_moved |= scroll_step(&mut self.picker_scroll_anim, self.picker_scroll_target);
+        any_moved |= scroll_step(&mut self.audio_out_scroll_anim, self.audio_out_scroll_target);
+        any_moved |= scroll_step(&mut self.audio_in_scroll_anim, self.audio_in_scroll_target);
+
+        // Animate Audio & Devices sliding active highlights and per-device tint/checkmarks.
+        if self.controls_view == ControlsSubView::AudioPicker || self.audio_picker_is_animating() {
+            if let Some(out_idx) = self.live.audio.outputs.iter().position(|d| d.is_default) {
+                let ts = out_idx as f32;
+                let te = ts + 1.0;
+                if !self.audio_out_pill_init {
+                    self.audio_out_pill.set(ts, te);
+                    self.audio_out_pill_init = true;
+                } else {
+                    any_moved |= self.audio_out_pill.step(ts, te, dt, 0.002);
+                }
+            }
+            if let Some(in_idx) = self.live.audio.inputs.iter().position(|d| d.is_default) {
+                let ts = in_idx as f32;
+                let te = ts + 1.0;
+                if !self.audio_in_pill_init {
+                    self.audio_in_pill.set(ts, te);
+                    self.audio_in_pill_init = true;
+                } else {
+                    any_moved |= self.audio_in_pill.step(ts, te, dt, 0.002);
+                }
+            }
+            let k_dev = 1.0 - (-18.0 * dt).exp();
+            for dev in self
+                .live
+                .audio
+                .outputs
+                .iter()
+                .chain(self.live.audio.inputs.iter())
+            {
+                let target = if dev.is_default { 1.0 } else { 0.0 };
+                let entry = self
+                    .audio_device_active_t
+                    .entry(dev.id.clone())
+                    .or_insert(target);
+                if (*entry - target).abs() > 0.002 {
+                    *entry += (target - *entry) * k_dev;
+                    if (*entry - target).abs() <= 0.002 {
+                        *entry = target;
+                    }
+                    any_moved = true;
+                }
+            }
+            if self.audio_device_active_t.len()
+                > self.live.audio.outputs.len() + self.live.audio.inputs.len()
+            {
+                self.audio_device_active_t.retain(|id, _| {
+                    self.live.audio.outputs.iter().any(|d| &d.id == id)
+                        || self.live.audio.inputs.iter().any(|d| &d.id == id)
+                });
+            }
+        }
         any_moved |= scroll_step(&mut self.clip_scroll_anim, self.clip_scroll_target);
         any_moved |= scroll_step(&mut self.feedback_scroll_anim, self.feedback_scroll_target);
         any_moved |= scroll_step(&mut self.behavior_scroll_anim, self.behavior_scroll_target);

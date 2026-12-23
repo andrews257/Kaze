@@ -1950,13 +1950,20 @@ fn draw_audio_picker(
         interactive,
     )?;
 
-    // Pinned top controls: Output Volume & Mic Volume sliders (with click-icon-to-mute)
-    let sliders_y = content.y + 42.0;
-    let gap = 10.0;
-    let slider_w = (content.w - gap) * 0.5;
-    let slider_h = 50.0;
+    let cols_y = content.y + 42.0;
+    let col_gap = 12.0;
+    let col_w = ((content.w - col_gap) * 0.5).max(180.0);
+    let slider_h = 48.0;
+    let sec_y = cols_y + slider_h + 10.0;
+    let sec_h = 20.0;
+    let list_y = sec_y + sec_h + 4.0;
+    let list_h = (content.y + content.h - list_y).max(60.0);
 
-    let vol_card = RectF::new(content.x, sliders_y, slider_w, slider_h);
+    let out_col_x = content.x;
+    let in_col_x = content.x + col_w + col_gap;
+
+    // ── Left Column: Output Volume + Output Devices ──────────────────────────
+    let vol_card = RectF::new(out_col_x, cols_y, col_w, slider_h);
     let vol_val = state.volume_anim.clamp(0.0, 1.0);
     let vol_label = if state.live.audio.muted {
         "Muted".to_string()
@@ -1981,7 +1988,15 @@ fn draw_audio_picker(
         state.volume_slider_rect = Some(vol_track);
     }
 
-    let mic_card = RectF::new(content.x + slider_w + gap, sliders_y, slider_w, slider_h);
+    let out_list_rect = RectF::new(out_col_x, list_y, col_w, list_h);
+    if interactive {
+        state.audio_out_list_rect = Some(out_list_rect);
+    }
+    let out_count = state.live.audio.outputs.len();
+    draw_audio_section_header(renderer, tokens, out_col_x, sec_y, col_w, sec_h, "Output Devices", out_count)?;
+
+    // ── Right Column: Mic Volume + Microphones ───────────────────────────────
+    let mic_card = RectF::new(in_col_x, cols_y, col_w, slider_h);
     let mic_enabled = state.live.audio.mic_available;
     let mic_val = state.mic_volume_anim.clamp(0.0, 1.0);
     let mic_label = if !mic_enabled {
@@ -2013,255 +2028,348 @@ fn draw_audio_picker(
         state.mic_volume_slider_rect = if mic_enabled { Some(mic_track) } else { None };
     }
 
-    // Subtle live mic input meter dot in top-right corner of mic card when active
+    // Subtle live mic peak meter anchored cleanly inside the mic card header
     if mic_enabled && !state.live.audio.mic_muted && state.live.audio.mic_peak > 0.02 {
         let level = state.live.audio.mic_peak.clamp(0.0, 1.0);
-        let meter_w = 24.0 * level;
+        let max_meter_w = (mic_card.w - 170.0).clamp(16.0, 38.0);
+        let meter_x = mic_card.x + mic_card.w - 64.0 - max_meter_w;
+        let meter_y = mic_card.y + 11.0;
+        let mut meter_bg = tokens.text_muted;
+        meter_bg.a *= 0.22;
+        renderer.draw_rounded_card(RectF::new(meter_x, meter_y, max_meter_w, 4.0), 2.0, meter_bg, None)?;
         renderer.draw_rounded_card(
-            RectF::new(mic_card.x + 114.0, mic_card.y + 11.0, meter_w.max(3.0), 4.0),
+            RectF::new(meter_x, meter_y, (max_meter_w * level).max(3.0), 4.0),
             2.0,
             tokens.accent,
             None,
         )?;
     }
 
-    // Scrollable Outputs + Microphones list
-    let list_y = sliders_y + slider_h + 10.0;
-    let list_rect = RectF::new(
-        content.x,
-        list_y,
-        content.w,
-        (content.y + content.h - list_y).max(60.0),
-    );
-
-    let out_count = state.live.audio.outputs.len();
-    let in_count = state.live.audio.inputs.len();
-    let row_h = 40.0;
-    let row_gap = 6.0;
-    let sec_h = 20.0;
-
-    let mut total_h = sec_h + 4.0;
-    if out_count == 0 {
-        total_h += row_h + 6.0;
-    } else {
-        total_h += out_count as f32 * (row_h + row_gap);
-    }
-    total_h += 8.0 + sec_h + 4.0;
-    if in_count == 0 {
-        total_h += row_h;
-    } else {
-        total_h += in_count as f32 * (row_h + row_gap) - row_gap;
-    }
-
-    let max_scroll = (total_h - list_rect.h).max(0.0);
+    let in_list_rect = RectF::new(in_col_x, list_y, col_w, list_h);
     if interactive {
-        state.picker_max_scroll = max_scroll;
-        state.picker_scroll_target = state.picker_scroll_target.clamp(0.0, max_scroll);
-        state.picker_scroll_anim = state.picker_scroll_anim.clamp(0.0, max_scroll);
+        state.audio_in_list_rect = Some(in_list_rect);
+    }
+    let in_count = state.live.audio.inputs.len();
+    draw_audio_section_header(renderer, tokens, in_col_x, sec_y, col_w, sec_h, "Microphones", in_count)?;
+
+    // Snapshot device data to satisfy borrow checker while pushing hit regions
+    let outputs: Vec<(String, String, bool)> = state
+        .live
+        .audio
+        .outputs
+        .iter()
+        .map(|d| (d.id.clone(), d.name.clone(), d.is_default))
+        .collect();
+    let inputs: Vec<(String, String, bool)> = state
+        .live
+        .audio
+        .inputs
+        .iter()
+        .map(|d| (d.id.clone(), d.name.clone(), d.is_default))
+        .collect();
+
+    // Ensure sliding pills are initialized cleanly on first draw
+    let out_active_idx = outputs.iter().position(|(_, _, d)| *d);
+    if let Some(idx) = out_active_idx {
+        if !state.audio_out_pill_init {
+            state.audio_out_pill.set(idx as f32, idx as f32 + 1.0);
+            state.audio_out_pill_init = true;
+        }
+    }
+    let in_active_idx = inputs.iter().position(|(_, _, d)| *d);
+    if let Some(idx) = in_active_idx {
+        if !state.audio_in_pill_init {
+            state.audio_in_pill.set(idx as f32, idx as f32 + 1.0);
+            state.audio_in_pill_init = true;
+        }
     }
 
-    let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
-    let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
+    let out_pill_span = state.audio_out_pill.span();
+    let in_pill_span = state.audio_in_pill.span();
 
-    renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
-        let mut cur_y = list_y - scroll;
+    let (out_max, out_scroll) = draw_audio_device_column(
+        renderer,
+        state,
+        tokens,
+        out_list_rect,
+        &outputs,
+        out_active_idx.is_some(),
+        out_pill_span,
+        false,
+        state.audio_out_scroll_anim,
+        "No active output devices",
+        interactive,
+    )?;
+    if interactive {
+        state.audio_out_max_scroll = out_max;
+        state.audio_out_scroll_target = state.audio_out_scroll_target.clamp(0.0, out_max);
+        state.audio_out_scroll_anim = out_scroll;
+    }
 
-        // Output Devices section
-        if cur_y + sec_h >= list_rect.y - 2.0 && cur_y <= list_rect.y + list_rect.h + 2.0 {
-            renderer.draw_text(
-                "Output Devices",
-                &renderer.font_small,
-                RectF::new(list_rect.x + 2.0, cur_y, row_w, sec_h),
-                tokens.text_secondary,
-                TextAlign::LeftCenter,
-            )?;
-        }
-        cur_y += sec_h + 4.0;
+    let (in_max, in_scroll) = draw_audio_device_column(
+        renderer,
+        state,
+        tokens,
+        in_list_rect,
+        &inputs,
+        in_active_idx.is_some(),
+        in_pill_span,
+        true,
+        state.audio_in_scroll_anim,
+        "No active microphones",
+        interactive,
+    )?;
+    if interactive {
+        state.audio_in_max_scroll = in_max;
+        state.audio_in_scroll_target = state.audio_in_scroll_target.clamp(0.0, in_max);
+        state.audio_in_scroll_anim = in_scroll;
+    }
 
-        if out_count == 0 {
-            let empty = RectF::new(list_rect.x, cur_y, row_w, row_h);
-            if empty.y + empty.h >= list_rect.y && empty.y <= list_rect.y + list_rect.h {
-                renderer.draw_glass_card(
-                    empty,
-                    11.0,
-                    tokens.card_top,
-                    tokens.card_bottom,
-                    tokens.card_rim_top,
-                    tokens.card_rim_bottom,
-                )?;
-                renderer.draw_text(
-                    "No active output devices detected",
-                    &renderer.font_small,
-                    empty,
-                    tokens.text_muted,
-                    TextAlign::Center,
-                )?;
-            }
-            cur_y += row_h + 6.0;
-        } else {
-            for (idx, dev) in state.live.audio.outputs.iter().enumerate() {
-                let row = RectF::new(list_rect.x, cur_y, row_w, row_h);
-                cur_y += row_h + row_gap;
-                if row.y + row.h < list_rect.y - 2.0 || row.y > list_rect.y + list_rect.h + 2.0 {
-                    continue;
-                }
-                draw_audio_device_row(
-                    renderer,
-                    &mut state.hit_regions,
-                    state.hover_action,
-                    tokens,
-                    row,
-                    list_rect,
-                    &dev.name,
-                    dev.is_default,
-                    false,
-                    HitAction::SelectAudioOutput(idx),
-                    interactive,
-                )?;
-            }
-        }
-
-        cur_y += 8.0;
-
-        // Microphones (Input) section
-        if cur_y + sec_h >= list_rect.y - 2.0 && cur_y <= list_rect.y + list_rect.h + 2.0 {
-            renderer.draw_text(
-                "Microphones (Input)",
-                &renderer.font_small,
-                RectF::new(list_rect.x + 2.0, cur_y, row_w, sec_h),
-                tokens.text_secondary,
-                TextAlign::LeftCenter,
-            )?;
-        }
-        cur_y += sec_h + 4.0;
-
-        if in_count == 0 {
-            let empty = RectF::new(list_rect.x, cur_y, row_w, row_h);
-            if empty.y + empty.h >= list_rect.y && empty.y <= list_rect.y + list_rect.h {
-                renderer.draw_glass_card(
-                    empty,
-                    11.0,
-                    tokens.card_top,
-                    tokens.card_bottom,
-                    tokens.card_rim_top,
-                    tokens.card_rim_bottom,
-                )?;
-                renderer.draw_text(
-                    "No active microphones detected",
-                    &renderer.font_small,
-                    empty,
-                    tokens.text_muted,
-                    TextAlign::Center,
-                )?;
-            }
-        } else {
-            for (idx, dev) in state.live.audio.inputs.iter().enumerate() {
-                let row = RectF::new(list_rect.x, cur_y, row_w, row_h);
-                cur_y += row_h + row_gap;
-                if row.y + row.h < list_rect.y - 2.0 || row.y > list_rect.y + list_rect.h + 2.0 {
-                    continue;
-                }
-                draw_audio_device_row(
-                    renderer,
-                    &mut state.hit_regions,
-                    state.hover_action,
-                    tokens,
-                    row,
-                    list_rect,
-                    &dev.name,
-                    dev.is_default,
-                    true,
-                    HitAction::SelectAudioInput(idx),
-                    interactive,
-                )?;
-            }
-        }
-
-        draw_scrollbar(renderer, tokens, list_rect, total_h, scroll)
-    })
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_audio_device_row(
+fn draw_audio_section_header(
     renderer: &GlassRenderer,
-    hit_regions: &mut Vec<HitRegion>,
-    hover_action: Option<HitAction>,
     tokens: &ThemeTokens,
-    row: RectF,
-    clip: RectF,
-    name: &str,
-    is_default: bool,
-    is_mic: bool,
-    action: HitAction,
-    interactive: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    title: &str,
+    count: usize,
 ) -> Result<()> {
-    let hovered = interactive && hover_action == Some(action);
-    push_clipped_hit(hit_regions, interactive, row, clip, action);
-
-    let (ft, fb, rt, rb) = if is_default {
-        (
-            tokens.accent_soft_top,
-            tokens.accent_soft_bottom,
-            tokens.accent_stroke,
-            tokens.card_rim_bottom,
-        )
-    } else if hovered {
-        (
-            tokens.card_hover_top,
-            tokens.card_hover_bottom,
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )
-    } else {
-        (
-            tokens.card_top,
-            tokens.card_bottom,
-            tokens.card_rim_top,
-            tokens.card_rim_bottom,
-        )
-    };
-    renderer.draw_glass_card(row, 11.0, ft, fb, rt, rb)?;
-
-    let icon_color = if is_default {
-        tokens.accent
-    } else {
-        tokens.text_secondary
-    };
-    if is_mic {
-        icons::draw_mic(renderer, row.x + 22.0, row.y + row.h * 0.5, false, icon_color)?;
-    } else {
-        icons::draw_speaker(renderer, row.x + 22.0, row.y + row.h * 0.5, false, icon_color)?;
-    }
-
     renderer.draw_text(
-        name,
-        &renderer.font_label,
-        RectF::new(row.x + 42.0, row.y, row.w - 140.0, row.h),
-        tokens.text_primary,
+        title,
+        &renderer.font_small,
+        RectF::new(x + 4.0, y, w - 40.0, h),
+        tokens.text_secondary,
         TextAlign::LeftCenter,
     )?;
-
-    let right_label = if is_default {
-        "Active"
-    } else if hovered {
-        "Select"
-    } else {
-        ""
-    };
-    if !right_label.is_empty() {
+    if count > 0 {
         renderer.draw_text(
-            right_label,
+            &count.to_string(),
             &renderer.font_small,
-            RectF::new(row.x + row.w - 88.0, row.y, 74.0, row.h),
-            if is_default {
-                tokens.accent_text
-            } else {
-                tokens.text_secondary
-            },
+            RectF::new(x + w - 34.0, y, 30.0, h),
+            tokens.text_muted,
             TextAlign::RightCenter,
         )?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_audio_device_column(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    list_rect: RectF,
+    devices: &[(String, String, bool)],
+    has_active: bool,
+    pill_span: (f32, f32),
+    is_mic: bool,
+    scroll_anim: f32,
+    empty_label: &str,
+    interactive: bool,
+) -> Result<(f32, f32)> {
+    renderer.draw_sunken_field(list_rect, 14.0, tokens)?;
+
+    if devices.is_empty() {
+        renderer.draw_text(
+            empty_label,
+            &renderer.font_small,
+            list_rect,
+            tokens.text_muted,
+            TextAlign::Center,
+        )?;
+        return Ok((0.0, 0.0));
+    }
+
+    let pad = 6.0;
+    let row_h = 46.0;
+    let row_gap = 5.0;
+    let stride = row_h + row_gap;
+    let total_h = pad * 2.0 + devices.len() as f32 * stride - row_gap;
+    let max_scroll = (total_h - list_rect.h).max(0.0);
+    let scroll = scroll_anim.clamp(0.0, max_scroll);
+    let inner_x = list_rect.x + pad;
+    let inner_w = (list_rect.w - pad * 2.0 - if max_scroll > 0.5 { 8.0 } else { 0.0 }).max(80.0);
+    let clip_rect = RectF::new(list_rect.x + 1.0, list_rect.y + 1.0, list_rect.w - 2.0, list_rect.h - 2.0);
+
+    renderer.scroll_fade_v(clip_rect, scroll, max_scroll, || {
+        // 1. Sliding StretchyPill active highlight behind rows
+        if has_active {
+            let (p_start, p_end) = pill_span;
+            let pill_top = list_rect.y + pad - scroll + p_start * stride;
+            let pill_bot = list_rect.y + pad - scroll + (p_end - 1.0) * stride + row_h;
+            let pill_rect = RectF::new(inner_x, pill_top, inner_w, (pill_bot - pill_top).max(row_h));
+            if pill_rect.y + pill_rect.h >= clip_rect.y - 4.0 && pill_rect.y <= clip_rect.y + clip_rect.h + 4.0 {
+                renderer.draw_glass_card(
+                    pill_rect,
+                    10.5,
+                    tokens.accent_soft_top,
+                    tokens.accent_soft_bottom,
+                    tokens.accent_stroke,
+                    tokens.card_rim_bottom,
+                )?;
+                let bar_h = (pill_rect.h - 18.0).clamp(12.0, pill_rect.h - 8.0);
+                let bar_y = pill_rect.y + (pill_rect.h - bar_h) * 0.5;
+                renderer.draw_rounded_card(
+                    RectF::new(pill_rect.x + 3.5, bar_y, 2.5, bar_h),
+                    1.25,
+                    tokens.accent,
+                    None,
+                )?;
+            }
+        }
+
+        // 2. Device rows in stable natural order
+        for (idx, (id, name, is_default)) in devices.iter().enumerate() {
+            let row = RectF::new(inner_x, list_rect.y + pad - scroll + idx as f32 * stride, inner_w, row_h);
+            if row.y + row.h < clip_rect.y - 2.0 || row.y > clip_rect.y + clip_rect.h + 2.0 {
+                continue;
+            }
+            let action = if is_mic {
+                HitAction::SelectAudioInput(idx)
+            } else {
+                HitAction::SelectAudioOutput(idx)
+            };
+            let active_t = state
+                .audio_device_active_t
+                .get(id)
+                .copied()
+                .unwrap_or(if *is_default { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0);
+            let hover_t = if interactive { state.hover_t(action) } else { 0.0 };
+            let press_t = if interactive { state.press_t(action) } else { 0.0 };
+
+            push_clipped_hit(&mut state.hit_regions, interactive, row, clip_rect, action);
+
+            // Subtle hover tint (fades out as active highlight takes over)
+            let hover_alpha = hover_t * (1.0 - active_t * 0.65);
+            if hover_alpha > 0.01 {
+                let mut bg = tokens.nav_pill_hover;
+                bg.a *= hover_alpha * 1.25;
+                let inset = press_t * 1.0;
+                renderer.draw_rounded_card(
+                    RectF::new(
+                        row.x + inset,
+                        row.y + inset,
+                        row.w - inset * 2.0,
+                        row.h - inset * 2.0,
+                    ),
+                    10.5,
+                    bg,
+                    None,
+                )?;
+            }
+
+            // Left circular icon disc (smoothly fills with accent when active)
+            let disc_sz = 28.0;
+            let disc_rect = RectF::new(
+                row.x + 11.0,
+                row.y + (row.h - disc_sz) * 0.5,
+                disc_sz,
+                disc_sz,
+            );
+            renderer.draw_accent_glass_disc(
+                disc_rect,
+                disc_sz * 0.5,
+                tokens.nav_pill_active_top,
+                tokens.nav_pill_active_bottom,
+                tokens.card_rim_top,
+                tokens.card_rim_bottom,
+                tokens.accent,
+                active_t,
+                hover_t,
+                tokens.oled_t,
+            )?;
+
+            let icon_color = lerp_color(tokens.text_secondary, tokens.accent_text_on, active_t);
+            let icx = disc_rect.x + disc_sz * 0.5;
+            let icy = disc_rect.y + disc_sz * 0.5;
+            if is_mic {
+                icons::draw_mic(renderer, icx, icy, false, icon_color)?;
+            } else {
+                icons::draw_speaker(renderer, icx, icy, false, icon_color)?;
+            }
+
+            // Name smoothly lifts up as "Active" fades in underneath
+            let text_x = disc_rect.x + disc_sz + 10.0;
+            let right_reserve = 30.0;
+            let text_w = (row.x + row.w - right_reserve - text_x).max(40.0);
+            let name_shift = -5.5 * active_t;
+            renderer.draw_text(
+                name,
+                &renderer.font_label,
+                RectF::new(text_x, row.y + name_shift, text_w, row.h),
+                lerp_color(tokens.text_secondary, tokens.text_primary, active_t.max(hover_t * 0.7)),
+                TextAlign::LeftCenter,
+            )?;
+            if active_t > 0.04 {
+                let mut sub_col = tokens.accent_text;
+                sub_col.a *= active_t;
+                renderer.draw_text(
+                    "Active",
+                    &renderer.font_small,
+                    RectF::new(text_x, row.y + 22.0 + (1.0 - active_t) * 3.0, text_w, 16.0),
+                    sub_col,
+                    TextAlign::LeftCenter,
+                )?;
+            }
+
+            // Trailing animated checkmark circle (active)
+            if active_t > 0.04 {
+                let s = 0.65 + 0.35 * active_t;
+                let cx = row.x + row.w - 17.0;
+                let cy = row.y + row.h * 0.5;
+                let r = 8.0 * s;
+                let mut badge_bg = tokens.accent;
+                badge_bg.a *= active_t;
+                renderer.draw_rounded_card(
+                    RectF::new(cx - r, cy - r, r * 2.0, r * 2.0),
+                    r,
+                    badge_bg,
+                    None,
+                )?;
+                let mut ck_col = tokens.accent_text_on;
+                ck_col.a *= active_t;
+                unsafe {
+                    if let Ok(pen) = renderer.solid_brush(ck_col) {
+                        renderer.rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: cx - 3.2 * s,
+                                y: cy + 0.1 * s,
+                            },
+                            D2D_POINT_2F {
+                                x: cx - 0.9 * s,
+                                y: cy + 2.5 * s,
+                            },
+                            &pen,
+                            1.6,
+                            None,
+                        );
+                        renderer.rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: cx - 0.9 * s,
+                                y: cy + 2.5 * s,
+                            },
+                            D2D_POINT_2F {
+                                x: cx + 3.4 * s,
+                                y: cy - 2.3 * s,
+                            },
+                            &pen,
+                            1.6,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        draw_scrollbar(renderer, tokens, RectF::new(list_rect.x, list_rect.y + 4.0, list_rect.w - 1.0, list_rect.h - 8.0), total_h, scroll)
+    })?;
+
+    Ok((max_scroll, scroll))
 }
 
 fn draw_scrollbar(
