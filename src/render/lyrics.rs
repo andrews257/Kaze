@@ -4,7 +4,7 @@ use crate::render::{
 };
 use crate::state::{AppState, HitAction, HitRegion, RectF};
 use crate::theme::{metrics, ThemeTokens};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::core::Result;
 
 /// Renders the dedicated Apple Music–style Lyrics view in either:
@@ -109,22 +109,6 @@ fn draw_split_lyrics_tab(
     Ok(())
 }
 
-fn draw_radial_pool_list(
-    renderer: &GlassRenderer,
-    rect: RectF,
-    radius: f32,
-    pools: &[(D2D1_COLOR_F, f32, f32, f32, f32, f32)],
-) -> Result<()> {
-    for &(base_col, px, py, rx, ry, alpha) in pools {
-        let mut inner = base_col;
-        inner.a = alpha;
-        let mut outer = base_col;
-        outer.a = 0.0;
-        renderer.draw_rounded_radial_glow(rect, radius, px, py, rx, ry, inner, outer)?;
-    }
-    Ok(())
-}
-
 /// Full-bleed, bottom-weighted dark liquid color pool for OLED Black Lyrics mode.
 /// Keeps the upper bezel edge (`y <= body_y`) pure #000000 with zero hard cut.
 pub fn draw_oled_lyrics_backdrop(
@@ -177,11 +161,6 @@ fn draw_fullbleed_lyrics_mesh(
     // In Liquid Glass, ramp softly from the top edge through the nav strip into full color below.
     let top_floor = if oled { body_y + 12.0 } else { body_y };
     let avail_h = (full.h - top_floor).max(60.0);
-    let grad_top_y = if oled {
-        top_floor + avail_h * 0.06
-    } else {
-        top_floor
-    };
 
     let mut g_top = palette.mid;
     g_top.a = if oled { 0.0 } else { 0.075 };
@@ -191,100 +170,36 @@ fn draw_fullbleed_lyrics_mesh(
         lerp_color(palette.mid, palette.light_a, 0.45)
     };
     g_mid.a = if oled { 0.18 } else { 0.24 };
-    // Bound the cache for the faint color drift. Pool positions remain continuous.
-    let shade = ((0.5 + 0.5 * s1) * 31.0).round() / 31.0;
+    let shade = 0.5 + 0.5 * s1;
     let mut g_bot = lerp_color(palette.light_a, palette.light_b, shade);
     g_bot.a = if oled { 0.24 } else { 0.23 };
-    let grad_stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: g_top,
-        },
-        D2D1_GRADIENT_STOP {
-            position: if oled { 0.48 } else { 0.34 },
-            color: g_mid,
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: g_bot,
-        },
-    ];
     let mid_x = full.x + full.w * 0.5;
-    renderer.draw_lyrics_gradient(
-        full,
-        D2D_POINT_2F {
-            x: mid_x,
-            y: grad_top_y,
-        },
-        D2D_POINT_2F {
-            x: mid_x,
-            y: full.y + full.h,
-        },
-        &grad_stops,
-        view_alpha,
-    )?;
-
-    let clamp_ry = |py: f32, ry: f32| -> f32 {
-        if oled {
-            ry.min((py - top_floor).max(16.0))
-        } else {
-            ry
-        }
-    };
 
     let (py1, ry1, a1, py2, ry2, a2, py3, ry3, a3) = if oled {
         (
             top_floor + avail_h * (0.76 + 0.07 * s1),
-            avail_h * 0.58,
-            0.20,
+            avail_h * (0.68 + pulse * 0.08),
+            0.22 + pulse * 0.06,
             top_floor + avail_h * (0.80 - 0.07 * c1),
-            avail_h * 0.60,
-            0.19,
+            avail_h * (0.70 + pulse * 0.08),
+            0.21 + pulse * 0.06,
             top_floor + avail_h * (0.68 - 0.06 * c2),
-            avail_h * 0.52,
-            0.175,
+            avail_h * (0.62 + pulse * 0.07),
+            0.19 + pulse * 0.05,
         )
     } else {
         (
             top_floor + avail_h * (0.42 + 0.11 * s1),
-            avail_h * 0.62,
-            0.22,
+            avail_h * (0.72 + pulse * 0.09),
+            0.24 + pulse * 0.07,
             top_floor + avail_h * (0.74 - 0.11 * c1),
-            avail_h * 0.64,
-            0.21,
+            avail_h * (0.74 + pulse * 0.09),
+            0.23 + pulse * 0.06,
             top_floor + avail_h * (0.48 - 0.09 * c2),
-            avail_h * 0.56,
-            0.19,
+            avail_h * (0.66 + pulse * 0.08),
+            0.21 + pulse * 0.06,
         )
     };
-
-    let light_pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 3] = [
-        (
-            palette.light_a,
-            full.x + full.w * (0.24 + 0.12 * c1),
-            py1,
-            full.w * 0.48,
-            clamp_ry(py1, ry1),
-            a1 * view_alpha,
-        ),
-        (
-            palette.light_b,
-            full.x + full.w * (0.76 - 0.12 * s1),
-            py2,
-            full.w * 0.48,
-            clamp_ry(py2, ry2),
-            a2 * view_alpha,
-        ),
-        (
-            palette.mid,
-            full.x + full.w * (0.50 + 0.15 * s2),
-            py3,
-            full.w * 0.44,
-            clamp_ry(py3, ry3),
-            a3 * view_alpha,
-        ),
-    ];
-    draw_radial_pool_list(renderer, full, 0.0, &light_pools)?;
 
     let dark_scale = if oled { 0.45 } else { 1.0 };
     let dark_a = D2D1_COLOR_F {
@@ -303,58 +218,39 @@ fn draw_fullbleed_lyrics_mesh(
     let (dpy1, dry1, da1, dpy2, dry2, da2, dpy3, dry3, da3) = if oled {
         (
             top_floor + avail_h * (0.64 + 0.08 * s2),
-            avail_h * (0.36 + pulse * 0.18),
-            0.38,
+            avail_h * (0.50 + pulse * 0.14),
+            0.30 + pulse * 0.06,
             top_floor + avail_h * (0.78 - 0.07 * c1),
-            avail_h * (0.38 + pulse * 0.18),
-            0.36,
+            avail_h * (0.52 + pulse * 0.14),
+            0.28 + pulse * 0.06,
             top_floor + avail_h * (0.70 + 0.06 * s1),
-            avail_h * (0.32 + pulse * 0.16),
-            0.30,
+            avail_h * (0.44 + pulse * 0.12),
+            0.24 + pulse * 0.05,
         )
     } else {
         (
             top_floor + avail_h * (0.34 + 0.11 * s2),
-            avail_h * (0.46 + pulse * 0.32),
-            0.50,
+            avail_h * (0.60 + pulse * 0.16),
+            0.38 + pulse * 0.08,
             top_floor + avail_h * (0.76 - 0.11 * c1),
-            avail_h * (0.45 + pulse * 0.32),
-            0.48,
+            avail_h * (0.58 + pulse * 0.16),
+            0.36 + pulse * 0.08,
             top_floor + avail_h * (0.54 + 0.10 * s1),
-            avail_h * (0.38 + pulse * 0.26),
-            0.36,
+            avail_h * (0.50 + pulse * 0.14),
+            0.28 + pulse * 0.06,
         )
     };
 
-    let dark_pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 3] = [
-        (
-            dark_a,
-            full.x + full.w * (0.72 - 0.13 * c1),
-            dpy1,
-            full.w * (0.32 + pulse * 0.24),
-            clamp_ry(dpy1, dry1),
-            da1 * view_alpha,
-        ),
-        (
-            dark_b,
-            full.x + full.w * (0.28 + 0.13 * s1),
-            dpy2,
-            full.w * (0.31 + pulse * 0.24),
-            clamp_ry(dpy2, dry2),
-            da2 * view_alpha,
-        ),
-        (
-            dark_c,
-            mid_x + c2 * full.w * 0.10,
-            dpy3,
-            full.w * (0.25 + pulse * 0.20),
-            clamp_ry(dpy3, dry3),
-            da3 * view_alpha,
-        ),
+    let pools: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 6] = [
+        (palette.light_a, full.x + full.w * (0.24 + 0.12 * c1), py1, full.w * (0.58 + pulse * 0.08), ry1, a1),
+        (palette.light_b, full.x + full.w * (0.76 - 0.12 * s1), py2, full.w * (0.58 + pulse * 0.08), ry2, a2),
+        (palette.mid, full.x + full.w * (0.50 + 0.15 * s2), py3, full.w * (0.54 + pulse * 0.07), ry3, a3),
+        (dark_a, full.x + full.w * (0.72 - 0.13 * c1), dpy1, full.w * (0.48 + pulse * 0.14), dry1, da1),
+        (dark_b, full.x + full.w * (0.28 + 0.13 * s1), dpy2, full.w * (0.46 + pulse * 0.14), dry2, da2),
+        (dark_c, mid_x + c2 * full.w * 0.10, dpy3, full.w * (0.40 + pulse * 0.12), dry3, da3),
     ];
-    draw_radial_pool_list(renderer, full, 0.0, &dark_pools)?;
 
-    Ok(())
+    renderer.draw_lyrics_mesh_bitmap(full, body_y, view_alpha, oled, g_top, g_mid, g_bot, &pools)
 }
 
 fn draw_stacked_scrolling_lyrics(
