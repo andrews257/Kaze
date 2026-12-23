@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **v0.3.1 is out.** Bug reports and feedback are very welcome.
+> **v0.3.2 is out.** Bug reports and feedback are very welcome.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -130,7 +130,7 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 | **Clipboard** | Searchable clipboard history for text, links and images. Opt-in. |
 | **Apps** | Start Menu app launcher with search. |
 | **Shelf** | A temporary drag-and-drop file shelf. |
-| **Wallpaper** | Browse and apply wallpapers from a thumbnail carousel. |
+| **Wallpaper** | Spring-animated 3D wallpaper wheel with import, drag-and-drop, and removal. |
 | **Power** | Lock, Sleep, Restart and Shut down, each with a confirmation step. |
 
 ### Controls
@@ -140,12 +140,14 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 - **Audio picker:** output and mic volume, mute, and switching the default input and output devices.
 - **Brightness:** laptop panels and external monitors via WMI, LCD IOCTL or DDC/CI, with a `D1`/`D2` display selector on multi-monitor setups. Shows `N/A` where the hardware doesn't support it.
 - **Night Light and Dark Mode** toggles.
+- **Fluid glass styling** with spring-driven liquid slider fills and OLED-aware glass treatments across controls, progress bars, selection pills, and gauges.
 
 ### Lyrics
 
 - Synced `.lrc` lyrics fetched from [LRCLIB](https://lrclib.net) for whatever is playing.
 - **Two layouts:** *Stacked* (centered lyrics plus a compact player bar) and *Split* (album art and controls on the left, lyrics on the right).
-- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT, driving the equalizer, reactive wavy progress bars, and a pulsing color backdrop derived from the album art.
+- **Two backdrop styles:** *Aura* (soft drifting color pools) and *Silk* (continuous domain-warped fluid waves with wide Gaussian blur), rendered as a dithered `f32` mesh to prevent 8-bit banding. Switch in **Settings → Appearance**.
+- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT, driving the equalizer, reactive wavy progress bars, and the pulsing color backdrop derived from the album art.
 - **Interactive playback:** seek with the progress bar (with drag preview), click any synced lyric line to jump to it, or scroll lyrics manually with a smooth return to the active line.
 - **Per-track timing nudge** in 0.5 s steps (up to ±10 s), remembered for each track.
 - Skipping tracks while in lyrics mode keeps the notch visible for 12 seconds while the next lyrics load.
@@ -153,7 +155,7 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 ### Today
 
 - Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind, with city search autocomplete, a reload sync animation, a last-updated timestamp, and an Open-Meteo attribution toggle. Refreshes every 30 minutes.
-- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, progress indicators, break alerts, and an optional completion sound.
+- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, animated transitions for controls, presets and countdowns, break-mode colors across Liquid Glass and OLED Black, and an optional completion sound.
 - To-dos saved locally.
 
 ### Stats
@@ -175,14 +177,15 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 
 ### Shelf
 
-- Drag files or folders onto Kaze and it jumps to the Shelf tab.
+- Drag files or folders onto Kaze and it jumps to the Shelf tab (or onto the **Wallpaper** tab to add images to the wheel).
 - Multi-select items and drag them back out into Explorer, browsers or any other app. **Drag All** moves everything at once.
 - Stores **paths only**. Files are never copied.
 
 ### Wallpaper
 
+- Spring-animated 3D wallpaper wheel with looping navigation.
 - Scans up to 60 images from your chosen folder, your current wallpaper's folder, `Pictures\Wallpapers`, `Pictures` and the Windows wallpaper folder.
-- Pick a custom folder, preview thumbnails, and apply with one click.
+- Pick a custom folder, import multiple images, drag-and-drop images to add them, remove items non-destructively from the list, and apply with one click.
 
 ### Power
 
@@ -226,7 +229,7 @@ Kaze never auto-hides while expanded, while a battery banner is showing, or whil
 
 Open Settings from the gear icon or the tray menu.
 
-- **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
+- **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, the **Lyrics backdrop** toggle (*Aura* or *Silk*), and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
 - **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, Windows startup toggle, lyric lookups toggle, focus timer completion sound toggle, global toggle hotkey, and multi-monitor placement (*Follow cursor & active monitor*, *Primary*, or pinned to a specific display).
 - **Privacy** contains the weather master toggle, IP-based location (off by default), city search with autocomplete, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
 - **Feedback** lets you send bug reports, feedback, or feature requests and view replies (only when feedback delivery is configured in the build and you explicitly submit a report).
