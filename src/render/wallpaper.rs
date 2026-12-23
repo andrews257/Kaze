@@ -1196,50 +1196,103 @@ fn draw_wallpaper_carousel_content(
                     }
                 }
 
-                // Single-line metadata (name + optional Active/resolution badge); no hint text.
+                // Single-line metadata (name + optional Active/resolution badge);
+                // vertically sheared and foreshortened to follow the card's 3D bottom slope,
+                // and masked to the card's rounded-quad geometry so text never protrudes.
                 let text_alpha = smoothstep(1.35, 0.55, card_d.rel.abs());
                 if text_alpha > 0.04 && card_d.w > 110.0 {
-                    let meta_y = thumb_center_y + t_max_h * 0.5 + 3.0;
-                    let text_rect = RectF::new(x_left + 7.0, meta_y, card_d.w - 14.0, 18.0);
-                    renderer.fade(text_rect, text_alpha, || {
-                        let badge_w = if card_d.w > 150.0 { 48.0 } else { 0.0 };
+                    let mid_h = (card_d.left_h + card_d.right_h) * 0.5;
+                    let scale_x = card_d.w / base_w.max(1.0);
+                    let scale_y = mid_h / base_h.max(1.0);
+                    let bot_y_left = center_y + card_d.left_h * 0.5;
+                    let bot_y_right = center_y + card_d.right_h * 0.5;
+                    let bot_slope = (bot_y_right - bot_y_left) / card_d.w.max(1.0);
+                    let card_bot_mid = (bot_y_left + bot_y_right) * 0.5;
+                    let meta_bottom_offset = 14.0_f32;
+                    let meta_mid_y = card_bot_mid - meta_bottom_offset * scale_y;
+                    let meta_local_cy = center_y + base_h * 0.5 - meta_bottom_offset;
+                    let meta_local_y = meta_local_cy - 9.0;
+                    let local_left = card_d.cx - base_w * 0.5;
+                    let local_right = card_d.cx + base_w * 0.5;
+
+                    let local_to_card = windows::Foundation::Numerics::Matrix3x2 {
+                        M11: scale_x,
+                        M12: scale_x * bot_slope,
+                        M21: 0.0,
+                        M22: scale_y,
+                        M31: card_d.cx - card_d.cx * scale_x,
+                        M32: meta_mid_y
+                            - card_d.cx * scale_x * bot_slope
+                            - meta_local_cy * scale_y,
+                    };
+
+                    let mask: windows::Win32::Graphics::Direct2D::ID2D1Geometry =
+                        windows::core::Interface::cast(&geom)?;
+                    let layer = unsafe { renderer.rt.CreateLayer(None)? };
+                    let layer_params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+                        contentBounds: to_d2d_rect(card_bounds),
+                        geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                        maskAntialiasMode:
+                            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                        opacity: text_alpha,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions:
+                            windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+                    };
+
+                    let badge_text = if card_d.is_active {
+                        "Active".to_string()
+                    } else if card_d.ow > 0 && card_d.oh > 0 {
+                        format!("{}p", card_d.oh)
+                    } else {
+                        String::new()
+                    };
+                    let badge_w = if badge_text.is_empty() { 0.0 } else { 48.0 };
+
+                    let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+                    unsafe {
+                        renderer.rt.PushLayer(&layer_params, &layer);
+                        renderer.rt.GetTransform(&mut prev);
+                        let combined = local_to_card * prev;
+                        renderer.rt.SetTransform(&combined);
+                    }
+                    let draw_res = (|| -> Result<()> {
                         renderer.draw_text(
                             &card_d.name,
                             &renderer.font_small,
                             RectF::new(
-                                x_left + 8.0,
-                                meta_y,
-                                (card_d.w - 16.0 - badge_w).max(20.0),
+                                local_left + 8.0,
+                                meta_local_y,
+                                (base_w - 16.0 - badge_w).max(20.0),
                                 18.0,
                             ),
                             lerp_color(tokens.text_secondary, tokens.text_primary, card_d.focus_t),
                             TextAlign::LeftCenter,
                         )?;
 
-                        if badge_w > 0.0 {
-                            let badge_text = if card_d.is_active {
-                                "Active".to_string()
-                            } else if card_d.ow > 0 && card_d.oh > 0 {
-                                format!("{}p", card_d.oh)
-                            } else {
-                                String::new()
-                            };
-                            if !badge_text.is_empty() {
-                                renderer.draw_text(
-                                    &badge_text,
-                                    &renderer.font_small,
-                                    RectF::new(x_right - 52.0, meta_y, 44.0, 18.0),
-                                    if card_d.is_active {
-                                        tokens.accent_text
-                                    } else {
-                                        tokens.text_muted
-                                    },
-                                    TextAlign::RightCenter,
-                                )?;
-                            }
+                        if !badge_text.is_empty() {
+                            renderer.draw_text(
+                                &badge_text,
+                                &renderer.font_small,
+                                RectF::new(local_right - 52.0, meta_local_y, 44.0, 18.0),
+                                if card_d.is_active {
+                                    tokens.accent_text
+                                } else {
+                                    tokens.text_muted
+                                },
+                                TextAlign::RightCenter,
+                            )?;
                         }
                         Ok(())
-                    })?;
+                    })();
+                    unsafe {
+                        renderer.rt.SetTransform(&prev);
+                        renderer.rt.PopLayer();
+                        std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
+                        std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+                    }
+                    draw_res?;
                 }
                 Ok(())
             })?;
