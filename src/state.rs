@@ -3935,7 +3935,6 @@ impl AppState {
             || (!self.settings_open && matches!(self.active_tab, TabId::Controls | TabId::Lyrics));
         if self.live.media.playing && media_visible {
             self.wave_phase = (self.wave_phase + dt * 5.6) % std::f32::consts::TAU;
-            self.liquid_phase = (self.liquid_phase + dt * 0.45) % std::f32::consts::TAU;
             let spec = self.spectrum.snapshot();
             if spec.active {
                 let k_kick_up = 1.0 - (-48.0 * dt).exp();
@@ -3982,6 +3981,9 @@ impl AppState {
                 1.0 - (-4.8 * dt).exp()
             };
             self.liquid_pulse += (pulse_target - self.liquid_pulse) * k_lp;
+            // Calm drift with no bass (0.24 rad/s), surging smoothly on beats/drops (up to 1.04 rad/s).
+            let drift_speed = 0.24 + self.liquid_pulse.clamp(0.0, 1.0) * 0.80;
+            self.liquid_phase = (self.liquid_phase + dt * drift_speed) % std::f32::consts::TAU;
             any_moved = true;
         } else {
             self.beat_kick += (0.0 - self.beat_kick) * (1.0 - (-12.0 * dt).exp());
