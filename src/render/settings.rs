@@ -1,4 +1,4 @@
-use crate::config::{AppearanceMode, Posture, ToggleHotkey, VisibilityMode, ACCENT_PRESETS};
+use crate::config::{AppearanceMode, LyricsBackdrop, Posture, ToggleHotkey, VisibilityMode, ACCENT_PRESETS};
 use crate::render::{draw_gear_icon, icons, lerp_color, GlassRenderer, SelectionIndicator, TextAlign};
 use crate::state::{
     ActiveDrag, AppState, FeedbackKind, HitAction, HitRegion, RectF, SettingsChoice, SettingsSection,
@@ -191,7 +191,43 @@ impl SettingsView<'_> {
             self.frost(state, RectF::new(page.x, next_y, page.w, 60.0))?;
             next_y += 60.0 + GAP;
         }
+        self.lyrics_backdrop(state, RectF::new(page.x, next_y, page.w, 58.0))?;
+        next_y += 58.0 + GAP;
         self.accent(state, RectF::new(page.x, next_y, page.w, 154.0))
+    }
+
+    fn lyrics_backdrop(&self, state: &mut AppState, panel: RectF) -> Result<()> {
+        let r = self.renderer;
+        self.panel(panel)?;
+        let x = panel.x + INSET;
+        let desc = match state.config.lyrics_backdrop {
+            LyricsBackdrop::Aura => "Soft drifting color pools",
+            LyricsBackdrop::Silk => "Continuous fluid silk waves",
+        };
+        self.label("Lyrics backdrop", RectF::new(x, panel.y + 8.0, 180.0, 22.0))?;
+        self.detail(desc, RectF::new(x, panel.y + 30.0, 200.0, 19.0))?;
+
+        let seg_w = 82.0;
+        let seg_gap = 4.0;
+        let group_w = seg_w * 2.0 + seg_gap + 6.0;
+        let group_x = panel.x + panel.w - INSET - group_w;
+        let slots = self.selection_group(
+            state,
+            SettingsChoice::LyricsBackdrop,
+            RectF::new(group_x + 3.0, panel.y + 12.0, seg_w, 34.0),
+            (seg_w + seg_gap, 0.0),
+            LyricsBackdrop::ALL.map(HitAction::SetLyricsBackdrop),
+        )?;
+        for (index, (style, slot)) in LyricsBackdrop::ALL.into_iter().zip(slots).enumerate() {
+            r.draw_text(
+                style.label(),
+                &r.font_label,
+                slot,
+                self.selection_text(state, SettingsChoice::LyricsBackdrop, index),
+                TextAlign::Center,
+            )?;
+        }
+        Ok(())
     }
 
     fn appearance_label(&self, slot: RectF, label: &str, color: D2D1_COLOR_F) -> Result<()> {
@@ -1479,6 +1515,7 @@ impl SettingsView<'_> {
             SettingsChoice::Visibility => SelectionIndicator::Right,
             SettingsChoice::Posture
             | SettingsChoice::Theme
+            | SettingsChoice::LyricsBackdrop
             | SettingsChoice::Hotkey
             | SettingsChoice::FeedbackKind => SelectionIndicator::Bottom,
         };

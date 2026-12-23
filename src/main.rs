@@ -2672,6 +2672,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::SetLyricsBackdrop(style) => {
+            rt.state.config.lyrics_backdrop = style;
+            rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
         HitAction::ToggleLaunchOnStartup => {
             toggle_launch_on_startup(rt);
         }

@@ -1413,7 +1413,206 @@ impl GlassRenderer {
         Ok(())
     }
 
-    /// Renders an Apple Music–style continuous fluid color mesh derived purely from
+    /// Renders a precomputed, dithered `f32 -> BGRA8` premultiplied pool backdrop (`Aura`)
+    /// across `rect` with linear interpolation. Avoids Direct2D's un-dithered 8-bit
+    /// radial gradient contour rings completely while staying fast via a reused bitmap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_lyrics_mesh_bitmap(
+        &self,
+        rect: RectF,
+        body_y: f32,
+        view_alpha: f32,
+        oled: bool,
+        g_top: D2D1_COLOR_F,
+        g_mid: D2D1_COLOR_F,
+        g_bot: D2D1_COLOR_F,
+        pools: &[(D2D1_COLOR_F, f32, f32, f32, f32, f32)],
+    ) -> Result<()> {
+        const W: usize = 240;
+        const H: usize = 140;
+        let opacity = view_alpha.clamp(0.0, 1.0);
+        if opacity <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return Ok(());
+        }
+
+        let top_floor = if oled { body_y + 12.0 } else { body_y };
+        let avail_h = (rect.h - top_floor).max(60.0);
+        let grad_top_y = if oled {
+            top_floor + avail_h * 0.06
+        } else {
+            top_floor
+        };
+        let grad_span = (rect.y + rect.h - grad_top_y).max(1.0);
+        let mid_pos = if oled { 0.48_f32 } else { 0.34_f32 };
+        let inv_mid = 1.0 / mid_pos;
+        let inv_tail = 1.0 / (1.0 - mid_pos);
+        let fade_span = (avail_h * 0.24).max(1.0);
+
+        let inv_rx_ry: [(D2D1_COLOR_F, f32, f32, f32, f32, f32); 6] = [
+            (pools[0].0, pools[0].1, pools[0].2, 1.0 / pools[0].3.max(1.0), 1.0 / pools[0].4.max(1.0), pools[0].5),
+            (pools[1].0, pools[1].1, pools[1].2, 1.0 / pools[1].3.max(1.0), 1.0 / pools[1].4.max(1.0), pools[1].5),
+            (pools[2].0, pools[2].1, pools[2].2, 1.0 / pools[2].3.max(1.0), 1.0 / pools[2].4.max(1.0), pools[2].5),
+            (pools[3].0, pools[3].1, pools[3].2, 1.0 / pools[3].3.max(1.0), 1.0 / pools[3].4.max(1.0), pools[3].5),
+            (pools[4].0, pools[4].1, pools[4].2, 1.0 / pools[4].3.max(1.0), 1.0 / pools[4].4.max(1.0), pools[4].5),
+            (pools[5].0, pools[5].1, pools[5].2, 1.0 / pools[5].3.max(1.0), 1.0 / pools[5].4.max(1.0), pools[5].5),
+        ];
+
+        let mut buf = self.lyrics_mesh_buf.borrow_mut();
+        buf.resize(W * H * 4, 0);
+
+        let step_x = rect.w / (W - 1) as f32;
+        let step_y = rect.h / (H - 1) as f32;
+
+        for iy in 0..H {
+            let y = rect.y + iy as f32 * step_y;
+            let row_off = iy * W * 4;
+
+            if oled && y <= top_floor {
+                buf[row_off..row_off + W * 4].fill(0);
+                continue;
+            }
+
+            let top_fade = if oled {
+                let u = ((y - top_floor) / fade_span).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            } else {
+                1.0
+            };
+
+            let gy = ((y - grad_top_y) / grad_span).clamp(0.0, 1.0);
+            let (base_r, base_g, base_b, base_a) = if gy < mid_pos {
+                let t = gy * inv_mid;
+                (
+                    g_top.r + (g_mid.r - g_top.r) * t,
+                    g_top.g + (g_mid.g - g_top.g) * t,
+                    g_top.b + (g_mid.b - g_top.b) * t,
+                    g_top.a + (g_mid.a - g_top.a) * t,
+                )
+            } else {
+                let t = (gy - mid_pos) * inv_tail;
+                (
+                    g_mid.r + (g_bot.r - g_mid.r) * t,
+                    g_mid.g + (g_bot.g - g_mid.g) * t,
+                    g_mid.b + (g_bot.b - g_mid.b) * t,
+                    g_mid.a + (g_bot.a - g_mid.a) * t,
+                )
+            };
+
+            let base_pr = base_r * base_a;
+            let base_pg = base_g * base_a;
+            let base_pb = base_b * base_a;
+            let fy = iy as f32;
+
+            for ix in 0..W {
+                let x = rect.x + ix as f32 * step_x;
+                let mut pr = base_pr;
+                let mut pg = base_pg;
+                let mut pb = base_pb;
+                let mut aa = base_a;
+
+                for &(col, px, py, inv_rx, inv_ry, alpha) in &inv_rx_ry {
+                    let dx = (x - px) * inv_rx;
+                    let dy = (y - py) * inv_ry;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < 1.0 {
+                        let t = 1.0 - d2;
+                        let pa = alpha * (t * t * t);
+                        let inv = 1.0 - pa;
+                        pr = pr * inv + col.r * pa;
+                        pg = pg * inv + col.g * pa;
+                        pb = pb * inv + col.b * pa;
+                        aa = aa * inv + pa;
+                    }
+                }
+
+                if oled {
+                    pr *= top_fade;
+                    pg *= top_fade;
+                    pb *= top_fade;
+                    aa *= top_fade;
+                }
+
+                let idx = row_off + ix * 4;
+                if aa <= 0.0005 {
+                    buf[idx] = 0;
+                    buf[idx + 1] = 0;
+                    buf[idx + 2] = 0;
+                    buf[idx + 3] = 0;
+                } else {
+                    let fx = ix as f32;
+                    let ign = (52.982_918_f32
+                        * (0.067_110_56_f32 * fx + 0.005_837_15_f32 * fy).fract())
+                        .fract();
+                    let d = (ign - 0.5) * 1.5;
+                    let a_u8 = (aa * 255.0 + d).round().clamp(0.0, 255.0) as u8;
+                    let a_max = a_u8 as f32;
+                    buf[idx] = (pb * 255.0 + d).round().clamp(0.0, a_max) as u8;
+                    buf[idx + 1] = (pg * 255.0 + d).round().clamp(0.0, a_max) as u8;
+                    buf[idx + 2] = (pr * 255.0 + d).round().clamp(0.0, a_max) as u8;
+                    buf[idx + 3] = a_u8;
+                }
+            }
+        }
+
+        self.present_lyrics_mesh_buf(rect, W as u32, H as u32, &buf, opacity)
+    }
+
+    fn present_lyrics_mesh_buf(
+        &self,
+        rect: RectF,
+        w: u32,
+        h: u32,
+        buf: &[u8],
+        opacity: f32,
+    ) -> Result<()> {
+        let mut bmp_slot = self.lyrics_mesh_bmp.borrow_mut();
+        let size_matches = bmp_slot
+            .as_ref()
+            .is_some_and(|b| unsafe {
+                let s = b.GetPixelSize();
+                s.width == w && s.height == h
+            });
+        unsafe {
+            let bmp = if size_matches {
+                let existing = bmp_slot.as_ref().unwrap();
+                let dst = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                existing.CopyFromMemory(Some(&dst), buf.as_ptr() as *const _, w * 4)?;
+                existing.clone()
+            } else {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let created = self.rt.CreateBitmap(
+                    D2D_SIZE_U { width: w, height: h },
+                    Some(buf.as_ptr() as *const _),
+                    w * 4,
+                    &props,
+                )?;
+                *bmp_slot = Some(created.clone());
+                created
+            };
+            self.rt.DrawBitmap(
+                &bmp,
+                Some(&to_d2d_rect(rect)),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    /// Renders an Apple Music–style continuous fluid color mesh (`Silk`) derived purely from
     /// Kaze's extracted `ArtLiquidPalette` (no radial circles, no blurred album art).
     /// Evaluates a domain-warped 5-color silk field in `f32`, applies a wide separable
     /// Gaussian blur in `f32`, dithers down to premultiplied `BGRA8`, and upscales
@@ -1644,47 +1843,7 @@ impl GlassRenderer {
             }
         }
 
-        let mut bmp_slot = self.lyrics_mesh_bmp.borrow_mut();
-        unsafe {
-            let bmp = if let Some(existing) = bmp_slot.as_ref() {
-                let dst = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
-                    left: 0,
-                    top: 0,
-                    right: W as u32,
-                    bottom: H as u32,
-                };
-                existing.CopyFromMemory(Some(&dst), buf.as_ptr() as *const _, (W * 4) as u32)?;
-                existing.clone()
-            } else {
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                let created = self.rt.CreateBitmap(
-                    D2D_SIZE_U {
-                        width: W as u32,
-                        height: H as u32,
-                    },
-                    Some(buf.as_ptr() as *const _),
-                    (W * 4) as u32,
-                    &props,
-                )?;
-                *bmp_slot = Some(created.clone());
-                created
-            };
-            self.rt.DrawBitmap(
-                &bmp,
-                Some(&to_d2d_rect(rect)),
-                opacity,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-        }
-        Ok(())
+        self.present_lyrics_mesh_buf(rect, W as u32, H as u32, &buf, opacity)
     }
 
     pub fn draw_sunken_field(&self, rect: RectF, radius: f32, tokens: &ThemeTokens) -> Result<()> {

@@ -108,6 +108,32 @@ impl Default for LyricsLayout {
     }
 }
 
+/// Visual style for the Lyrics tab color-reactive background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricsBackdrop {
+    /// Soft glowing color pools that drift and breathe with the beat.
+    Aura,
+    /// Continuous domain-warped silk color mesh with wide Gaussian blur.
+    Silk,
+}
+
+impl LyricsBackdrop {
+    pub const ALL: [Self; 2] = [Self::Aura, Self::Silk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aura => "Aura",
+            Self::Silk => "Silk",
+        }
+    }
+}
+
+impl Default for LyricsBackdrop {
+    fn default() -> Self {
+        Self::Aura
+    }
+}
+
 /// Global shortcut preset to expand or collapse Kaze from anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToggleHotkey {
@@ -232,6 +258,8 @@ pub struct AppConfig {
     pub timer_sound_enabled: bool,
     /// Preferred layout mode for the expanded Lyrics tab.
     pub lyrics_layout: LyricsLayout,
+    /// Visual style for the Lyrics tab color-reactive background (`Aura` or `Silk`).
+    pub lyrics_backdrop: LyricsBackdrop,
     /// Global shortcut to expand or collapse Kaze from anywhere.
     pub toggle_hotkey: ToggleHotkey,
     /// Which monitor Kaze appears on (`FollowActive` by default).
@@ -264,6 +292,7 @@ impl Default for AppConfig {
             auto_update_checks: true,
             timer_sound_enabled: true,
             lyrics_layout: LyricsLayout::Stacked,
+            lyrics_backdrop: LyricsBackdrop::Aura,
             toggle_hotkey: ToggleHotkey::CtrlShiftSpace,
             monitor_mode: MonitorMode::FollowActive,
             preferred_monitor: None,

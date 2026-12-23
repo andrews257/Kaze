@@ -1,6 +1,6 @@
 use crate::config::{
-    AppConfig, AppearanceMode, LyricsLayout, MonitorMode, Posture, RgbColor, ToggleHotkey,
-    VisibilityMode,
+    AppConfig, AppearanceMode, LyricsBackdrop, LyricsLayout, MonitorMode, Posture, RgbColor,
+    ToggleHotkey, VisibilityMode,
 };
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::fullscreen::{resolve_monitor_index, MonitorEntry};
@@ -447,15 +447,17 @@ pub const FEEDBACK_LIMIT: usize = 2000;
 pub enum SettingsChoice {
     Posture,
     Theme,
+    LyricsBackdrop,
     Visibility,
     Hotkey,
     FeedbackKind,
 }
 
 impl SettingsChoice {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Posture,
         Self::Theme,
+        Self::LyricsBackdrop,
         Self::Visibility,
         Self::Hotkey,
         Self::FeedbackKind,
@@ -463,7 +465,7 @@ impl SettingsChoice {
 
     fn section(self) -> SettingsSection {
         match self {
-            Self::Posture | Self::Theme => SettingsSection::Appearance,
+            Self::Posture | Self::Theme | Self::LyricsBackdrop => SettingsSection::Appearance,
             Self::Visibility | Self::Hotkey => SettingsSection::Behavior,
             Self::FeedbackKind => SettingsSection::Feedback,
         }
@@ -478,6 +480,10 @@ impl SettingsChoice {
             Self::Theme => match config.appearance_mode {
                 AppearanceMode::LiquidGlass => 0.0,
                 AppearanceMode::OledBlack => 1.0,
+            },
+            Self::LyricsBackdrop => match config.lyrics_backdrop {
+                LyricsBackdrop::Aura => 0.0,
+                LyricsBackdrop::Silk => 1.0,
             },
             Self::Visibility => match config.visibility_mode {
                 VisibilityMode::SmartFullscreenHide => 0.0,
@@ -524,6 +530,7 @@ pub enum HitAction {
     SetPreferredMonitor(usize),
     SetPosture(Posture),
     SetAppearanceMode(AppearanceMode),
+    SetLyricsBackdrop(LyricsBackdrop),
     ToggleLaunchOnStartup,
     FrostSlider,
     SelectAccent(RgbColor),
