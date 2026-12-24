@@ -12,13 +12,15 @@ pub mod stats;
 pub mod today;
 pub mod wallpaper;
 
-use crate::config::{AppearanceMode, RgbColor};
+use crate::config::{AppearanceMode, LyricsBackdrop, RgbColor};
 use crate::state::{AppState, CompactPage, HitAction, PanelView, RectF};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::mpsc;
+use std::time::Instant;
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -163,6 +165,74 @@ struct LyricLayout {
     spans: Vec<(u32, u32)>,
 }
 
+const SILK_WIDTH: usize = 192;
+const SILK_HEIGHT: usize = 112;
+
+#[derive(Clone, Copy, PartialEq)]
+struct SilkJob {
+    width: f32,
+    height: f32,
+    body_y: f32,
+    oled: bool,
+    palette: ArtLiquidPalette,
+    phase: f32,
+    pulse: f32,
+}
+
+#[derive(Default)]
+struct SilkMesh {
+    request: Option<mpsc::Sender<SilkJob>>,
+    result: Option<mpsc::Receiver<Vec<u8>>>,
+    submitted: Option<SilkJob>,
+    pending: bool,
+    pixels: Option<Vec<u8>>,
+    fade_started: Option<Instant>,
+}
+
+impl SilkMesh {
+    fn update(&mut self, job: SilkJob) {
+        if self.request.is_none() {
+            let (request, jobs) = mpsc::channel::<SilkJob>();
+            let (results, result) = mpsc::channel();
+            if std::thread::Builder::new().name("kaze-silk".into()).spawn(move || {
+                let mut scratch = Vec::new();
+                while let Ok(job) = jobs.recv() {
+                    let pixels = GlassRenderer::compute_silk_mesh(job, &mut scratch);
+                    if results.send(pixels).is_err() {
+                        break;
+                    }
+                }
+            }).is_err() {
+                return;
+            }
+            self.request = Some(request);
+            self.result = Some(result);
+        }
+        if self.pending {
+            match self.result.as_ref().unwrap().try_recv() {
+                Ok(pixels) => {
+                    self.pixels = Some(pixels);
+                    self.pending = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.request = None;
+                    self.result = None;
+                    self.submitted = None;
+                    self.pending = false;
+                    return;
+                }
+            }
+        }
+        if !self.pending && self.submitted != Some(job) {
+            if self.request.as_ref().unwrap().send(job).is_ok() {
+                self.submitted = Some(job);
+                self.pending = true;
+            }
+        }
+    }
+}
+
 /// Hardware-accelerated Direct2D + DirectWrite renderer layered over always-on DWM Acrylic blur.
 pub struct GlassRenderer {
     #[allow(dead_code)]
@@ -212,7 +282,10 @@ pub struct GlassRenderer {
     cached_rad2_brushes: RefCell<HashMap<[u32; 8], ID2D1RadialGradientBrush>>,
     lyrics_mesh_bmp: RefCell<Option<ID2D1Bitmap>>,
     lyrics_mesh_buf: RefCell<Vec<u8>>,
-    lyrics_mesh_f32: RefCell<Vec<f32>>,
+    silk_meshes: [RefCell<SilkMesh>; 2],
+    silk_bitmaps: [RefCell<Option<ID2D1Bitmap>>; 2],
+    silk_needs_frame: Cell<bool>,
+    silk_track: String,
     cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
     lyric_layouts: RefCell<std::collections::VecDeque<LyricLayout>>,
     idle_caches_trimmed: bool,
@@ -564,7 +637,10 @@ impl GlassRenderer {
                 cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
                 lyrics_mesh_bmp: RefCell::new(None),
                 lyrics_mesh_buf: RefCell::new(Vec::new()),
-                lyrics_mesh_f32: RefCell::new(Vec::new()),
+                silk_meshes: Default::default(),
+                silk_bitmaps: Default::default(),
+                silk_needs_frame: Cell::new(false),
+                silk_track: String::new(),
                 cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
                 lyric_layouts: RefCell::default(),
                 idle_caches_trimmed: true,
@@ -584,7 +660,7 @@ impl GlassRenderer {
     fn trim_idle_caches(&mut self) {
         self.lyrics_mesh_bmp.borrow_mut().take();
         *self.lyrics_mesh_buf.borrow_mut() = Vec::new();
-        *self.lyrics_mesh_f32.borrow_mut() = Vec::new();
+        self.reset_silk();
         {
             let mut m = self.cached_clip_bmps.borrow_mut();
             m.clear();
@@ -595,6 +671,12 @@ impl GlassRenderer {
         self.cached_lin3_brushes.borrow_mut().clear();
         self.cached_rad2_brushes.borrow_mut().clear();
         self.cached_rr_geoms.borrow_mut().clear();
+    }
+
+    fn reset_silk(&mut self) {
+        self.silk_meshes = Default::default();
+        self.silk_bitmaps = Default::default();
+        self.silk_track.clear();
     }
 
     pub fn hide_backdrop(&mut self) {
@@ -638,6 +720,7 @@ impl GlassRenderer {
         self.cached_lin3_brushes.borrow_mut().clear();
         self.cached_rad2_brushes.borrow_mut().clear();
         self.lyrics_mesh_bmp.borrow_mut().take();
+        self.reset_silk();
         // Lyric layouts hold drawing-effect references to the previous love_rose_brush.
         self.lyric_layouts.borrow_mut().clear();
         self.last_measured_lyric.clear();
@@ -907,8 +990,7 @@ impl GlassRenderer {
         // Never let Top Notch bleed or the auto-hide slide poke into a monitor stacked above.
         let clip_top = (monitor_rect.top - dst_y).max(0);
         let region = (left, left + width, height, diameter, clip_top);
-        // Clip before exposing a larger HWND or drawing a smaller shell.
-        // Reveal new pixels only after Direct2D has painted them.
+        // Clip before changing window bounds or drawing a smaller shell.
         if self.last_bounds != bounds || self.last_rgn_state.is_some_and(
             |(l, r, h, _, ct)| left >= l && left + width <= r && height <= h && clip_top >= ct,
         ) {
@@ -942,6 +1024,18 @@ impl GlassRenderer {
                     height: new_px.1,
                 })?;
                 self.last_px_size = new_px;
+            }
+        }
+
+        self.silk_needs_frame.set(false);
+        let silk_visible = state.config.lyrics_backdrop == LyricsBackdrop::Silk
+            && state.expand_progress > 0.0
+            && (matches!(state.panel_view(), PanelView::Lyrics(_))
+                || matches!(state.previous_view, Some(PanelView::Lyrics(_))));
+        if !silk_visible || self.silk_track != state.live.media.art_key {
+            self.reset_silk();
+            if silk_visible {
+                self.silk_track.clone_from(&state.live.media.art_key);
             }
         }
 
@@ -984,6 +1078,14 @@ impl GlassRenderer {
                 self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
                     .and_then(|_| self.draw_panel(state, &tokens, body_rect))
             });
+            // Direct2D draws to an offscreen buffer, but EndDraw presents into
+            // the current window region. Finish the draw before revealing a
+            // growing region, then immediately present the completed frame.
+            let region_result = if result.is_ok() && self.last_rgn_state != Some(region) {
+                self.rt.Flush(None, None).and_then(|_| self.sync_window_region(hwnd, region))
+            } else {
+                Ok(())
+            };
             let end_res = self.rt.EndDraw(None, None);
             if let Err(err) = end_res {
                 if err.code() == D2DERR_RECREATE_TARGET_HR {
@@ -993,7 +1095,7 @@ impl GlassRenderer {
                 return Err(err);
             }
             result?;
-            self.sync_window_region(hwnd, region)?;
+            region_result?;
             let bd_top = dst_y.max(monitor_rect.top);
             let bd_h = (dst_y + height) - bd_top;
             if effective_mode == AppearanceMode::LiquidGlass && bd_h > 0 {
@@ -1004,7 +1106,7 @@ impl GlassRenderer {
             let _ = ValidateRect(hwnd, None);
         }
 
-        state.dirty = false;
+        state.dirty = self.silk_needs_frame.get();
         Ok(())
     }
 
@@ -1250,6 +1352,13 @@ impl GlassRenderer {
                     _ => 0.0,
                 };
 
+            // Fade the compact media glow away early when opening Silk, keeping
+            // the expanding shell quiet until the destination mesh fades in.
+            let compact_glow = if lyrics && state.config.lyrics_backdrop == LyricsBackdrop::Silk {
+                1.0 - smooth(0.0, 0.20, state.expand_progress)
+            } else {
+                1.0
+            };
             let oled_t = tokens.oled_t.clamp(0.0, 1.0);
             let glass_t = 1.0 - oled_t;
 
@@ -1288,7 +1397,7 @@ impl GlassRenderer {
                     let glow_base = self.cached_art_glow.unwrap_or(tokens.accent);
                     let mut inner = glow_base;
                     let blend = smooth(0.0, 0.8, state.expand_progress);
-                    inner.a = (0.22 - 0.11 * blend) * (1.0 - lyrics_backdrop_alpha) * glass_t;
+                    inner.a = (0.22 - 0.11 * blend) * (1.0 - lyrics_backdrop_alpha) * glass_t * compact_glow;
                     let mut outer = glow_base;
                     outer.a = 0.0;
                     let gx = body.x + 26.0 + 70.0 * blend;
@@ -1325,7 +1434,7 @@ impl GlassRenderer {
                 if state.expand_progress < 0.35 {
                     let compact_fade = 1.0 - (state.expand_progress / 0.35).clamp(0.0, 1.0);
                     let mut inner = glow_base;
-                    inner.a = 0.30 * compact_fade * oled_t;
+                    inner.a = 0.30 * compact_fade * oled_t * compact_glow;
                     let mut outer = glow_base;
                     outer.a = 0.0;
                     let rx = (body.w * 0.45).min(196.0).max(72.0);
@@ -1618,7 +1727,19 @@ impl GlassRenderer {
         buf: &[u8],
         opacity: f32,
     ) -> Result<()> {
-        let mut bmp_slot = self.lyrics_mesh_bmp.borrow_mut();
+        self.present_mesh_bitmap(&self.lyrics_mesh_bmp, rect, w, h, buf, opacity)
+    }
+
+    fn present_mesh_bitmap(
+        &self,
+        bitmap: &RefCell<Option<ID2D1Bitmap>>,
+        rect: RectF,
+        w: u32,
+        h: u32,
+        buf: &[u8],
+        opacity: f32,
+    ) -> Result<()> {
+        let mut bmp_slot = bitmap.borrow_mut();
         let size_matches = bmp_slot
             .as_ref()
             .is_some_and(|b| unsafe {
@@ -1665,14 +1786,11 @@ impl GlassRenderer {
         Ok(())
     }
 
-    /// Renders an Apple Music–style continuous fluid color mesh (`Silk`) derived purely from
-    /// Kaze's extracted `ArtLiquidPalette` (no radial circles, no blurred album art).
-    /// Evaluates a domain-warped 5-color silk field in `f32`, applies a wide separable
-    /// Gaussian blur in `f32`, dithers down to premultiplied `BGRA8`, and upscales
-    /// linearly from a single reused bitmap.
+    /// Prepare the Silk mesh at destination size without blocking the UI thread.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_apple_fluid_mesh(
         &self,
+        state: &AppState,
         rect: RectF,
         body_y: f32,
         view_alpha: f32,
@@ -1681,14 +1799,68 @@ impl GlassRenderer {
         phase: f32,
         pulse: f32,
     ) -> Result<()> {
-        const W: usize = 192;
-        const H: usize = 112;
-        const PLANE: usize = W * H * 4;
-        let opacity = view_alpha.clamp(0.0, 1.0);
-        if opacity <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 {
+        let index = usize::from(oled);
+        let mut mesh = self.silk_meshes[index].borrow_mut();
+        let (width, height) = if matches!(state.panel_view(), PanelView::Lyrics(_)) {
+            let (w, h) = state.panel_size();
+            (w, h + body_y)
+        } else if let Some(job) = mesh.submitted {
+            (job.width, job.height)
+        } else {
+            (rect.w, rect.h)
+        };
+        mesh.update(SilkJob {
+            width,
+            height,
+            body_y,
+            oled,
+            palette: *palette,
+            phase,
+            pulse,
+        });
+        if mesh.pending && (mesh.pixels.is_none() || !state.live.media.playing) {
+            self.silk_needs_frame.set(true);
+        }
+        if mesh.pixels.is_none()
+            || (state.expanded && state.expand_progress < 0.70)
+            || (!state.expanded && mesh.fade_started.is_none())
+        {
             return Ok(());
         }
+        let start = *mesh.fade_started.get_or_insert_with(Instant::now);
+        let fade = smooth(0.0, 0.45, start.elapsed().as_secs_f32());
+        if fade < 1.0 {
+            self.silk_needs_frame.set(true);
+        }
+        let opacity = view_alpha * fade;
+        if opacity <= 0.005 {
+            return Ok(());
+        }
+        self.present_mesh_bitmap(
+            &self.silk_bitmaps[index],
+            rect,
+            SILK_WIDTH as u32,
+            SILK_HEIGHT as u32,
+            mesh.pixels.as_ref().unwrap(),
+            opacity,
+        )
+    }
 
+    /// CPU-only Silk computation; the original color field and Gaussian blur are preserved.
+    fn compute_silk_mesh(job: SilkJob, scratch: &mut Vec<f32>) -> Vec<u8> {
+        const W: usize = SILK_WIDTH;
+        const H: usize = SILK_HEIGHT;
+        const PLANE: usize = W * H * 4;
+        let SilkJob {
+            width,
+            height,
+            body_y,
+            oled,
+            palette,
+            phase,
+            pulse,
+        } = job;
+        let rect = RectF::new(0.0, 0.0, width, height);
         let top_floor = if oled { body_y + 12.0 } else { body_y };
         let avail_h = (rect.h - top_floor).max(60.0);
         let aspect = (rect.w / rect.h.max(1.0)).clamp(0.8, 3.0);
@@ -1717,9 +1889,8 @@ impl GlassRenderer {
         let light_b = palette.light_b;
         let mid = palette.mid;
 
-        let mut f32_buf = self.lyrics_mesh_f32.borrow_mut();
-        f32_buf.resize(PLANE * 2, 0.0);
-        let (src, tmp) = f32_buf.split_at_mut(PLANE);
+        scratch.resize(PLANE * 2, 0.0);
+        let (src, tmp) = scratch.split_at_mut(PLANE);
 
         // Stage 1: Evaluate continuous domain-warped 5-color silk field.
         let inv_wm1 = 1.0 / (W - 1) as f32;
@@ -1847,8 +2018,7 @@ impl GlassRenderer {
         }
 
         // Vertical pass: tmp -> premultiplied dithered BGRA8 buf
-        let mut buf = self.lyrics_mesh_buf.borrow_mut();
-        buf.resize(PLANE, 0);
+        let mut buf = vec![0; PLANE];
         let step_y = rect.h / (H - 1) as f32;
 
         for iy in 0..H {
@@ -1896,7 +2066,7 @@ impl GlassRenderer {
             }
         }
 
-        self.present_lyrics_mesh_buf(rect, W as u32, H as u32, &buf, opacity)
+        buf
     }
 
     pub fn draw_sunken_field(&self, rect: RectF, radius: f32, tokens: &ThemeTokens) -> Result<()> {
@@ -4509,7 +4679,7 @@ pub fn extract_average_accent(thumb: &DecodedThumb) -> Option<RgbColor> {
 }
 
 /// Multi-shade liquid palette extracted from album art (bright highlights, midtone, and deep dark pools).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArtLiquidPalette {
     pub light_a: D2D1_COLOR_F,
     pub light_b: D2D1_COLOR_F,

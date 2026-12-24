@@ -153,6 +153,7 @@ fn draw_fullbleed_lyrics_mesh(
 
     if state.config.lyrics_backdrop == LyricsBackdrop::Silk {
         return renderer.draw_apple_fluid_mesh(
+            state,
             full,
             body_y,
             view_alpha,

@@ -13,6 +13,11 @@ fn sample_player() -> AppState {
     let mut state = AppState::new(AppConfig {
         visibility_mode: VisibilityMode::AlwaysVisible,
         lyrics_layout: LyricsLayout::Split,
+        lyrics_backdrop: if std::env::var_os("KAZE_PREVIEW_SILK").is_some() {
+            crate::config::LyricsBackdrop::Silk
+        } else {
+            crate::config::LyricsBackdrop::Aura
+        },
         ..Default::default()
     });
     let media = &mut state.live.media;
@@ -165,7 +170,7 @@ pub(super) fn run() {
                 if visible.as_bool() {
                     let mut rect = RECT::default();
                     windows::Win32::UI::WindowsAndMessaging::GetWindowRect(glass, &mut rect).unwrap();
-                    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (x, y, x + w, y + h));
+                    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (x, y.max(monitor.top), x + w, y + h));
                 }
                 assert_eq!(window.left + clip.left, x);
                 assert_eq!(clip.right - clip.left, w);
@@ -258,7 +263,7 @@ pub(super) fn run() {
                     let mut rect = RECT::default();
                     windows::Win32::UI::WindowsAndMessaging::GetWindowRect(glass, &mut rect)
                         .unwrap();
-                    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (x, y, x + w, y + h));
+                    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (x, y.max(monitor.top), x + w, y + h));
                 }
                 let _ = DwmFlush();
             }
