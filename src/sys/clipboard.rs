@@ -83,6 +83,7 @@ pub struct ClipboardStore {
     next_id: u64,
     last_seq: u32,
     ignore_seq: Option<u32>,
+    loaded_saved_thumbs: usize,
     dir: Option<PathBuf>,
 }
 
@@ -123,6 +124,7 @@ impl ClipboardStore {
             next_id: max_id + 1,
             last_seq,
             ignore_seq: None,
+            loaded_saved_thumbs: 0,
             dir,
         }
     }
@@ -132,40 +134,30 @@ impl ClipboardStore {
     }
 
     pub fn has_pending_thumbs(&self) -> bool {
-        let mut loaded = 0usize;
-        for e in &self.entries {
-            if e.kind != ClipboardKind::Image || e.image_file.is_none() {
-                continue;
-            }
-            if e.thumb.is_some() {
-                loaded += 1;
-                if loaded >= 24 {
-                    return false;
-                }
-            } else if !e.thumb_tried {
-                return true;
-            }
+        if self.loaded_saved_thumbs >= 24 {
+            return false;
         }
-        false
+        self.entries.iter().any(|e| {
+            e.kind == ClipboardKind::Image
+                && e.image_file.is_some()
+                && e.thumb.is_none()
+                && !e.thumb_tried
+        })
     }
 
-    /// Lazily decodes up to `batch` recent clipboard image thumbnails (capped at 24 total).
+    /// Lazily decodes up to `batch` saved clipboard image thumbnails (capped at 24 saved previews,
+    /// matching previous startup behavior without counting newly captured session images).
     pub fn extract_next_batch(&mut self, batch: usize) -> bool {
         let Some(dir) = self.dir.as_deref() else {
             return false;
         };
-        let mut loaded = self
-            .entries
-            .iter()
-            .filter(|e| e.kind == ClipboardKind::Image && e.thumb.is_some())
-            .count();
-        if loaded >= 24 {
+        if self.loaded_saved_thumbs >= 24 {
             return false;
         }
         let mut done = 0usize;
         let mut any = false;
         for entry in &mut self.entries {
-            if loaded >= 24 || done >= batch {
+            if self.loaded_saved_thumbs >= 24 || done >= batch {
                 break;
             }
             if entry.kind != ClipboardKind::Image || entry.thumb.is_some() || entry.thumb_tried {
@@ -180,7 +172,7 @@ impl ClipboardStore {
                 if path.exists() {
                     if let Some(t) = decode_png_thumb(&path, 180) {
                         entry.thumb = Some(Arc::new(t));
-                        loaded += 1;
+                        self.loaded_saved_thumbs += 1;
                     }
                 }
             }

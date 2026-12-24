@@ -16,7 +16,7 @@ use crate::config::{AppearanceMode, RgbColor};
 use crate::state::{AppState, HitAction, PanelView, RectF};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -204,7 +204,8 @@ pub struct GlassRenderer {
     pub cached_art_palette: Option<ArtLiquidPalette>,
     previous_palette: Option<ArtLiquidPalette>,
     cached_art_avg: Option<RgbColor>,
-    cached_clip_bmps: RefCell<HashMap<u64, (ID2D1Bitmap, ID2D1BitmapBrush)>>,
+    cached_clip_bmps: RefCell<HashMap<u64, (ID2D1Bitmap, ID2D1BitmapBrush, u64)>>,
+    cached_clip_tick: Cell<u64>,
     cached_lin2_brushes: RefCell<HashMap<[u32; 8], ID2D1LinearGradientBrush>>,
     cached_lin3_brushes: RefCell<HashMap<[u32; 12], ID2D1LinearGradientBrush>>,
     cached_rad2_brushes: RefCell<HashMap<[u32; 8], ID2D1RadialGradientBrush>>,
@@ -556,6 +557,7 @@ impl GlassRenderer {
                 previous_palette: None,
                 cached_art_avg: None,
                 cached_clip_bmps: RefCell::new(HashMap::new()),
+                cached_clip_tick: Cell::new(0),
                 cached_lin2_brushes: RefCell::new(HashMap::with_capacity(64)),
                 cached_lin3_brushes: RefCell::new(HashMap::with_capacity(32)),
                 cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
@@ -587,6 +589,7 @@ impl GlassRenderer {
             m.clear();
             m.shrink_to_fit();
         }
+        self.cached_clip_tick.set(0);
         self.cached_lin2_brushes.borrow_mut().clear();
         self.cached_lin3_brushes.borrow_mut().clear();
         self.cached_rad2_brushes.borrow_mut().clear();
@@ -2787,17 +2790,27 @@ impl GlassRenderer {
     }
 
     /// Draws a cached `DecodedThumb` (e.g. clipboard image) inside `rect`, creating its D2D bitmap & brush once.
+    /// Uses LRU eviction at 96 entries so visible thumbnails aren't wiped in a single burst.
     fn cached_thumb_bitmap(
         &self,
         key: u64,
         thumb: &DecodedThumb,
     ) -> Option<(ID2D1Bitmap, ID2D1BitmapBrush)> {
+        let tick = self.cached_clip_tick.get().wrapping_add(1);
+        self.cached_clip_tick.set(tick);
         let mut map = self.cached_clip_bmps.borrow_mut();
-        if map.len() > 96 {
-            map.clear();
-        }
-        if let Some((existing_bmp, existing_brush)) = map.get(&key) {
+        if let Some((existing_bmp, existing_brush, last_used)) = map.get_mut(&key) {
+            *last_used = tick;
             return Some((existing_bmp.clone(), existing_brush.clone()));
+        }
+        if map.len() >= 96 {
+            if let Some(&lru_key) = map
+                .iter()
+                .min_by_key(|(_, (_, _, last_used))| *last_used)
+                .map(|(k, _)| k)
+            {
+                map.remove(&lru_key);
+            }
         }
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
@@ -2829,7 +2842,7 @@ impl GlassRenderer {
                 .rt
                 .CreateBitmapBrush(&created, Some(&brush_props), None)
                 .ok()?;
-            map.insert(key, (created.clone(), created_brush.clone()));
+            map.insert(key, (created.clone(), created_brush.clone(), tick));
             Some((created, created_brush))
         }
     }
