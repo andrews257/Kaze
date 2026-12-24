@@ -321,6 +321,7 @@ fn draw_connectivity_pod(
         title: &'a str,
         sub: String,
         active: bool,
+        available: bool,
         circle_action: HitAction,
         label_action: HitAction,
         icon: TileIcon,
@@ -328,25 +329,27 @@ fn draw_connectivity_pod(
 
     let nodes = [
         ConnNode {
-            title: "Wi-Fi ›",
+            title: if wifi_on.is_some() { "Wi-Fi ›" } else { "Wi-Fi" },
             sub: match wifi_on {
                 Some(true) => connected_ssid.unwrap_or("On").to_string(),
                 Some(false) => "Off".to_string(),
                 None => "N/A".to_string(),
             },
             active: wifi_on == Some(true),
+            available: wifi_on.is_some(),
             circle_action: HitAction::ToggleWifi,
             label_action: HitAction::OpenWifiPicker,
             icon: TileIcon::Wifi,
         },
         ConnNode {
-            title: "Bluetooth ›",
+            title: if bt_on.is_some() { "Bluetooth ›" } else { "Bluetooth" },
             sub: match bt_on {
                 Some(true) => connected_bt.unwrap_or("On").to_string(),
                 Some(false) => "Off".to_string(),
                 None => "N/A".to_string(),
             },
             active: bt_on == Some(true),
+            available: bt_on.is_some(),
             circle_action: HitAction::ToggleBluetooth,
             label_action: HitAction::OpenBluetoothPicker,
             icon: TileIcon::Bluetooth,
@@ -359,6 +362,7 @@ fn draw_connectivity_pod(
                 state.live.audio.device_name.clone()
             },
             active: audio_on,
+            available: true,
             circle_action: HitAction::ToggleMute,
             label_action: HitAction::OpenAudioPicker,
             icon: TileIcon::Audio(!audio_on),
@@ -367,6 +371,7 @@ fn draw_connectivity_pod(
             title: "Stay Awake",
             sub: "Off".to_string(),
             active: awake_on,
+            available: true,
             circle_action: HitAction::ToggleKeepAwake,
             label_action: HitAction::ToggleKeepAwake,
             icon: TileIcon::KeepAwake,
@@ -393,6 +398,8 @@ fn draw_connectivity_pod(
         );
         let is_stay_awake = matches!(node.icon, TileIcon::KeepAwake);
         let t_on = state.toggle_t(node.circle_action, node.active);
+        let t_on = if node.available { t_on } else { 0.0 };
+        let node_interactive = interactive && node.available;
         let label_rect = RectF::new(cx0 + 2.0, cy0 + 57.0, cell_w - 4.0, 35.0);
         let title_hit = if is_stay_awake {
             RectF::new(label_rect.x, label_rect.y, label_rect.w, 17.0)
@@ -400,15 +407,15 @@ fn draw_connectivity_pod(
             label_rect
         };
 
-        push_hit(state, interactive, circle_rect, node.circle_action);
-        push_hit(state, interactive, title_hit, node.label_action);
+        push_hit(state, node_interactive, circle_rect, node.circle_action);
+        push_hit(state, node_interactive, title_hit, node.label_action);
 
-        let c_hover = if interactive {
+        let c_hover = if node_interactive {
             state.hover_t(node.circle_action)
         } else {
             0.0
         };
-        let c_press = if interactive {
+        let c_press = if node_interactive {
             state.press_t(node.circle_action)
         } else {
             0.0
@@ -438,14 +445,22 @@ fn draw_connectivity_pod(
             circle_sz - inset * 2.0,
         );
         let radius = draw_c.w * 0.5;
-        let inactive_top = lerp_color(tokens.nav_pill_active_top, tokens.card_hover_top, c_hover);
-        let inactive_bot = lerp_color(
+        let mut inactive_top =
+            lerp_color(tokens.nav_pill_active_top, tokens.card_hover_top, c_hover);
+        let mut inactive_bot = lerp_color(
             tokens.nav_pill_active_bottom,
             tokens.card_hover_bottom,
             c_hover,
         );
-        let inactive_rim_top = lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35);
-        let inactive_rim_bot = tokens.card_rim_bottom;
+        let mut inactive_rim_top =
+            lerp_color(tokens.card_rim_top, tokens.accent_stroke, c_hover * 0.35);
+        let mut inactive_rim_bot = tokens.card_rim_bottom;
+        if !node.available {
+            inactive_top.a *= 0.5;
+            inactive_bot.a *= 0.5;
+            inactive_rim_top.a *= 0.5;
+            inactive_rim_bot.a *= 0.5;
+        }
         renderer.draw_accent_glass_disc(
             draw_c,
             radius,
@@ -459,7 +474,12 @@ fn draw_connectivity_pod(
             tokens.oled_t,
         )?;
 
-        let icon_color = lerp_color(tokens.text_primary, tokens.accent_text_on, t_on);
+        let title_color = if node.available {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        };
+        let icon_color = lerp_color(title_color, tokens.accent_text_on, t_on);
         let icx = circle_rect.x + circle_sz * 0.5;
         let icy = circle_rect.y + circle_sz * 0.5;
         match node.icon {
@@ -470,7 +490,7 @@ fn draw_connectivity_pod(
             _ => {}
         }
 
-        let l_hover = if interactive {
+        let l_hover = if node_interactive {
             state.hover_t(node.label_action)
         } else {
             0.0
@@ -485,7 +505,7 @@ fn draw_connectivity_pod(
             node.title,
             &renderer.font_small,
             RectF::new(label_rect.x + 2.0, label_rect.y + 2.0, label_rect.w - 4.0, 15.0),
-            tokens.text_primary,
+            title_color,
             TextAlign::Center,
         )?;
         let sub_rect = RectF::new(label_rect.x + 2.0, label_rect.y + 17.0, label_rect.w - 4.0, 15.0);
