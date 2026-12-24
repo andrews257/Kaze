@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_AP
 use windows::core::w;
 
 pub const WM_SYSTEM_UPDATE: u32 = WM_APP + 2;
+pub const WM_CLIP_COPY_RESULT: u32 = WM_APP + 16;
 
 type WeatherSlot = Arc<Mutex<Option<(u64, Result<WeatherFetchOutcome, String>)>>>;
 
@@ -1516,10 +1517,19 @@ impl SystemWorker {
                 *lyrics_enabled = enabled;
             }
             SystemCommand::CopyClip(id) => {
-                if clip_store.copy_to_system(id) {
+                let copied = clip_store.copy_to_system(id);
+                if copied {
                     if let Ok(mut g) = snap.lock() {
                         g.clipboard = Arc::new(clip_store.snapshot_entries());
                     }
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_CLIP_COPY_RESULT,
+                        WPARAM(id as usize),
+                        LPARAM(if copied { 1 } else { 0 }),
+                    );
                 }
             }
             SystemCommand::TogglePinClip(id) => {

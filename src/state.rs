@@ -669,7 +669,7 @@ pub enum TodaySubView {
     FocusTimer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FocusPhase {
     Focus { segment: u32 },
     Break { index: u32 },
@@ -1825,6 +1825,15 @@ impl AppState {
 
     pub fn current_playback_pos(&self) -> f64 {
         self.current_playback_pos_at(Instant::now())
+    }
+
+    pub fn cancel_active_drag(&mut self) -> bool {
+        let drag = self.active_drag.take();
+        if drag == Some(ActiveDrag::MediaSeek) {
+            self.media_seek_preview_ratio = None;
+            self.media_seek_has_dragged = false;
+        }
+        drag.is_some()
     }
 
     pub fn current_playback_pos_at(&self, now: Instant) -> f64 {
@@ -3319,20 +3328,60 @@ impl AppState {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return;
         };
-        if let Some((duration, remaining, break_count, break_dur)) = parse_timer_snapshot(&raw) {
-            self.focus_duration_secs = duration;
-            self.focus_break_count = break_count;
-            self.focus_break_duration_secs = break_dur;
-            self.sync_focus_wheels_instant();
-            let seg0 = Self::focus_segment_secs(duration, break_count, 0);
-            self.focus_phase = FocusPhase::Focus { segment: 0 };
-            self.focus_phase_duration_secs = seg0;
-            self.focus_phase_remaining_secs = remaining.min(seg0 as f32);
-            self.focus_remaining_secs = remaining;
-            self.focus_has_started = remaining < duration as f32 && remaining > 0.0;
-            self.focus_running = false;
-            self.focus_finished_flash = None;
-        }
+        self.restore_focus_timer_snapshot(&raw);
+    }
+
+    fn restore_focus_timer_snapshot(&mut self, raw: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let Some((duration, remaining, break_count, break_secs)) = parse_timer_snapshot(&value) else {
+            return;
+        };
+
+        self.focus_duration_secs = duration;
+        self.focus_break_count = break_count;
+        self.focus_break_duration_secs = break_secs;
+        self.sync_focus_wheels_instant();
+
+        let saved_phase = serde_json::from_value::<FocusPhase>(value["phase"].clone())
+            .ok()
+            .zip(value["phase_remaining_secs"].as_f64())
+            .and_then(|(phase, seconds)| {
+                let phase_duration = match phase {
+                    FocusPhase::Focus { segment } if segment <= break_count => {
+                        Self::focus_segment_secs(duration, break_count, segment)
+                    }
+                    FocusPhase::Break { index } if index < break_count => break_secs,
+                    _ => return None,
+                };
+                Some((phase, phase_duration, seconds.clamp(0.0, f64::from(phase_duration)) as f32))
+            });
+
+        let (phase, phase_duration, phase_remaining) = saved_phase.unwrap_or_else(|| {
+            // Legacy snapshots only stored total focus time. At a boundary, resume
+            // the next focus segment because the elapsed break time is unknown.
+            let mut elapsed = duration as f32 - remaining;
+            for segment in 0..break_count {
+                let secs = Self::focus_segment_secs(duration, break_count, segment);
+                if elapsed < secs as f32 {
+                    return (FocusPhase::Focus { segment }, secs, secs as f32 - elapsed);
+                }
+                elapsed -= secs as f32;
+            }
+            let secs = Self::focus_segment_secs(duration, break_count, break_count);
+            (FocusPhase::Focus { segment: break_count }, secs, (secs as f32 - elapsed).max(0.0))
+        });
+
+        self.focus_phase = phase;
+        self.focus_phase_duration_secs = phase_duration;
+        self.focus_phase_remaining_secs = phase_remaining;
+        self.focus_has_started = saved_phase
+            .and_then(|_| value["has_started"].as_bool())
+            .unwrap_or(remaining > 0.0 && remaining < duration as f32);
+        self.focus_running = false;
+        self.focus_finished_flash = None;
+        self.sync_focus_remaining_total();
     }
 
     pub fn save_focus_timer_state(&self) {
@@ -3342,13 +3391,19 @@ impl AppState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let json = serde_json::json!({
+        let _ = std::fs::write(path, self.focus_timer_snapshot().to_string());
+    }
+
+    fn focus_timer_snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
             "duration_secs": self.focus_duration_secs,
             "remaining_secs": self.focus_remaining_secs.max(0.0),
             "break_count": self.focus_break_count,
             "break_duration_secs": self.focus_break_duration_secs,
-        });
-        let _ = std::fs::write(path, json.to_string());
+            "phase": self.focus_phase,
+            "phase_remaining_secs": self.focus_phase_remaining_secs,
+            "has_started": self.focus_has_started,
+        })
     }
 
     /// Advances the Focus Timer using wall-clock `Instant` without requiring a 100Hz timer.
@@ -4981,25 +5036,73 @@ mod tests {
 
     #[test]
     fn timer_snapshot_clamps_invalid_values_and_falls_back_safely() {
+        let parse = |raw: &str| {
+            let value = serde_json::from_str(raw).ok()?;
+            super::parse_timer_snapshot(&value)
+        };
         assert_eq!(
-            super::parse_timer_snapshot(r#"{"duration_secs":1500,"remaining_secs":842.5}"#),
+            parse(r#"{"duration_secs":1500,"remaining_secs":842.5}"#),
             Some((1500, 842.5, 0, 120))
         );
         assert_eq!(
-            super::parse_timer_snapshot(
+            parse(
                 r#"{"duration_secs":1800,"remaining_secs":1800.0,"break_count":2,"break_duration_secs":120}"#
             ),
             Some((1800, 1800.0, 2, 120))
         );
         assert_eq!(
-            super::parse_timer_snapshot(r#"{"duration_secs":99999,"remaining_secs":999999.0,"break_count":99,"break_duration_secs":9999}"#),
+            parse(r#"{"duration_secs":99999,"remaining_secs":999999.0,"break_count":99,"break_duration_secs":9999}"#),
             Some((25140, 25140.0, 6, 1800))
         );
         assert_eq!(
-            super::parse_timer_snapshot(r#"{"duration_secs":10,"remaining_secs":-5.0,"break_duration_secs":5}"#),
+            parse(r#"{"duration_secs":10,"remaining_secs":-5.0,"break_duration_secs":5}"#),
             Some((60, 0.0, 0, 60))
         );
-        assert_eq!(super::parse_timer_snapshot("{bad json"), None);
+        assert_eq!(parse("{bad json"), None);
+    }
+
+    #[test]
+    fn focus_timer_restores_a_paused_break_and_legacy_focus_progress() {
+        let mut state = super::AppState::new(Default::default());
+        state.focus_duration_secs = 1800;
+        state.focus_break_count = 2;
+        state.toggle_focus_timer();
+        state.advance_focus_phase(Instant::now(), false);
+        state.focus_phase_remaining_secs = 75.0;
+
+        let mut restored = super::AppState::new(Default::default());
+        restored.restore_focus_timer_snapshot(&state.focus_timer_snapshot().to_string());
+        assert_eq!(restored.focus_phase, super::FocusPhase::Break { index: 0 });
+        assert_eq!(restored.focus_remaining_secs, 1200.0);
+        assert_eq!(restored.focus_display_remaining_secs(), 75.0);
+        assert!(!restored.focus_running);
+        restored.toggle_focus_timer();
+        restored.focus_last_tick = Instant::now() - Duration::from_secs(1);
+        restored.step_focus_timer();
+        assert!((restored.focus_display_remaining_secs() - 74.0).abs() < 0.1);
+
+        restored.restore_focus_timer_snapshot(
+            r#"{"duration_secs":1800,"remaining_secs":1100,"break_count":2}"#,
+        );
+        assert_eq!(restored.focus_phase, super::FocusPhase::Focus { segment: 1 });
+        assert_eq!(restored.focus_remaining_secs, 1100.0);
+        assert_eq!(restored.focus_display_remaining_secs(), 500.0);
+    }
+
+    #[test]
+    fn canceling_a_seek_drag_restores_the_playback_position() {
+        let mut state = super::AppState::new(Default::default());
+        state.live.media.duration_secs = 120.0;
+        state.media_pos_anchor = 10.0;
+        state.active_drag = Some(super::ActiveDrag::MediaSeek);
+        state.media_seek_preview_ratio = Some(0.5);
+        state.media_seek_has_dragged = true;
+
+        assert_eq!(state.current_playback_pos(), 60.0);
+        assert!(state.cancel_active_drag());
+        assert_eq!(state.current_playback_pos(), 10.0);
+        assert!(!state.media_seek_has_dragged);
+        assert!(state.pending_seek.is_none());
     }
 
     #[test]
@@ -5015,9 +5118,9 @@ mod tests {
         );
 
         let mut st = super::AppState::new(Default::default());
-        st.set_focus_duration_secs(30 * 60);
-        st.set_focus_break_count(2);
-        st.set_focus_break_mins(2);
+        st.focus_duration_secs = 30 * 60;
+        st.focus_break_count = 2;
+        st.focus_break_duration_secs = 2 * 60;
         assert_eq!(st.focus_total_session_secs(), 34 * 60);
 
         st.toggle_focus_timer();
@@ -5116,10 +5219,8 @@ mod tests {
     }
 }
 
-fn parse_timer_snapshot(raw: &str) -> Option<(u32, f32, u32, u32)> {
-    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let duration = v.get("duration_secs")?.as_u64()? as u32;
-    let duration = duration.clamp(60, 6 * 3600 + 59 * 60);
+fn parse_timer_snapshot(v: &serde_json::Value) -> Option<(u32, f32, u32, u32)> {
+    let duration = v.get("duration_secs")?.as_u64()?.clamp(60, 6 * 3600 + 59 * 60) as u32;
     let remaining = v.get("remaining_secs")?.as_f64()? as f32;
     if !remaining.is_finite() {
         return None;

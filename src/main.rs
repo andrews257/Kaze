@@ -37,7 +37,7 @@ use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
 use crate::sys::today::WeatherSource;
 use crate::sys::worker::{
     PickerFeedback, PickerFeedbackStatus, SecretString, SystemCommand, SystemWorker,
-    WM_SYSTEM_UPDATE,
+    WM_CLIP_COPY_RESULT, WM_SYSTEM_UPDATE,
 };
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -472,6 +472,21 @@ unsafe extern "system" fn wnd_proc(
                             rt.state.dirty = true;
                         }
                     }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CLIP_COPY_RESULT => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    if lparam.0 != 0 {
+                        rt.state.clip_copied_flash = Some((wparam.0 as u64, Instant::now()));
+                    } else {
+                        rt.state.clip_copied_flash = None;
+                        rt.state.show_toast("Could not copy this item.".to_string(), true);
+                    }
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
                 }
             });
             LRESULT(0)
@@ -1098,8 +1113,9 @@ unsafe extern "system" fn wnd_proc(
                         let lost_self = msg == WM_CANCELMODE || lparam.0 != rt.hwnd.0 as isize;
                         if lost_self {
                             rt.shelf_drag_pending = None;
-                            if rt.state.active_drag.take().is_some() {
+                            if rt.state.cancel_active_drag() {
                                 rt.state.dirty = true;
+                                ensure_anim_timer(rt);
                             }
                         }
                     }
@@ -2401,7 +2417,7 @@ unsafe fn collapse_panel(rt: &mut Runtime) {
     rt.state.wifi_password.clear();
     rt.state.wifi_password_active = false;
     rt.state.hex_error = false;
-    let had_drag = rt.state.active_drag.take().is_some();
+    let had_drag = rt.state.cancel_active_drag();
     let had_shelf_drag = rt.shelf_drag_pending.take().is_some();
     if had_drag || had_shelf_drag {
         let _ = ReleaseCapture();
@@ -3450,9 +3466,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::CopyClip(id) => {
             rt.state.clip_search_active = false;
             set_no_activate(rt.hwnd, true);
-            rt.state.clip_copied_flash = Some((id, Instant::now()));
+            rt.state.clip_copied_flash = None;
+            if rt.worker.tx.send(SystemCommand::CopyClip(id)).is_err() {
+                rt.state.show_toast("Could not copy this item.".to_string(), true);
+            }
             rt.state.dirty = true;
-            let _ = rt.worker.tx.send(SystemCommand::CopyClip(id));
             ensure_anim_timer(rt);
         }
         HitAction::TogglePinClip(id) => {
