@@ -15,7 +15,9 @@ Collapsed, it is a tiny clock, battery, now-playing or focus-countdown pill, wit
 
 <br>
 
-[![Download Kaze](https://img.shields.io/badge/Download%20for%20Windows-Latest%20Release-5CE0A8?style=for-the-badge&logo=windows&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest)
+[![Download Kaze](https://img.shields.io/badge/Download%20for%20Windows-v0.3.3-5CE0A8?style=for-the-badge&logo=windows&logoColor=black)](https://github.com/andrews257/Kaze/releases/download/v0.3.3/Kaze-Setup-v0.3.3.exe)
+
+[Release notes](https://github.com/andrews257/Kaze/releases/latest)
 
 </div>
 
@@ -97,7 +99,7 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 
 ## Install
 
-1. Download `Kaze-Setup-v<version>.exe` from the [latest release](https://github.com/andrews257/Kaze/releases/latest).
+1. [Download the Windows installer](https://github.com/andrews257/Kaze/releases/download/v0.3.3/Kaze-Setup-v0.3.3.exe) (v0.3.3), or view the [latest release](https://github.com/andrews257/Kaze/releases/latest).
 2. Run it. Kaze installs to `%LOCALAPPDATA%\Programs\Kaze` and does not need administrator rights.
 3. Optionally tick the options to create a desktop shortcut and to launch Kaze when Windows starts.
 
