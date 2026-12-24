@@ -6,7 +6,7 @@
 
 **A native Windows notch and control hub that lives at the top edge of your screen.**
 
-Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a glass control center with synced lyrics, weather, live stats, clipboard history, an app launcher, a drag-and-drop shelf, and more.
+Collapsed, it is a tiny clock, battery, now-playing or focus-countdown pill, with quick feedback for brightness and volume adjustments. Expanded, it is a native control center with synced lyrics, weather, live stats, clipboard history, an app launcher, a drag-and-drop shelf, and more.
 
 [![Release](https://img.shields.io/github/v/release/andrews257/Kaze?include_prereleases&label=release)](https://github.com/andrews257/Kaze/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4)
@@ -19,7 +19,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 </div>
 
-> **v0.3.2 is out.** Bug reports and feedback are very welcome.
+> **v0.3.3** brings keyboard and trackpad brightness/volume shortcuts, compact Focus Timer pages, smoother Lyrics transitions, and improved developer replies. Every bug report and suggestion is welcome, even the smallest one.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -35,6 +35,7 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 - [Install](#install)
 - [Features](#features)
 - [Using Kaze](#using-kaze)
+  - [Adjustment shortcuts](#adjustment-shortcuts)
 - [Settings and customization](#settings-and-customization)
 - [Privacy and network use](#privacy-and-network-use)
 - [Performance and architecture](#performance-and-architecture)
@@ -47,11 +48,11 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 ## Highlights
 
 - **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
-- **Tiny.** The release executable is small and the installer is about 2.6 MB. Only a handful of crates (`serde`, `serde_json`, `semver`, `windows`, `windows-core`) are used.
-- **Light on memory.** RAM use stayed under 80 MB in testing on the author's laptop.
+- **Tiny.** The v0.3.3 release executable is about 1.7 MB and the installer is about 2.8 MB. The main dependencies are `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
+- **Light on memory.** Lazy thumbnail loading, shared image data, bounded caches, and releasing expanded-panel graphics resources when returning to the compact notch help reduce memory use.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
-- **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or pure OLED Black.
-- **Minimal anonymous version count.** No usage tracking, crash reporting, or personal data. Kaze sends one anonymous install/update ping with only the version number. See [Privacy](#privacy-and-network-use) for every network call Kaze makes.
+- **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or OLED Black (a pure-black shell with subdued controls).
+- **Minimal anonymous version count.** No usage tracking or crash reporting. Kaze sends a one-time anonymous install/update ping with version information. See [Privacy](#privacy-and-network-use) for network requests, including optional feedback.
 
 ---
 
@@ -79,12 +80,12 @@ Collapsed, it is a tiny clock, battery and now-playing pill. Expanded, it is a g
 
 ## Two looks
 
-Switch between them any time in **Settings → Appearance**. In both, the accent color follows the album art while music is playing.
+Switch between them any time in **Settings → Appearance**. In both, the accent color follows available album art while a media session is active, including when paused. Otherwise, Kaze uses the wallpaper accent if enabled or your selected color.
 
 <table>
   <tr>
     <td align="center"><img src="docs/screenshots/controls-glass.png" alt="Controls tab in Liquid Glass mode" width="480"><br><sub><b>Liquid Glass</b> (default): Acrylic blur and layered dark glass</sub></td>
-    <td align="center"><img src="docs/screenshots/controls-oled.png" alt="Controls tab in OLED Black mode" width="480"><br><sub><b>OLED Black</b>: pure black, no blur or borders</sub></td>
+    <td align="center"><img src="docs/screenshots/controls-oled.png" alt="Controls tab in OLED Black mode" width="480"><br><sub><b>OLED Black</b>: pure-black shell, no Acrylic blur, with subdued controls</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/lyrics-glass.png" alt="Lyrics tab in Liquid Glass mode" width="480"><br><sub>Lyrics in Liquid Glass</sub></td>
@@ -96,7 +97,7 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 
 ## Install
 
-1. Download `Kaze-Setup-<version>.exe` from the [latest release](https://github.com/andrews257/Kaze/releases).
+1. Download `Kaze-Setup-v<version>.exe` from the [latest release](https://github.com/andrews257/Kaze/releases/latest).
 2. Run it. Kaze installs to `%LOCALAPPDATA%\Programs\Kaze` and does not need administrator rights.
 3. Optionally tick the options to create a desktop shortcut and to launch Kaze when Windows starts.
 
@@ -106,7 +107,7 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 
 ### Updating
 
-Kaze checks GitHub Releases for stable versions on startup and every 12 hours (toggleable in **Settings → Updates**). Manual checks also include pre-releases. When an update is available, a badge appears on the Kaze logo in the expanded header and on **Updates** in Settings. The next time you expand the notch (waiting until you collapse if it is already open), Kaze shows a compact update card with **Install** and **Install later** buttons. Clicking **Install later** dismisses the badge until the next restart; clicking **Install** downloads and verifies the installer before closing Kaze to apply it. Nothing is installed without your click.
+Kaze checks GitHub Releases for stable versions on startup and every 12 hours (toggleable in **Settings → Updates**). Manual checks also include pre-releases. When an update is available, a badge appears on the Kaze logo in the expanded header and on **Updates** in Settings. The next time you expand the notch (waiting until you collapse if it is already open), Kaze shows a compact update card with **Install** and **Install later** buttons. Clicking **Install later** dismisses the badge until the next restart; clicking **Install** downloads and verifies the installer before closing Kaze to apply it. Nothing is installed without your click. The first time existing users expand the notch after updating to v0.3.3, a one-time welcome card explains the new shortcuts and offers direct access to Feedback.
 
 ---
 
@@ -114,17 +115,19 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 
 ### Compact notch
 
-- **Idle pill:** the time and, on devices with a battery, the percentage, a charging bolt and a mini battery bar. A small accent dot appears while a Focus timer is running or the Shelf holds items.
+- **Idle pill** shows the time and, on devices with a battery, the percentage, charging bolt and mini battery bar. A small status dot indicates Shelf items or an unread developer reply.
 - **Battery banners:** the pill briefly expands when you plug in, unplug, reach 100%, or hit 20%, 15%, 10% and 5%.
-- **Now Playing pill:** album art, track title (or the current lyric line), previous / play-pause / next buttons and a 5-bar reactive equalizer. Works with anything that reports to Windows media controls.
+- **Now Playing pill** shows album art, track title (or the current lyric line), previous / play-pause / next buttons, and a 5-bar reactive equalizer. Works with apps that expose a Windows media session. The compact Lyrics button switches between the track title and synced lyrics when available.
+- **Focus page** shows the running focus or break countdown. When a focus timer and media session are both active, scroll on the compact notch to switch between the two pages using the page indicator.
+- **Adjustment feedback** briefly shows the brightness or volume level when you use the keyboard or trackpad shortcuts, even when the notch would otherwise be hidden.
 - Grows slightly on hover.
 
 ### Tabs
 
 | Tab | What it does |
 |---|---|
-| **Controls** | Wi-Fi, Bluetooth and Audio pickers, Stay Awake, volume and brightness sliders, Night Light, Dark Mode, and a Now Playing card. |
-| **Lyrics** | Synced lyrics with a reactive audio visualizer. Appears when lyrics mode is on. |
+| **Controls** | Wi-Fi, Bluetooth and Audio pickers, Stay Awake with a screen-on option, volume and brightness sliders, Night Light, Dark Mode, and a Now Playing card. |
+| **Lyrics** | Synced lyrics with a reactive audio visualizer. Available whenever a media session is active, independently of compact lyrics mode. |
 | **Today** | Clock and date, weather, week strip, focus timer and quick to-dos. |
 | **Stats** | Live CPU, GPU and RAM gauges, top apps, and an on-demand speed test. |
 | **Clipboard** | Searchable clipboard history for text, links and images. Opt-in. |
@@ -135,27 +138,31 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 
 ### Controls
 
-- **Wi-Fi picker:** scan networks, see signal and security, connect to saved networks, and join Open, Enhanced Open, WPA, WPA2 and WPA3 Personal networks with a password. Enterprise and WEP networks hand off to Windows Settings.
+- **Wi-Fi picker** scans networks, shows signal and security, connects to saved networks, and lets you join Open, Enhanced Open, WPA, WPA2 and WPA3 Personal networks, entering a password when needed. Enterprise and WEP networks hand off to Windows Settings.
 - **Bluetooth picker:** see connected, paired and nearby devices, then pair, connect or disconnect.
-- **Audio picker:** output and mic volume, mute, and switching the default input and output devices.
-- **Brightness:** laptop panels and external monitors via WMI, LCD IOCTL or DDC/CI, with a `D1`/`D2` display selector on multi-monitor setups. Shows `N/A` where the hardware doesn't support it.
+- **Audio picker** has separate, independently scrollable output and microphone columns, animated active-device highlights, horizontal level sliders, mute controls, and default-device switching. The microphone column includes a live input meter when available.
+- **Brightness** supports laptop panels and compatible external monitors via WMI, LCD IOCTL or DDC/CI, with a D1 / D2 display selector when multiple supported monitors are connected. Shows `N/A` where the hardware does not support control.
+- **Keyboard and touchpad shortcuts** adjust brightness and volume from anywhere, with on-screen level feedback. See [Adjustment shortcuts](#adjustment-shortcuts).
+- **Stay Awake** prevents system sleep while enabled and Kaze is running. Switch **Screen: Auto** to **Screen: On** to also prevent the display from sleeping.
+- **Unavailable controls** for Wi-Fi or Bluetooth are muted and non-interactive when Windows cannot provide their state.
+- **Now Playing** includes larger artwork, track information, an animated seek bar with elapsed and total time, and transport controls. The speaker and sun icons reflect their current volume and brightness levels.
 - **Night Light and Dark Mode** toggles.
 - **Fluid glass styling** with spring-driven liquid slider fills and OLED-aware glass treatments across controls, progress bars, selection pills, and gauges.
 
 ### Lyrics
 
-- Synced `.lrc` lyrics fetched from [LRCLIB](https://lrclib.net) for whatever is playing.
+- Synced `.lrc` lyrics fetched from [LRCLIB](https://lrclib.net) for supported tracks in the active media session. The expanded Lyrics tab continues scrolling even when compact lyrics mode is off. If lyric lookups are disabled, it offers an in-tab control to enable them.
 - **Two layouts:** *Stacked* (centered lyrics plus a compact player bar) and *Split* (album art and controls on the left, lyrics on the right).
-- **Two backdrop styles:** *Aura* (soft drifting color pools) and *Silk* (continuous domain-warped fluid waves with wide Gaussian blur), rendered as a dithered `f32` mesh to prevent 8-bit banding. Switch in **Settings → Appearance**.
-- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT, driving the equalizer, reactive wavy progress bars, and the pulsing color backdrop derived from the album art.
-- **Interactive playback:** seek with the progress bar (with drag preview), click any synced lyric line to jump to it, or scroll lyrics manually with a smooth return to the active line.
+- **Two backdrop styles** include *Aura* (soft drifting color pools, default) and *Silk* (continuous domain-warped fluid waves with wide Gaussian blur), rendered as dithered floating-point color meshes to reduce 8-bit banding. Switch in **Settings → Appearance**. Silk prepares its mesh on a background thread and softly fades in as Lyrics expands.
+- A real-time audio visualizer using WASAPI loopback capture and a built-in FFT drives the equalizer, reactive wavy progress bars, and album-art color backdrop. Liquid drift stays calmer between beats and speeds up with bass pulses.
+- **Interactive playback** supports animated progress, click or drag seeking with a preview, clicking synced lyric lines to seek, and manual lyric scrolling with a smooth return to the active line. Seeking depends on support from the media session.
 - **Per-track timing nudge** in 0.5 s steps (up to ±10 s), remembered for each track.
-- Skipping tracks while in lyrics mode keeps the notch visible for 12 seconds while the next lyrics load.
+- Skipping tracks while in compact lyrics mode keeps the notch visible for up to 12 seconds while the next lyrics load. The expanded Lyrics tab remains available while media is active and returns to the last non-Lyrics tab when appropriate.
 
 ### Today
 
 - Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind, with city search autocomplete, a reload sync animation, a last-updated timestamp, and an Open-Meteo attribution toggle. Refreshes every 30 minutes.
-- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, animated transitions for controls, presets and countdowns, break-mode colors across Liquid Glass and OLED Black, and an optional completion sound.
+- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, animated controls and countdowns, break alerts, an optional completion sound, and a compact countdown page. The saved focus or break phase and remaining time are restored in a paused state when Kaze restarts.
 - To-dos saved locally.
 
 ### Stats
@@ -168,7 +175,7 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 
 - **Off by default.** The first time you open the tab, Kaze asks before capturing anything.
 - Captures text, links and images. Keeps up to 100 unpinned items. Pinned items are never trimmed.
-- Search, filter by type, click to copy back, pin, delete, and clear unpinned items.
+- Search, filter by type, click to copy back with confirmed copy feedback, pin, delete, and clear unpinned items. Saved image thumbnails are decoded lazily when the tab is open, and cached image data is shared to reduce memory use. At most 24 saved-image thumbnails are restored per session; older images can still be copied from history.
 
 ### Apps
 
@@ -178,12 +185,12 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 ### Shelf
 
 - Drag files or folders onto Kaze and it jumps to the Shelf tab (or onto the **Wallpaper** tab to add images to the wheel).
-- Multi-select items and drag them back out into Explorer, browsers or any other app. **Drag All** moves everything at once.
+- Multi-select items and drag them back out into Explorer, browsers or any other app. **Drag All** drags all items together.
 - Stores **paths only**. Files are never copied.
 
 ### Wallpaper
 
-- Spring-animated 3D wallpaper wheel with looping navigation.
+- Spring-animated 3D wallpaper wheel with looping navigation and metadata that follows the card's 3D tilt.
 - Scans up to 60 images from your chosen folder, your current wallpaper's folder, `Pictures\Wallpapers`, `Pictures` and the Windows wallpaper folder.
 - Pick a custom folder, import multiple images, drag-and-drop images to add them, remove items non-destructively from the list, and apply with one click.
 
@@ -191,6 +198,13 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 
 - Lock, Sleep, Restart and Shut down, each behind an inline confirmation.
 - Shows a live battery or AC power summary.
+
+### Feedback
+
+- Submit bug reports, suggestions, and feature requests in **Settings → Feedback** (up to 2,000 UTF-16 units per message). Feedback delivery is configured in standard builds.
+- Developer replies appear in a notification card at the top of Feedback. Each reply's full text automatically fits its card, with scrolling for long or multiline messages.
+- A red status dot and a brief notch notification let you know about new replies. **Got it** acknowledges the oldest unread reply and reveals the next unread one, if any.
+- Report history also displays full replies, including Unicode text. Save reports to keep them beyond the 15-day local retention period, subject to the 30-report history limit.
 
 ---
 
@@ -216,12 +230,23 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 | Mode | Behavior |
 |---|---|
 | **Smart** *(default)* | Visible on the desktop and over windowed apps. Hides for fullscreen apps and games, presentations, and maximized windows. |
-| **Always visible** | Stays on top of everything, including fullscreen apps. |
+| **Always visible** | Requests visibility over fullscreen and maximized apps. |
 | **Auto-hide** | Hidden until you move the cursor to the top-center of the screen. |
 
-Kaze never auto-hides while expanded, while a battery banner is showing, or while lyrics mode is active.
+Kaze remains visible while expanded, while a battery, focus, developer-message or brightness/volume adjustment notification is showing, or while compact lyrics mode is displaying synced lyrics or holding for the next track during a track change. It can still hide briefly while moving between monitors.
 
-> **Global hotkey:** press `Ctrl+Shift+Space` (default) from anywhere to expand or collapse Kaze. Change it to `Ctrl+Shift+K`, `Ctrl+Shift+U`, or `Off` in **Settings → Behavior**.
+> **Global toggle hotkey** — press `Ctrl+Shift+Space` (default) from anywhere to expand or collapse Kaze. Change it to `Ctrl+Shift+K`, `Ctrl+Shift+U`, or `Off` in **Settings → Behavior**. Use `Ctrl+Alt+M` to cycle to the next connected monitor.
+
+### Adjustment shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Alt+↑` / `Ctrl+Alt+↓` | Increase / decrease output volume |
+| `Ctrl+Alt+→` / `Ctrl+Alt+←` | Increase / decrease brightness |
+| Hold `Ctrl+Alt` and swipe up / down with one finger at the **left trackpad edge** | Increase / decrease brightness |
+| Hold `Ctrl+Alt` and swipe up / down with one finger at the **right trackpad edge** | Increase / decrease volume |
+
+Keyboard adjustments change levels in five-percentage-point steps. In **Settings → Behavior**, change the keyboard modifier to `Ctrl+Alt+Shift` or turn keyboard shortcuts off. Trackpad edge gestures always use `Ctrl+Alt` and can be enabled or disabled independently. Gestures require a compatible Windows Precision Touchpad or HID touchpad. If a shortcut is already registered by another program or a device is unavailable, Kaze shows the corresponding status.
 
 ---
 
@@ -230,9 +255,9 @@ Kaze never auto-hides while expanded, while a battery banner is showing, or whil
 Open Settings from the gear icon or the tray menu.
 
 - **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, the **Lyrics backdrop** toggle (*Aura* or *Silk*), and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
-- **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, Windows startup toggle, lyric lookups toggle, focus timer completion sound toggle, global toggle hotkey, and multi-monitor placement (*Follow cursor & active monitor*, *Primary*, or pinned to a specific display).
+- **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, Windows startup toggle, lyric lookups toggle, focus timer completion sound toggle, global toggle hotkey, brightness/volume keyboard shortcuts and trackpad edge gestures, and multi-monitor placement (*Follow cursor & active monitor*, *Primary*, or pinned to a specific display).
 - **Privacy** contains the weather master toggle, IP-based location (off by default), city search with autocomplete, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
-- **Feedback** lets you send bug reports, feedback, or feature requests and view replies (only when feedback delivery is configured in the build and you explicitly submit a report).
+- **Feedback** lets you explicitly send reports, read developer replies, acknowledge unread messages, and save reports in your history. See [Feedback](#feedback) above.
 - **Updates** shows the installed version, lets you toggle automatic update checks, check manually, install a release, or postpone it.
 
 | Preset | Color |
@@ -245,13 +270,13 @@ Open Settings from the gear icon or the tray menu.
 | Violet Dusk | `#A685F7` |
 | Silver | `#D8DEE9` |
 
-While media is playing, the accent follows the album art.
+When available, album art supplies the accent for both playing and paused media. When no media artwork is available, Kaze uses the wallpaper accent if enabled, otherwise the configured color.
 
 **Advanced:** the width of the auto-hide trigger zone (`hover_trigger_width`, default 340) can only be changed by editing `config.json`.
 
 ### Where your data lives
 
-Everything is stored locally in `%APPDATA%\Kaze\`:
+Kaze's local data is stored in `%APPDATA%\Kaze\`:
 
 | File | Contents |
 |---|---|
@@ -259,29 +284,31 @@ Everything is stored locally in `%APPDATA%\Kaze\`:
 | `today.json` | To-dos, temperature unit, cached weather and location |
 | `clipboard\` | Clipboard history and saved images |
 | `shelf.json` | Paths of items on the Shelf |
-| `timer.json` | Focus timer duration and remaining time |
+| `timer.json` | Focus timer settings, saved phase and remaining time |
+| `feedback.json` | Recent report IDs, read tokens, report snippets, replies, saved and read status |
 | `lyric_offsets.json` | Per-track lyric timing nudges (max 500) |
 | `wallpaper_folder.txt` | Your custom wallpaper folder |
 
-Update installers are staged temporarily in `%TEMP%`, along with an updater log.
+Update installers are staged temporarily in `%TEMP%`, along with an updater log. Older `%APPDATA%\Athena` profiles are migrated when the Kaze data folder is absent.
 
 ---
 
 ## Privacy and network use
 
-Kaze has **no usage analytics, tracking, or crash reporting**. It sends only a single anonymous version ping on fresh install or update to count installs per version. All network traffic is HTTPS and happens only for the reasons below.
+Kaze has **no usage analytics, tracking, or crash reporting**. It sends a single anonymous version ping on fresh install or update to count installs per version. Web API requests use HTTPS. The optional speed test also makes TCP latency probes.
 
 | Service | When | What is sent |
 |---|---|---|
-| **GitHub Releases** (`api.github.com`, `github.com`) | On startup, every 12 hours, and when you check manually. Downloads the installer only when you click Install. | A standard request for the release list. |
-| **[LRCLIB](https://lrclib.net)** | Whenever media is playing, to fetch synced lyrics. | Track title, artist, album (if known) and duration. |
+| **GitHub Releases** (`api.github.com`, `github.com`) | On startup and every 12 hours if automatic checks are enabled, and when you check manually. Downloads the installer only when you click Install. | A standard request for the release list. |
+| **[LRCLIB](https://lrclib.net)** | When a media session is active and lyric lookups are enabled, to fetch synced lyrics. | Track title, artist, album (if known) and duration. |
 | **[Open-Meteo](https://open-meteo.com)** (forecast and geocoding) | Only if weather is enabled and a location is set. | Coordinates, or your manual city name. |
 | **[ipwho.is](https://ipwho.is)** | Only if you turn on **Auto IP Location** (off by default). | Your IP address, as with any web request. |
-| **Cloudflare** (`speed.cloudflare.com`, plus ping to `1.1.1.1` and `8.8.8.8`) | Only when you click **Run Test**. | Test traffic. |
+| **Cloudflare speed test** (`speed.cloudflare.com`) | Only when you click **Run Test**. | HTTPS test download/upload traffic, and TCP latency probes to `1.1.1.1:443` and `8.8.8.8:443`. |
 | **Install / version counter** (Cloudflare Worker `/ping`) | Once on fresh install, and once when you update to a new version (never on regular launches). | Only `{ "event": "install", "version": "<ver>" }` or `{ "event": "update", "from": "<prev>", "to": "<ver>" }`. No IP addresses, usernames, device IDs, or timestamps are stored. |
-| **Feedback relay** *(optional, build-time configured)* | Only when you explicitly click **Send** in **Settings → Feedback**. | Report type, your message, and app version. |
+| **Feedback relay** *(build-time configured)* | Only when you explicitly click **Send report** in **Settings → Feedback**. | Report type, your message, and app version, forwarded to the Kaze team's Discord channel. |
+| **Developer replies** (feedback relay) | For users with submitted reports, on startup, when opening Settings or Feedback, and about every 20 minutes while Kaze is running. | Report IDs and private read tokens, used to retrieve replies for those reports. |
 
-Everything else stays on your machine: settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, the audio visualizer, lyric offsets, and Wi-Fi and Bluetooth control (handled through Windows APIs). Wi-Fi passwords you type are held only briefly in memory and wiped afterwards. Feedback reports are only sent when you explicitly submit them.
+Settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, audio visualizer processing, and lyric offsets stay on your machine. Wi-Fi and Bluetooth control uses Windows APIs. Network passwords entered in Kaze are handled locally for connection and cleared from the input afterwards. Report messages are sent only when explicitly submitted. Local report history keeps up to 30 entries, prioritizing saved reports. Unsaved reports expire after 15 days, and the feedback service keeps reply records for up to 60 days.
 
 ---
 
@@ -289,9 +316,9 @@ Everything else stays on your machine: settings, clipboard history (off by defau
 
 - **Stack:** Rust (2021 edition) with Win32, Direct2D, DirectWrite, DWM/Acrylic, WIC, WASAPI, WinRT (media sessions, radios, Bluetooth), the WLAN API, PDH, OLE drag and drop, and WinINet.
 - **Release profile:** size-optimized, LTO, single codegen unit, stripped, `panic = "abort"`, static CRT.
-- **Single executable** with the icon and version info embedded. No sidecar DLLs or asset folders.
-- **Memory:** stayed under 80 MB in testing on the author's laptop. Your numbers will vary with what you use.
-- **Idle-friendly:** the UI thread sleeps when nothing is animating. Stats polling, icon extraction, wallpaper thumbnails and audio capture run only while the relevant tab or playback is active.
+- **Single executable** with its embedded icon and static CRT. No sidecar DLLs or asset folders.
+- **Memory:** clipboard images and wallpaper previews use shared or bounded caches; saved clipboard thumbnails load only when needed, and expanded-panel graphics caches are released when the notch settles back to compact. Memory use varies with your media, tabs, and stored content.
+- **Idle-friendly:** the UI thread can sleep when nothing is animating. Stats polling, icon extraction, wallpaper thumbnails, clipboard previews, and audio visualization are gated by relevant visibility or playback. Silk mesh generation runs off the UI thread, with Direct2D resource updates on the UI thread.
 
 ---
 
@@ -309,7 +336,7 @@ Everything else stays on your machine: settings, clipboard history (off by defau
 cargo build --release --locked
 ```
 
-The output is `target\release\kaze.exe`.
+The output is `target\release\kaze.exe`. Run the automated tests with `cargo test --release --locked`.
 
 **Build the installer**
 
@@ -326,7 +353,11 @@ The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`
 - Windows only, and x64 only.
 - Executables are **unsigned**, so expect a SmartScreen warning. The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
-- Brightness control depends on your display hardware.
+- Brightness control depends on display hardware and driver support. Some external monitors require DDC/CI to be enabled.
+- Trackpad edge gestures require a compatible touchpad that exposes usable raw HID touch contacts. Other devices can use the keyboard shortcuts. Global hotkeys may be unavailable if another application already registered them.
+- Visibility over exclusive fullscreen applications and some Windows visual effects depend on the Windows version and display configuration.
+- Media seeking and synced lyrics depend on Windows media-session capabilities and tracks available in LRCLIB.
+- Developer replies require an internet connection and the configured feedback service; replies can only be retrieved while their server records remain available.
 - Wi-Fi networks using enterprise (802.1X), WEP or unknown security can't be joined inside Kaze.
 - Pre-releases are included only when you check for updates manually.
 
