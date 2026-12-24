@@ -1728,6 +1728,12 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
             rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Wallpaper,
             Ordering::Relaxed,
         );
+    rt.worker
+        .clipboard_active
+        .store(
+            rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Clipboard,
+            Ordering::Relaxed,
+        );
     sync_caret_timer(rt);
 }
 

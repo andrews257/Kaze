@@ -213,6 +213,7 @@ pub struct GlassRenderer {
     lyrics_mesh_f32: RefCell<Vec<f32>>,
     cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
     lyric_layouts: RefCell<std::collections::VecDeque<LyricLayout>>,
+    idle_caches_trimmed: bool,
     last_measured_lyric: String,
     last_measured_lyric_w: f32,
     utf16_scratch: RefCell<Vec<u16>>,
@@ -559,10 +560,11 @@ impl GlassRenderer {
                 cached_lin3_brushes: RefCell::new(HashMap::with_capacity(32)),
                 cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
                 lyrics_mesh_bmp: RefCell::new(None),
-                lyrics_mesh_buf: RefCell::new(Vec::with_capacity(192 * 112 * 4)),
-                lyrics_mesh_f32: RefCell::new(Vec::with_capacity(192 * 112 * 4 * 2)),
+                lyrics_mesh_buf: RefCell::new(Vec::new()),
+                lyrics_mesh_f32: RefCell::new(Vec::new()),
                 cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
                 lyric_layouts: RefCell::default(),
+                idle_caches_trimmed: true,
                 last_measured_lyric: String::new(),
                 last_measured_lyric_w: 136.0,
                 utf16_scratch: RefCell::new(Vec::with_capacity(128)),
@@ -573,6 +575,22 @@ impl GlassRenderer {
     #[cfg(any(test, feature = "motion-preview"))]
     pub fn backdrop_window(&self) -> HWND {
         self.backdrop.hwnd
+    }
+
+    /// Releases expanded-panel GPU and CPU scratch caches once the shell settles back to compact.
+    fn trim_idle_caches(&mut self) {
+        self.lyrics_mesh_bmp.borrow_mut().take();
+        *self.lyrics_mesh_buf.borrow_mut() = Vec::new();
+        *self.lyrics_mesh_f32.borrow_mut() = Vec::new();
+        {
+            let mut m = self.cached_clip_bmps.borrow_mut();
+            m.clear();
+            m.shrink_to_fit();
+        }
+        self.cached_lin2_brushes.borrow_mut().clear();
+        self.cached_lin3_brushes.borrow_mut().clear();
+        self.cached_rad2_brushes.borrow_mut().clear();
+        self.cached_rr_geoms.borrow_mut().clear();
     }
 
     pub fn hide_backdrop(&mut self) {
@@ -842,6 +860,12 @@ impl GlassRenderer {
         if self.art_opacity >= 1.0 || !media.active {
             self.previous_art = None;
             self.previous_palette = None;
+        }
+        if state.expanded || state.expand_progress > 0.005 {
+            self.idle_caches_trimmed = false;
+        } else if !self.idle_caches_trimmed {
+            self.trim_idle_caches();
+            self.idle_caches_trimmed = true;
         }
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
@@ -2632,7 +2656,7 @@ impl GlassRenderer {
             }
             return Ok(brush.clone());
         }
-        if cache.len() >= 192 {
+        if cache.len() >= 96 {
             cache.clear();
         }
         unsafe {
@@ -2769,7 +2793,7 @@ impl GlassRenderer {
         thumb: &DecodedThumb,
     ) -> Option<(ID2D1Bitmap, ID2D1BitmapBrush)> {
         let mut map = self.cached_clip_bmps.borrow_mut();
-        if map.len() > 160 {
+        if map.len() > 96 {
             map.clear();
         }
         if let Some((existing_bmp, existing_brush)) = map.get(&key) {
@@ -3156,7 +3180,7 @@ impl GlassRenderer {
             }
             return Ok(brush.clone());
         }
-        if cache.len() >= 256 {
+        if cache.len() >= 128 {
             cache.clear();
         }
         unsafe {
@@ -3220,7 +3244,7 @@ impl GlassRenderer {
             }
             return Ok(brush.clone());
         }
-        if cache.len() >= 128 {
+        if cache.len() >= 64 {
             cache.clear();
         }
         unsafe {
@@ -3268,7 +3292,7 @@ impl GlassRenderer {
         if let Some(geom) = cache.get(&key) {
             return Ok(geom.clone());
         }
-        if cache.len() >= 64 {
+        if cache.len() >= 48 {
             cache.clear();
         }
         let rr = D2D1_ROUNDED_RECT {

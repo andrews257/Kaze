@@ -2,6 +2,7 @@ use crate::sys::media::DecodedThumb;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -28,7 +29,7 @@ pub struct WallpaperItem {
     pub path: String,
     pub is_active: bool,
     pub thumb_tried: bool,
-    pub thumb: Option<DecodedThumb>,
+    pub thumb: Option<Arc<DecodedThumb>>,
     pub orig_w: u32,
     pub orig_h: u32,
 }
@@ -96,7 +97,7 @@ impl WallpaperCatalog {
 
         // Preserve stable IDs and already-decoded thumbnails by path so Direct2D
         // bitmaps keyed by `WP_BITMAP_TAG | id` never serve stale previews across scans.
-        let mut prev_cache: HashMap<String, (u64, Option<DecodedThumb>, bool, u32, u32)> =
+        let mut prev_cache: HashMap<String, (u64, Option<Arc<DecodedThumb>>, bool, u32, u32)> =
             HashMap::new();
         for item in self.items.drain(..) {
             prev_cache.insert(
@@ -159,7 +160,7 @@ impl WallpaperCatalog {
             }
             item.thumb_tried = true;
             if let Some((thumb, ow, oh)) = decode_wallpaper_thumb(&item.path, 384) {
-                item.thumb = Some(thumb);
+                item.thumb = Some(Arc::new(thumb));
                 item.orig_w = ow;
                 item.orig_h = oh;
             }

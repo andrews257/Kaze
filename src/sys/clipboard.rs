@@ -2,6 +2,7 @@ use crate::sys::media::DecodedThumb;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -72,7 +73,9 @@ pub struct ClipboardEntry {
     #[serde(default)]
     pub hash: u64,
     #[serde(skip)]
-    pub thumb: Option<DecodedThumb>,
+    pub thumb: Option<Arc<DecodedThumb>>,
+    #[serde(skip)]
+    pub thumb_tried: bool,
 }
 
 pub struct ClipboardStore {
@@ -96,8 +99,8 @@ impl ClipboardStore {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
 
-        // Populate hashes, sanitize persisted image paths, & load small thumbnails for recent image entries
-        let mut loaded_thumbs = 0usize;
+        // Populate hashes & sanitize persisted image paths. Thumbnails are decoded
+        // lazily when the Clipboard tab is opened so startup stays light.
         for entry in &mut entries {
             if entry.hash == 0 && !entry.text.is_empty() {
                 entry.hash = fnv1a_hash(entry.text.as_bytes());
@@ -106,12 +109,7 @@ impl ClipboardStore {
                 let valid_path = dir
                     .as_deref()
                     .and_then(|d| safe_clipboard_image_path(d, fname));
-                if let Some(path) = valid_path {
-                    if entry.kind == ClipboardKind::Image && loaded_thumbs < 24 && path.exists() {
-                        entry.thumb = decode_png_thumb(&path, 180);
-                        loaded_thumbs += 1;
-                    }
-                } else {
+                if valid_path.is_none() {
                     entry.image_file = None;
                 }
             }
@@ -131,6 +129,65 @@ impl ClipboardStore {
 
     pub fn snapshot_entries(&self) -> Vec<ClipboardEntry> {
         self.entries.clone()
+    }
+
+    pub fn has_pending_thumbs(&self) -> bool {
+        let mut loaded = 0usize;
+        for e in &self.entries {
+            if e.kind != ClipboardKind::Image || e.image_file.is_none() {
+                continue;
+            }
+            if e.thumb.is_some() {
+                loaded += 1;
+                if loaded >= 24 {
+                    return false;
+                }
+            } else if !e.thumb_tried {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lazily decodes up to `batch` recent clipboard image thumbnails (capped at 24 total).
+    pub fn extract_next_batch(&mut self, batch: usize) -> bool {
+        let Some(dir) = self.dir.as_deref() else {
+            return false;
+        };
+        let mut loaded = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == ClipboardKind::Image && e.thumb.is_some())
+            .count();
+        if loaded >= 24 {
+            return false;
+        }
+        let mut done = 0usize;
+        let mut any = false;
+        for entry in &mut self.entries {
+            if loaded >= 24 || done >= batch {
+                break;
+            }
+            if entry.kind != ClipboardKind::Image || entry.thumb.is_some() || entry.thumb_tried {
+                continue;
+            }
+            let Some(ref fname) = entry.image_file else {
+                entry.thumb_tried = true;
+                continue;
+            };
+            entry.thumb_tried = true;
+            if let Some(path) = safe_clipboard_image_path(dir, fname) {
+                if path.exists() {
+                    if let Some(t) = decode_png_thumb(&path, 180) {
+                        entry.thumb = Some(Arc::new(t));
+                        loaded += 1;
+                    }
+                }
+            }
+            any = true;
+            done += 1;
+        }
+        any
     }
 
     pub fn sync_sequence(&mut self) {
@@ -248,6 +305,7 @@ impl ClipboardStore {
             image_h: 0,
             hash,
             thumb: None,
+            thumb_tried: true,
         }
     }
 
@@ -271,7 +329,8 @@ impl ClipboardStore {
             image_w: w,
             image_h: h,
             hash,
-            thumb: Some(thumb),
+            thumb: Some(Arc::new(thumb)),
+            thumb_tried: true,
         })
     }
 

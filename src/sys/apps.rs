@@ -2,6 +2,7 @@ use crate::sys::media::DecodedThumb;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -19,7 +20,7 @@ pub struct AppItem {
     pub name_lower: String,
     pub path: String,
     pub icon_tried: bool,
-    pub icon: Option<DecodedThumb>,
+    pub icon: Option<Arc<DecodedThumb>>,
 }
 
 pub struct AppsCatalog {
@@ -69,7 +70,7 @@ impl AppsCatalog {
 
         // Preserve stable IDs and already-extracted icons by path when rescanning
         // so cached Direct2D icon bitmaps keyed by `APP_BITMAP_TAG | id` never go stale.
-        let mut prev_entries: std::collections::HashMap<String, (u64, Option<DecodedThumb>, bool)> =
+        let mut prev_entries: std::collections::HashMap<String, (u64, Option<Arc<DecodedThumb>>, bool)> =
             std::collections::HashMap::new();
         for item in self.items.drain(..) {
             prev_entries.insert(item.path, (item.id, item.icon, item.icon_tried));
@@ -107,7 +108,7 @@ impl AppsCatalog {
                 continue;
             }
             item.icon_tried = true;
-            item.icon = extract_shell_icon(&item.path, 48);
+            item.icon = extract_shell_icon(&item.path, 48).map(Arc::new);
             any = true;
             done += 1;
             if done >= batch {

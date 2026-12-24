@@ -271,6 +271,7 @@ pub struct SystemWorker {
     pub stats_active: Arc<AtomicBool>,
     pub apps_active: Arc<AtomicBool>,
     pub wallpaper_active: Arc<AtomicBool>,
+    pub clipboard_active: Arc<AtomicBool>,
 }
 
 impl SystemWorker {
@@ -287,6 +288,7 @@ impl SystemWorker {
         let stats_active = Arc::new(AtomicBool::new(false));
         let apps_active = Arc::new(AtomicBool::new(false));
         let wallpaper_active = Arc::new(AtomicBool::new(false));
+        let clipboard_active = Arc::new(AtomicBool::new(false));
 
         let snap_clone = Arc::clone(&snapshot);
         let visible_clone = Arc::clone(&window_visible);
@@ -294,6 +296,7 @@ impl SystemWorker {
         let stats_clone = Arc::clone(&stats_active);
         let apps_clone = Arc::clone(&apps_active);
         let wp_clone = Arc::clone(&wallpaper_active);
+        let clip_clone = Arc::clone(&clipboard_active);
         let cmd_tx_for_thread = tx.clone();
         let hwnd_raw = hwnd.0 as isize;
 
@@ -411,6 +414,7 @@ impl SystemWorker {
                 let is_stats_open = stats_clone.load(Ordering::Relaxed);
                 let is_apps_open = apps_clone.load(Ordering::Relaxed);
                 let is_wp_open = wp_clone.load(Ordering::Relaxed);
+                let is_clip_open = clip_clone.load(Ordering::Relaxed);
                 let speed_running = speed_test.is_running();
                 let timeout = if is_ui_open || (is_visible && last_playing) || speed_running {
                     Duration::from_millis(120)
@@ -643,6 +647,18 @@ impl SystemWorker {
                     false
                 };
 
+                let clip_thumbs_updated = if is_clip_open && clip_store.has_pending_thumbs() {
+                    let extracted = clip_store.extract_next_batch(6);
+                    if extracted {
+                        if let Ok(mut guard) = snap_clone.lock() {
+                            guard.clipboard = Arc::new(clip_store.snapshot_entries());
+                        }
+                    }
+                    extracted
+                } else {
+                    false
+                };
+
                 let wp_thumbs_updated = if is_wp_open && wp_catalog.has_pending_thumbs() {
                     let extracted = wp_catalog.extract_next_batch(4);
                     if extracted {
@@ -867,6 +883,7 @@ impl SystemWorker {
                     || weather_updated
                     || lyrics_updated
                     || apps_icons_updated
+                    || clip_thumbs_updated
                     || wp_thumbs_updated
                     || wp_accent_updated
                     || speed_running
@@ -942,6 +959,7 @@ impl SystemWorker {
             stats_active,
             apps_active,
             wallpaper_active,
+            clipboard_active,
         }
     }
 
@@ -1676,7 +1694,7 @@ impl SystemWorker {
                         .items
                         .iter()
                         .find(|w| w.id == id)
-                        .and_then(|w| w.thumb.as_ref())
+                        .and_then(|w| w.thumb.as_deref())
                         .and_then(extract_average_accent)
                         .or_else(|| {
                             selected_path

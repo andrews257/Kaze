@@ -50,7 +50,7 @@ pub struct ShelfItem {
     pub path: String,
     pub is_dir: bool,
     pub size_bytes: u64,
-    pub icon: Option<DecodedThumb>,
+    pub icon: Option<Arc<DecodedThumb>>,
 }
 
 pub struct ShelfStore {
@@ -115,7 +115,7 @@ impl ShelfStore {
                 .and_then(|s| s.to_str())
                 .unwrap_or("File")
                 .to_string();
-            let icon = extract_shell_icon(&trimmed, 48);
+            let icon = extract_shell_icon(&trimmed, 48).map(Arc::new);
 
             let id = self.next_id;
             self.next_id += 1;
