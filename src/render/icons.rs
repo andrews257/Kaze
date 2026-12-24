@@ -289,49 +289,79 @@ pub fn draw_speaker(
     muted: bool,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
+    draw_speaker_inner(renderer, cx, cy, muted, None, color)
+}
+
+/// Speaker icon whose sound waves react to a normalized volume level (0.0..=1.0):
+/// 0% or muted shows X, then 1 → 2 → 3 concentric waves ease in around 0%, 33%, and 67%.
+pub fn draw_speaker_level(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    muted: bool,
+    level: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    draw_speaker_inner(renderer, cx, cy, muted, Some(level.clamp(0.0, 1.0)), color)
+}
+
+fn draw_speaker_inner(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    muted: bool,
+    level: Option<f32>,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    let shift = if level.is_some() { -0.8f32 } else { 0.0f32 };
+    let is_muted = muted || matches!(level, Some(v) if v <= 0.004);
+    let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
     unsafe {
         let brush = renderer.solid_brush(color)?;
         let geom = renderer.d2d_factory.CreatePathGeometry()?;
         let sink = geom.Open()?;
         sink.BeginFigure(
             D2D_POINT_2F {
-                x: cx - 5.5,
+                x: cx + shift - 5.5,
                 y: cy - 2.4,
             },
             D2D1_FIGURE_BEGIN_FILLED,
         );
         sink.AddLine(D2D_POINT_2F {
-            x: cx - 2.5,
+            x: cx + shift - 2.5,
             y: cy - 2.4,
         });
         sink.AddLine(D2D_POINT_2F {
-            x: cx + 1.0,
+            x: cx + shift + 1.0,
             y: cy - 5.5,
         });
         sink.AddLine(D2D_POINT_2F {
-            x: cx + 1.0,
+            x: cx + shift + 1.0,
             y: cy + 5.5,
         });
         sink.AddLine(D2D_POINT_2F {
-            x: cx - 2.5,
+            x: cx + shift - 2.5,
             y: cy + 2.4,
         });
         sink.AddLine(D2D_POINT_2F {
-            x: cx - 5.5,
+            x: cx + shift - 5.5,
             y: cy + 2.4,
         });
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         renderer.rt.FillGeometry(&geom, &brush, None);
 
-        if muted {
+        if is_muted {
             renderer.rt.DrawLine(
                 D2D_POINT_2F {
-                    x: cx + 3.0,
+                    x: cx + shift + 3.0,
                     y: cy - 3.0,
                 },
                 D2D_POINT_2F {
-                    x: cx + 7.5,
+                    x: cx + shift + 7.5,
                     y: cy + 3.0,
                 },
                 &brush,
@@ -340,17 +370,64 @@ pub fn draw_speaker(
             );
             renderer.rt.DrawLine(
                 D2D_POINT_2F {
-                    x: cx + 7.5,
+                    x: cx + shift + 7.5,
                     y: cy - 3.0,
                 },
                 D2D_POINT_2F {
-                    x: cx + 3.0,
+                    x: cx + shift + 3.0,
                     y: cy + 3.0,
                 },
                 &brush,
                 1.5,
                 Some(&renderer.round_stroke),
             );
+        } else if let Some(lvl) = level {
+            // Three concentric waves centered behind the cone front edge.
+            let origin_x = cx + shift + 0.4;
+            let half_angle = 0.88f32; // ~50°
+            let (sin_a, cos_a) = half_angle.sin_cos();
+            let waves: [(f32, f32, f32); 3] = [
+                (2.9, 0.004, 0.10), // 1st wave: low volume (>0%)
+                (5.1, 0.30, 0.42),  // 2nd wave: medium volume (~33%)
+                (7.3, 0.62, 0.74),  // 3rd wave: high volume (~67%)
+            ];
+            for (target_r, e0, e1) in waves {
+                let w = smoothstep(e0, e1, lvl);
+                if w <= 0.005 {
+                    continue;
+                }
+                let r = target_r - 0.55 * (1.0 - w);
+                let mut wc = color;
+                wc.a *= w;
+                let wbrush = renderer.solid_brush(wc)?;
+                let arc = renderer.d2d_factory.CreatePathGeometry()?;
+                let s = arc.Open()?;
+                s.BeginFigure(
+                    D2D_POINT_2F {
+                        x: origin_x + r * cos_a,
+                        y: cy - r * sin_a,
+                    },
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                s.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F {
+                        x: origin_x + r * cos_a,
+                        y: cy + r * sin_a,
+                    },
+                    size: D2D_SIZE_F {
+                        width: r,
+                        height: r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                s.Close()?;
+                renderer
+                    .rt
+                    .DrawGeometry(&arc, &wbrush, 1.35, Some(&renderer.round_stroke));
+            }
         } else {
             for r in [3.5f32, 6.2] {
                 let arc = renderer.d2d_factory.CreatePathGeometry()?;
@@ -408,6 +485,52 @@ pub fn draw_sun(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F)
                 D2D_POINT_2F {
                     x: cx + c * 7.1,
                     y: cy + s * 7.1,
+                },
+                &brush,
+                1.35,
+                Some(&renderer.round_stroke),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Sun icon whose ray length and gentle rotation track a normalized brightness level (0.0..=1.0).
+pub fn draw_sun_level(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    level: f32,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    let lvl = level.clamp(0.0, 1.0);
+    let core_r = 3.1 + 0.4 * lvl;
+    let inner_r = 4.9 + 0.2 * lvl;
+    let outer_r = 5.5 + 2.6 * lvl;
+    let rot = lvl * std::f32::consts::FRAC_PI_4;
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: core_r,
+                radiusY: core_r,
+            },
+            &brush,
+            1.4,
+            None,
+        );
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4 + rot;
+            let (s, c) = a.sin_cos();
+            renderer.rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + c * inner_r,
+                    y: cy + s * inner_r,
+                },
+                D2D_POINT_2F {
+                    x: cx + c * outer_r,
+                    y: cy + s * outer_r,
                 },
                 &brush,
                 1.35,

@@ -485,7 +485,14 @@ fn draw_connectivity_pod(
         match node.icon {
             TileIcon::Wifi => icons::draw_wifi(renderer, icx, icy, icon_color)?,
             TileIcon::Bluetooth => icons::draw_bluetooth(renderer, icx, icy, icon_color)?,
-            TileIcon::Audio(muted) => icons::draw_speaker(renderer, icx, icy, muted, icon_color)?,
+            TileIcon::Audio(muted) => icons::draw_speaker_level(
+                renderer,
+                icx,
+                icy,
+                muted,
+                state.volume_anim.clamp(0.0, 1.0),
+                icon_color,
+            )?,
             TileIcon::KeepAwake => icons::draw_bolt(renderer, icx, icy, icon_color)?,
             _ => {}
         }
@@ -691,8 +698,10 @@ fn draw_vertical_ios_slider(
     let icx = pill.x + pill.w * 0.5;
     let icy = pill.y + pill.h - 24.0;
     match icon_kind {
-        SliderIconKind::Sun => icons::draw_sun(renderer, icx, icy, icon_color)?,
-        SliderIconKind::Speaker(muted) => icons::draw_speaker(renderer, icx, icy, muted, icon_color)?,
+        SliderIconKind::Sun => icons::draw_sun_level(renderer, icx, icy, clamped, icon_color)?,
+        SliderIconKind::Speaker(muted) => {
+            icons::draw_speaker_level(renderer, icx, icy, muted, clamped, icon_color)?
+        }
         SliderIconKind::Mic(muted) => icons::draw_mic(renderer, icx, icy, muted, icon_color)?,
     }
 
