@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut, NonNull};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,11 @@ pub const WM_VERSION_PING_DONE: u32 = WM_APP + 15;
 pub const SEND_COOLDOWN_SECS: u64 = 60;
 pub const REPORT_RETENTION_SECS: u64 = 15 * 24 * 60 * 60;
 const MAX_SAVED_REPORTS: usize = 30;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+// The worker accepts 20 reports per request and replies up to 2,000 UTF-16
+// units each. JSON escapes can use six bytes per unit, so 64 KiB can truncate
+// a valid batch of longer replies.
+const MAX_REPLY_QUERY_ITEMS: usize = 20;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_SNIPPET_CHARS: usize = 72;
 
 const HOST: Option<&str> = option_env!("KAZE_FEEDBACK_HOST");
@@ -49,6 +54,19 @@ pub struct SentReport {
     pub seen: bool,
     #[serde(default)]
     pub saved: bool,
+}
+
+impl SentReport {
+    /// Identify the displayed reply even if a concurrent fetch or report
+    /// submission changes the history ordering before the user acknowledges it.
+    pub fn reply_key(&self) -> Option<u64> {
+        let reply = self.reply.as_ref()?;
+        let mut hasher = DefaultHasher::new();
+        self.id.hash(&mut hasher);
+        self.replied_unix.hash(&mut hasher);
+        reply.hash(&mut hasher);
+        Some(hasher.finish())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,17 +153,31 @@ impl FeedbackStore {
         !self.reports.is_empty()
     }
 
+    pub fn unread_reply_index(&self) -> Option<usize> {
+        self.reports.iter().enumerate()
+            .filter(|(_, report)| report.reply.is_some() && !report.seen)
+            .min_by_key(|(_, report)| (
+                report.replied_unix.filter(|&time| time > 0).unwrap_or(report.sent_unix),
+                report.sent_unix,
+            ))
+            .map(|(index, _)| index)
+    }
+
+    #[cfg(any(test, feature = "motion-preview"))]
     pub fn unread_reply_report(&self) -> Option<&SentReport> {
-        self.reports
-            .iter()
-            .find(|r| r.reply.is_some() && !r.seen)
+        self.unread_reply_index().map(|index| &self.reports[index])
     }
 
     pub fn apply_replies(&mut self, replies: &[ReportReply]) -> bool {
         let mut changed = false;
         for incoming in replies {
             if let Some(report) = self.reports.iter_mut().find(|r| r.id == incoming.id) {
-                if report.reply.as_deref() != Some(incoming.message.as_str()) {
+                if report.replied_unix.is_some_and(|time| time > incoming.replied_at) {
+                    continue;
+                }
+                if report.reply.as_deref() != Some(incoming.message.as_str())
+                    || report.replied_unix != Some(incoming.replied_at)
+                {
                     report.reply = Some(incoming.message.clone());
                     report.replied_unix = Some(incoming.replied_at);
                     report.seen = false;
@@ -156,15 +188,14 @@ impl FeedbackStore {
         changed
     }
 
-    pub fn mark_all_seen(&mut self) -> bool {
-        let mut changed = false;
-        for report in &mut self.reports {
-            if report.reply.is_some() && !report.seen {
-                report.seen = true;
-                changed = true;
-            }
-        }
-        changed
+    pub fn mark_reply_seen(&mut self, key: u64) -> bool {
+        let Some(report) = self.reports.iter_mut().find(|report| {
+            !report.seen && report.reply_key() == Some(key)
+        }) else {
+            return false;
+        };
+        report.seen = true;
+        true
     }
 
     pub fn has_unread_reply(&self) -> bool {
@@ -314,16 +345,22 @@ pub fn fetch_replies(
     std::thread::Builder::new()
         .name("kaze-feedback-replies".into())
         .spawn(move || {
-            let reports: Vec<Value> = pairs
-                .into_iter()
-                .map(|(id, token)| json!({ "id": id, "token": token }))
-                .collect();
-            let payload = json!({ "reports": reports });
-            let replies = HOST
-                .and_then(|host| post_json(host, w!("/replies"), payload.to_string().as_bytes()))
-                .filter(|resp| resp.status == 200)
-                .map(|resp| parse_replies_response(&resp.body))
-                .unwrap_or_default();
+            let mut replies = Vec::new();
+            for batch in pairs.chunks(MAX_REPLY_QUERY_ITEMS) {
+                let reports: Vec<Value> = batch.iter()
+                    .map(|(id, token)| json!({ "id": id, "token": token }))
+                    .collect();
+                let payload = json!({ "reports": reports });
+                let Some(response) = HOST.and_then(|host| {
+                    post_json(host, w!("/replies"), payload.to_string().as_bytes())
+                }) else {
+                    break;
+                };
+                if response.status != 200 {
+                    break;
+                }
+                replies.extend(parse_replies_response(&response.body));
+            }
             if replies.is_empty() {
                 return;
             }
@@ -568,10 +605,10 @@ fn post_json(host: &str, path: PCWSTR, payload: &[u8]) -> Option<HttpResponse> {
                 break;
             }
             let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
-            if remaining == 0 {
-                break;
+            if read as usize > remaining {
+                return None;
             }
-            body.extend_from_slice(&chunk[..read as usize].iter().take(remaining).copied().collect::<Vec<_>>());
+            body.extend_from_slice(&chunk[..read as usize]);
         }
 
         Some(HttpResponse {
@@ -642,8 +679,55 @@ mod tests {
         );
         assert_eq!(store.reports[0].reply.as_deref(), Some("Fixed in v0.3.1!"));
 
-        assert!(store.mark_all_seen());
+        assert!(store.mark_reply_seen(store.reports[0].reply_key().unwrap()));
         assert!(!store.has_unread_reply());
+    }
+
+    #[test]
+    fn unread_replies_are_acknowledged_in_reply_timestamp_order() {
+        let mut store = FeedbackStore::default();
+        for i in 1..=3 {
+            store.record_sent(format!("0000-{i:04}"), "a".repeat(64), FeedbackKind::Bug,
+                "Example report", i);
+        }
+        // Report order and reply order deliberately differ.
+        store.apply_replies(&[
+            ReportReply { id: "0000-0003".into(), message: "Last".into(), replied_at: 300 },
+            ReportReply { id: "0000-0002".into(), message: "First".into(), replied_at: 100 },
+            ReportReply { id: "0000-0001".into(), message: "Second".into(), replied_at: 200 },
+        ]);
+        for expected in ["First", "Second", "Last"] {
+            let report = store.unread_reply_report().unwrap();
+            assert_eq!(report.reply.as_deref(), Some(expected));
+            assert!(store.mark_reply_seen(report.reply_key().unwrap()));
+        }
+        assert!(!store.has_unread_reply());
+    }
+
+    #[test]
+    fn stale_acknowledgement_cannot_dismiss_a_newer_reply() {
+        let mut store = FeedbackStore::default();
+        store.record_sent("0000-0001".into(), "a".repeat(64), FeedbackKind::Bug, "Example", 1);
+        let original = ReportReply { id: "0000-0001".into(), message: "Thanks".into(), replied_at: 100 };
+        store.apply_replies(&[original.clone()]);
+        let old_key = store.unread_reply_report().unwrap().reply_key().unwrap();
+        let updated = ReportReply { replied_at: 200, ..original.clone() };
+        assert!(store.apply_replies(&[updated]));
+        assert!(!store.apply_replies(&[original]));
+        assert!(!store.mark_reply_seen(old_key));
+        assert!(store.has_unread_reply());
+    }
+
+    #[test]
+    fn maximum_reply_batch_fits_response_limit() {
+        let message = "\u{0001}".repeat(2000);
+        let replies: Vec<Value> = (0..MAX_REPLY_QUERY_ITEMS).map(|i| {
+            json!({"id": format!("0000-{i:04}"), "message": message, "repliedAt": i})
+        }).collect();
+        let body = serde_json::to_vec(&json!({"replies": replies})).unwrap();
+        assert!(body.len() > 64 * 1024);
+        assert!(body.len() < MAX_RESPONSE_BYTES);
+        assert_eq!(parse_replies_response(&body).len(), MAX_REPLY_QUERY_ITEMS);
     }
 
     #[test]

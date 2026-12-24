@@ -50,7 +50,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_TRIMMING_GRANULARITY_NONE,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
@@ -163,6 +164,19 @@ struct LyricLayout {
     height: f32,
     layout: IDWriteTextLayout,
     spans: Vec<(u32, u32)>,
+}
+
+#[derive(Clone)]
+pub(super) struct FeedbackTextLayout {
+    layout: IDWriteTextLayout,
+    pub height: f32,
+}
+
+struct CachedFeedbackTextLayout {
+    text: String,
+    format: IDWriteTextFormat,
+    width: f32,
+    measured: FeedbackTextLayout,
 }
 
 const SILK_WIDTH: usize = 192;
@@ -288,6 +302,7 @@ pub struct GlassRenderer {
     silk_track: String,
     cached_rr_geoms: RefCell<HashMap<[u32; 5], ID2D1RoundedRectangleGeometry>>,
     lyric_layouts: RefCell<std::collections::VecDeque<LyricLayout>>,
+    feedback_layouts: RefCell<std::collections::VecDeque<CachedFeedbackTextLayout>>,
     idle_caches_trimmed: bool,
     last_measured_lyric: String,
     last_measured_lyric_w: f32,
@@ -643,6 +658,7 @@ impl GlassRenderer {
                 silk_track: String::new(),
                 cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
                 lyric_layouts: RefCell::default(),
+                feedback_layouts: RefCell::default(),
                 idle_caches_trimmed: true,
                 last_measured_lyric: String::new(),
                 last_measured_lyric_w: 136.0,
@@ -660,6 +676,7 @@ impl GlassRenderer {
     fn trim_idle_caches(&mut self) {
         self.lyrics_mesh_bmp.borrow_mut().take();
         *self.lyrics_mesh_buf.borrow_mut() = Vec::new();
+        self.feedback_layouts.borrow_mut().clear();
         self.reset_silk();
         {
             let mut m = self.cached_clip_bmps.borrow_mut();
@@ -723,6 +740,7 @@ impl GlassRenderer {
         self.reset_silk();
         // Lyric layouts hold drawing-effect references to the previous love_rose_brush.
         self.lyric_layouts.borrow_mut().clear();
+        self.feedback_layouts.borrow_mut().clear();
         self.last_measured_lyric.clear();
         self.last_measured_lyric_w = 136.0;
 
@@ -4212,6 +4230,79 @@ impl GlassRenderer {
                 self.rt.DrawLine(top, bottom, &brush, 1.0, None);
             }
             self.pop_clip();
+        }
+        Ok(())
+    }
+
+    /// Measure a complete feedback message and keep the exact DirectWrite
+    /// layout for drawing. Emergency breaks keep even unbroken URLs readable.
+    pub(super) fn feedback_text_layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        width: f32,
+    ) -> Result<FeedbackTextLayout> {
+        let width = width.max(4.0);
+        let mut cache = self.feedback_layouts.borrow_mut();
+        if let Some(index) = cache.iter().position(|entry|
+            entry.text == text && entry.format == *format && entry.width == width
+        ) {
+            let entry = cache.remove(index).unwrap();
+            let measured = entry.measured.clone();
+            cache.push_back(entry);
+            return Ok(measured);
+        }
+
+        let mut wide = self.utf16_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        unsafe {
+            // Allow one line per UTF-16 unit, including explicit newlines.
+            let max_height = ((wide.len() + 1) as f32 * format.GetFontSize() * 4.0).max(40.0);
+            let layout = self.dwrite_factory.CreateTextLayout(&wide, format, width, max_height)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            layout.SetTrimming(&DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                delimiter: 0,
+                delimiterCount: 0,
+            }, None::<&windows::Win32::Graphics::DirectWrite::IDWriteInlineObject>)?;
+
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let height = metrics.height.ceil().max(format.GetFontSize().ceil()) + 1.0;
+            layout.SetMaxHeight(height)?;
+            let measured = FeedbackTextLayout { layout, height };
+            // At most 30 stored reports, plus the active reply and its footer.
+            if cache.len() >= 64 {
+                cache.pop_front();
+            }
+            cache.push_back(CachedFeedbackTextLayout {
+                text: text.to_owned(),
+                format: format.clone(),
+                width,
+                measured: measured.clone(),
+            });
+            Ok(measured)
+        }
+    }
+
+    pub(super) fn draw_feedback_layout(
+        &self,
+        layout: &FeedbackTextLayout,
+        x: f32,
+        y: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let brush = self.solid_brush(color)?;
+        unsafe {
+            self.rt.DrawTextLayout(
+                D2D_POINT_2F { x, y },
+                &layout.layout,
+                &brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
         }
         Ok(())
     }

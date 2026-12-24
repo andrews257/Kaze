@@ -114,6 +114,22 @@ pub(super) fn run() {
         let mut monitor = primary_monitor_rect();
         monitor.top += (70.0 * scale) as i32;
         let mut renderer = GlassRenderer::new(hwnd, 360, 48).unwrap();
+        if std::env::var_os("KAZE_PREVIEW_FEEDBACK_REPLY").is_some() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            preview_feedback_replies(hwnd, &mut renderer, monitor, scale);
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+            OleUninitialize();
+            return;
+        }
+        if std::env::var_os("KAZE_PREVIEW_RELEASE_NOTICE").is_some() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            preview_release_notice(hwnd, &mut renderer, monitor, scale);
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+            OleUninitialize();
+            return;
+        }
         let mut state = sample_player();
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let mut msg = MSG::default();
@@ -284,5 +300,195 @@ pub(super) fn run() {
         drop(renderer);
         let _ = DestroyWindow(hwnd);
         OleUninitialize();
+    }
+}
+
+
+/// Exercise the actual notice renderer and its transition back to the normal shell.
+unsafe fn preview_release_notice(hwnd: HWND, renderer: &mut GlassRenderer, monitor: RECT, scale: f32) {
+    use crate::config::AppearanceMode;
+    use crate::state::{PanelView, RELEASE_NOTICE_VERSION};
+
+    for (mode, feedback) in [(AppearanceMode::LiquidGlass, false), (AppearanceMode::OledBlack, true)] {
+        let mut state = AppState::new(AppConfig {
+            appearance_mode: mode,
+            visibility_mode: VisibilityMode::AlwaysVisible,
+            ..Default::default()
+        });
+        state.initialize_release_notice(true, RELEASE_NOTICE_VERSION);
+        assert!(!state.expanded);
+        let (w, h) = state.target_size();
+        state.spring_w.set(w);
+        state.spring_h.set(h);
+        state.anim_w = w;
+        state.anim_h = h;
+        renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+        assert!(matches!(state.panel_view(), PanelView::Tab(_)));
+
+        state.begin_expansion(false);
+        for _ in 0..60 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            state.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            state.step_animations();
+            renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+            let _ = DwmFlush();
+        }
+        assert!(matches!(state.panel_view(), PanelView::ReleaseNotice));
+        assert_eq!(state.expand_progress, 1.0);
+        assert!(state.hit_regions.iter().any(|r| r.action == HitAction::DismissReleaseNotice));
+        assert!(state.hit_regions.iter().any(|r| r.action == HitAction::ReleaseNoticeFeedback));
+        assert!(!state.hit_regions.iter().any(|r| matches!(r.action, HitAction::SelectTab(_))));
+        println!("Release notice rendered in {:?}", mode);
+        if std::env::var_os("KAZE_INSPECT").is_some() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+        state.dismiss_release_notice(feedback);
+        for _ in 0..60 {
+            state.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            state.step_animations();
+            renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+            let _ = DwmFlush();
+        }
+        if feedback {
+            assert!(matches!(state.panel_view(), PanelView::Settings(SettingsSection::Feedback)));
+        } else {
+            assert!(matches!(state.panel_view(), PanelView::Tab(TabId::Controls)));
+        }
+        assert!(!state.hit_regions.iter().any(|r| r.action == HitAction::DismissReleaseNotice));
+    }
+}
+
+
+/// Native regression preview for adaptive reply cards, long replies and the
+/// oldest-unread acknowledgement sequence. Uses only synthetic reports.
+unsafe fn preview_feedback_replies(hwnd: HWND, renderer: &mut GlassRenderer, monitor: RECT, scale: f32) {
+    use crate::config::AppearanceMode;
+    use crate::state::FeedbackKind;
+    use crate::sys::feedback::ReportReply;
+
+    let moderate = [
+        "Thanks for reporting the issue! We found that the developer reply was being clipped by a fixed-height field.",
+        "The next build measures the full message, expands the card to fit, and lets you scroll through longer replies. Your saved report history will keep the full reply as well.",
+        "If anything still feels wrong, even a small detail is useful. Thank you for taking the time to help improve Kaze!",
+    ].join("\n\n");
+    let very_long = format!(
+        "{}\n{}\n\nFinal line of the long reply.",
+        "A longer reply with multiple paragraphs and explicit line breaks.\n\n".repeat(19),
+        "https://example.com/".to_string() + &"long-unbroken-path".repeat(14),
+    );
+
+    let width = 510.0;
+    let short = renderer.feedback_text_layout("Thanks!", &renderer.font_body, width).unwrap();
+    let measured = renderer.feedback_text_layout(&moderate, &renderer.font_body, width).unwrap();
+    let long = renderer.feedback_text_layout(&very_long, &renderer.font_body, width).unwrap();
+    let narrower = renderer.feedback_text_layout(&moderate, &renderer.font_body, width / 2.0).unwrap();
+    let unbroken = renderer.feedback_text_layout(&"W".repeat(2000), &renderer.font_body, width).unwrap();
+    assert!(measured.height > 54.0 && measured.height > short.height);
+    assert!(long.height > measured.height && narrower.height > measured.height);
+    assert!(unbroken.height > short.height);
+
+    for mode in [AppearanceMode::LiquidGlass, AppearanceMode::OledBlack] {
+        let mut state = AppState::new(AppConfig {
+            appearance_mode: mode,
+            visibility_mode: VisibilityMode::AlwaysVisible,
+            ..Default::default()
+        });
+        for i in 1..=3 {
+            state.feedback_store.record_sent(
+                format!("0000-{i:04}"), "a".repeat(64), FeedbackKind::Bug,
+                "Example feedback about the developer reply layout.", i,
+            );
+        }
+        state.feedback_store.apply_replies(&[
+            ReportReply { id: "0000-0001".into(), message: "Thanks again!".into(), replied_at: 300 },
+            ReportReply { id: "0000-0002".into(), message: very_long.clone(), replied_at: 200 },
+            ReportReply { id: "0000-0003".into(), message: moderate.clone(), replied_at: 100 },
+        ]);
+        state.begin_expansion(true);
+        state.select_settings_section(SettingsSection::Feedback);
+        for _ in 0..60 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            state.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            state.step_animations();
+            renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+            let _ = DwmFlush();
+        }
+
+        let key = state.feedback_store.unread_reply_report().unwrap().reply_key().unwrap();
+        assert_eq!(state.feedback_store.unread_reply_report().unwrap().id, "0000-0003");
+        assert!(state.hit_regions.iter().any(|r| r.action == HitAction::DismissFeedbackReply(key)));
+        println!("Feedback reply rendered in {:?} unread", mode);
+        hold_feedback_preview();
+
+        assert!(state.feedback_store.mark_reply_seen(key));
+        renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+        let key = state.feedback_store.unread_reply_report().unwrap().reply_key().unwrap();
+        assert_eq!(state.feedback_store.unread_reply_report().unwrap().id, "0000-0002");
+        assert!(!state.hit_regions.iter().any(|r| r.action == HitAction::DismissFeedbackReply(key)));
+
+        // The full long card can be scrolled, including the last line and Got it.
+        let summary = renderer.feedback_text_layout(
+            "Your report: Example feedback about the developer reply layout.",
+            &renderer.font_small, width - 98.0,
+        ).unwrap();
+        let card_h = 42.0 + long.height + 12.0 + summary.height.max(26.0) + 14.0;
+        let page_h = state.panel_size().1 - crate::theme::metrics::NAV_BAR_HEIGHT - 22.0 - 48.0;
+        state.feedback_scroll_target = (card_h - page_h + 10.0).max(0.0);
+        state.feedback_scroll_anim = state.feedback_scroll_target;
+        renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+        let _ = DwmFlush();
+        assert!(state.hit_regions.iter().any(|r| r.action == HitAction::DismissFeedbackReply(key)));
+        assert!(state.feedback_store.mark_reply_seen(key));
+        state.feedback_scroll_target = 0.0;
+        state.feedback_scroll_anim = 0.0;
+        renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+
+        let key = state.feedback_store.unread_reply_report().unwrap().reply_key().unwrap();
+        assert_eq!(state.feedback_store.unread_reply_report().unwrap().id, "0000-0001");
+        assert!(state.hit_regions.iter().any(|r| r.action == HitAction::DismissFeedbackReply(key)));
+        assert!(state.feedback_store.mark_reply_seen(key));
+        assert!(!state.feedback_store.has_unread_reply());
+
+        state.feedback_scroll_target = 318.0;
+        state.feedback_scroll_anim = 318.0;
+        renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+        let _ = DwmFlush();
+        assert!(!state.hit_regions.iter().any(|r| matches!(r.action, HitAction::DismissFeedbackReply(_))));
+        assert!(state.feedback_max_scroll > page_h);
+        println!("Feedback reply rendered in {:?} history", mode);
+        hold_feedback_preview();
+
+        state.feedback_scroll_target = state.feedback_max_scroll;
+        state.feedback_scroll_anim = state.feedback_max_scroll;
+        renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+        assert!(state.hit_regions.iter().any(|r| r.action == HitAction::ToggleSaveFeedbackReport(2)));
+    }
+}
+
+fn hold_feedback_preview() {
+    if std::env::var_os("KAZE_INSPECT").is_some() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
     }
 }

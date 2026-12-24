@@ -1048,9 +1048,9 @@ pub fn draw_expanded_shell(
     // at their natural widths so the lyrics never rewrap during expansion.
     let t = crate::render::smooth(0.0, 1.0, state.spring_tab.value);
     let current = state.panel_view();
-    let leaving_prompt = matches!(state.previous_view, Some(PanelView::UpdatePrompt));
+    let leaving_prompt = state.previous_view.is_some_and(PanelView::is_prompt);
     let width = state.anim_w.min(body.w);
-    let dock_alpha = if state.update_prompt_active {
+    let dock_alpha = if state.prompt_active() {
         0.0
     } else if leaving_prompt {
         t * crate::render::smooth(580.0, 675.0, width)
@@ -1066,7 +1066,7 @@ pub fn draw_expanded_shell(
         }
     }
 
-    let content = if state.update_prompt_active {
+    let content = if state.prompt_active() {
         body
     } else {
         content_rect(body)
@@ -1078,7 +1078,7 @@ pub fn draw_expanded_shell(
             let start = state.hit_regions.len();
             let (w, h) = state.previous_size;
             let old_body = RectF::new(body.x + (body.w - w) * 0.5, body.y, w, h);
-            let old_content = if matches!(old, PanelView::UpdatePrompt) {
+            let old_content = if old.is_prompt() {
                 old_body.offset(0.0, -6.0 * t)
             } else {
                 content_rect(old_body).offset(-state.tab_dir * 10.0 * t, 0.0)
@@ -1096,7 +1096,7 @@ pub fn draw_expanded_shell(
         }
         let start = state.hit_regions.len();
         let offset = 1.0 - t;
-        let incoming = if state.update_prompt_active {
+        let incoming = if state.prompt_active() {
             content.offset(0.0, 6.0 * offset)
         } else if state.settings_open || leaving_prompt {
             content.offset(0.0, 8.0 * offset)
@@ -1149,6 +1149,91 @@ fn draw_adjustment_overlay(renderer: &GlassRenderer, state: &AppState, tokens: &
         renderer.draw_glass_card(pill, 17.0, top, bottom, rim, rgba(255, 255, 255, 0.08 * glass))?;
         draw_adjustment_meter(renderer, tokens, pill, feedback)
     })
+}
+
+fn draw_release_notice(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    let alpha = crate::render::smooth(0.12, 0.90, state.expand_progress);
+    if alpha <= 0.005 {
+        return Ok(());
+    }
+    let t = tokens.with_alpha(alpha);
+    let x = body.x + 22.0;
+    let y = body.y + 20.0;
+    let w = body.w - 44.0;
+    let badge = RectF::new(x, y, 30.0, 30.0);
+    renderer.draw_glass_card(
+        badge, 15.0, t.accent_soft_top, t.accent_soft_bottom,
+        t.accent_stroke, t.card_rim_bottom,
+    )?;
+    icons::draw_bolt(renderer, x + 15.0, y + 15.0, t.accent)?;
+
+    renderer.draw_text(
+        "What’s new in Kaze v0.3.3",
+        &renderer.font_title, RectF::new(x + 42.0, y - 1.0, w - 42.0, 24.0),
+        t.text_primary, TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        "Adjust brightness and volume from anywhere.",
+        &renderer.font_body, RectF::new(x + 42.0, y + 24.0, w - 42.0, 20.0),
+        t.text_secondary, TextAlign::LeftCenter,
+    )?;
+
+    let keyboard_y = y + 60.0;
+    renderer.draw_text(
+        "Keyboard  ·  Ctrl + Alt",
+        &renderer.font_label, RectF::new(x, keyboard_y, w, 20.0),
+        t.text_primary, TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text_wrapped(
+        "↑ / ↓  Volume     ·     ← / →  Brightness",
+        &renderer.font_body, RectF::new(x, keyboard_y + 22.0, w, 22.0),
+        t.text_secondary,
+    )?;
+
+    let trackpad_y = y + 111.0;
+    renderer.draw_text(
+        "Trackpad  ·  Hold Ctrl + Alt",
+        &renderer.font_label, RectF::new(x, trackpad_y, w, 20.0),
+        t.text_primary, TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text_wrapped(
+        "Swipe up or down with one finger at the left edge for brightness, or at the right edge for volume. Customize shortcuts in Settings › Behavior.",
+        &renderer.font_body, RectF::new(x, trackpad_y + 22.0, w, 38.0),
+        t.text_secondary,
+    )?;
+
+    let feedback_y = y + 175.0;
+    renderer.draw_text(
+        "Your feedback matters",
+        &renderer.font_label, RectF::new(x, feedback_y, w, 20.0),
+        t.text_primary, TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text_wrapped(
+        "Even the smallest bug report or suggestion helps make Kaze better. Please share your feedback with me in Settings › Feedback.",
+        &renderer.font_body, RectF::new(x, feedback_y + 22.0, w, 42.0),
+        t.text_secondary,
+    )?;
+
+    let button_h = 34.0;
+    let button_y = body.y + body.h - 20.0 - button_h;
+    let feedback = RectF::new(x + w - 128.0, button_y, 128.0, button_h);
+    let dismiss = RectF::new(feedback.x - 110.0, button_y, 100.0, button_h);
+    for (rect, action, label, primary) in [
+        (dismiss, HitAction::DismissReleaseNotice, "Got it", false),
+        (feedback, HitAction::ReleaseNoticeFeedback, "Send feedback", true),
+    ] {
+        renderer.draw_interactive_card(state, rect, 8.0, primary, action, &t)?;
+        renderer.draw_text(label, &renderer.font_label, rect, t.text_primary, TextAlign::Center)?;
+        if alpha >= 0.6 {
+            state.hit_regions.push(HitRegion { rect, action });
+        }
+    }
+    Ok(())
 }
 
 fn draw_update_prompt(
@@ -1493,6 +1578,7 @@ fn draw_view(
         PanelView::UpdatePrompt => {
             return draw_update_prompt(renderer, state, tokens, content);
         }
+        PanelView::ReleaseNotice => return draw_release_notice(renderer, state, tokens, content),
         PanelView::Settings(section) => {
             return settings::draw_settings_view(renderer, state, tokens, content, section);
         }

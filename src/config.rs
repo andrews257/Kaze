@@ -298,6 +298,8 @@ pub struct AppConfig {
     pub preferred_monitor: Option<String>,
     /// Last app version reported via the one-time anonymous `/ping` counter.
     pub last_reported_version: Option<String>,
+    /// Last release welcome notice presented to this profile.
+    pub last_release_notice: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -329,6 +331,7 @@ impl Default for AppConfig {
             monitor_mode: MonitorMode::FollowActive,
             preferred_monitor: None,
             last_reported_version: None,
+            last_release_notice: None,
         }
     }
 }

@@ -349,6 +349,9 @@ unsafe extern "system" fn wnd_proc(
             let init_lyrics = cfg.lyrics_enabled;
             let init_auto_updates = cfg.auto_update_checks;
             let mut state = AppState::new(cfg);
+            if state.initialize_release_notice(config_existed, env!("CARGO_PKG_VERSION")) {
+                state.config.save();
+            }
             state.lyric_offsets = LyricOffsetStore::load_default();
             state.load_focus_timer_state();
             state.feedback_store = feedback::FeedbackStore::load();
@@ -1044,7 +1047,7 @@ unsafe extern "system" fn wnd_proc(
                     handle_compact_wheel(rt, lparam, delta);
                     return;
                 }
-                if rt.state.settings_open || rt.state.active_drag.is_some() {
+                if rt.state.settings_open || rt.state.prompt_active() || rt.state.active_drag.is_some() {
                     return;
                 }
                 // Suppress accidental horizontal/diagonal trackpad swipes from switching tabs
@@ -2601,7 +2604,11 @@ fn handle_common_text_keydown(
 }
 
 unsafe fn expand_panel(rt: &mut Runtime, settings: bool) {
+    let notice_was_pending = rt.state.release_notice_pending;
     rt.state.begin_expansion(settings);
+    if notice_was_pending && rt.state.release_notice_active {
+        rt.state.config.save();
+    }
     ensure_visible(rt);
     sync_window_visibility(rt);
     let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
@@ -2806,11 +2813,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
-        HitAction::DismissFeedbackReply => {
-            if rt.state.feedback_store.mark_all_seen() {
+        HitAction::DismissFeedbackReply(key) => {
+            if rt.state.feedback_store.mark_reply_seen(key) {
                 rt.state.feedback_store.save();
             }
             rt.state.feedback_scroll_target = 0.0;
+            rt.state.feedback_scroll_anim = 0.0;
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2889,6 +2897,15 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::CancelInstallUpdate => {
             rt.state.update_confirm_open = false;
             rt.state.dirty = true;
+        }
+        HitAction::DismissReleaseNotice | HitAction::ReleaseNoticeFeedback => {
+            let feedback = action == HitAction::ReleaseNoticeFeedback;
+            rt.state.dismiss_release_notice(feedback);
+            if feedback {
+                maybe_check_feedback_replies(rt, true);
+            }
+            set_no_activate(rt.hwnd, true);
+            ensure_anim_timer(rt);
         }
         HitAction::DismissUpdate => {
             let was_prompt = rt.state.update_prompt_active;

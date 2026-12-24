@@ -1267,21 +1267,43 @@ impl SettingsView<'_> {
         let x = page.x + INSET;
         let w = page.w - 2.0 * INSET;
 
-        let unread = state.feedback_store.unread_reply_report().cloned();
+        let unread_index = state.feedback_store.unread_reply_index();
         let reports_snapshot = state.feedback_store.reports.clone();
+        let unread = if let Some(index) = unread_index {
+            let report = &reports_snapshot[index];
+            let reply = r.feedback_text_layout(
+                report.reply.as_deref().unwrap_or_default(), &r.font_body, w,
+            )?;
+            let summary = r.feedback_text_layout(
+                &format!("Your report: {}", report.snippet), &r.font_small, w - 98.0,
+            )?;
+            Some((report.reply_key().unwrap(), report, reply, summary))
+        } else {
+            None
+        };
 
-        // Compute total scrollable content height first so scroll clamp is exact.
-        let unread_card_h = if unread.is_some() { 136.0 } else { 0.0 };
+        // Measure exactly the same layouts used for drawing before calculating
+        // scroll bounds, so long replies and explicit line breaks never clip.
+        let unread_card_h = unread.as_ref().map_or(0.0, |(_, _, reply, summary)| {
+            42.0 + reply.height + 12.0 + summary.height.max(26.0) + 14.0
+        });
         let form_card_h = 304.0;
         let history_header_h = 56.0;
+        let history_replies = reports_snapshot.iter().map(|report| {
+            if report.seen {
+                report.reply.as_deref().map(|reply| {
+                    r.feedback_text_layout(reply, &r.font_body, w - 20.0)
+                }).transpose()
+            } else {
+                Ok(None)
+            }
+        }).collect::<Result<Vec<_>>>()?;
         let history_rows_h: f32 = if reports_snapshot.is_empty() {
             34.0
         } else {
-            reports_snapshot
-                .iter()
-                .map(|rep| if rep.reply.is_some() && rep.seen { 92.0 } else { 52.0 })
-                .sum::<f32>()
-                + 8.0 * (reports_snapshot.len().saturating_sub(1) as f32)
+            history_replies.iter().map(|reply| {
+                reply.as_ref().map_or(52.0, |reply| 66.0 + reply.height + 10.0)
+            }).sum::<f32>() + 8.0 * reports_snapshot.len().saturating_sub(1) as f32
         };
         let history_card_h = history_header_h + history_rows_h + 14.0;
         let total_h = (if unread_card_h > 0.0 {
@@ -1296,39 +1318,35 @@ impl SettingsView<'_> {
         state.feedback_scroll_target = state
             .feedback_scroll_target
             .clamp(0.0, state.feedback_max_scroll);
-        let scroll = state
-            .feedback_scroll_anim
-            .clamp(0.0, state.feedback_max_scroll);
+        state.feedback_scroll_anim = state.feedback_scroll_anim.clamp(0.0, state.feedback_max_scroll);
+        let scroll = state.feedback_scroll_anim;
 
         let mut cur_y = page.y - scroll;
 
+        let hit_start = state.hit_regions.len();
         let res = r.scroll_fade_v(page, scroll, state.feedback_max_scroll, || -> Result<()> {
-            // 1. Prominent unread Developer reply card at the TOP (only when an unread reply exists).
-            if let Some(report) = &unread {
+            // 1. Unread developer reply, with the acknowledgement after the
+            // complete message so long replies can be read before dismissing.
+            if let Some((key, report, reply, summary)) = &unread {
                 let card = RectF::new(page.x, cur_y, page.w, unread_card_h);
                 self.panel(card)?;
                 self.disc(x + 4.0, card.y + 22.0, 3.5, t.danger, None)?;
                 r.draw_text(
                     &format!("Message from dev  •  ID {}", report.id),
                     &r.font_label,
-                    RectF::new(x + 14.0, card.y + 10.0, w - 108.0, 24.0),
+                    RectF::new(x + 14.0, card.y + 10.0, w - 14.0, 24.0),
                     t.text_primary,
                     TextAlign::LeftCenter,
                 )?;
-                let close_btn = RectF::new(x + w - 86.0, card.y + 9.0, 86.0, 26.0);
-                self.button(state, close_btn, HitAction::DismissFeedbackReply, "Got it", true)?;
-                if let Some(reply) = &report.reply {
-                    r.draw_text_wrapped(
-                        reply,
-                        &r.font_body,
-                        RectF::new(x, card.y + 42.0, w, 54.0),
-                        t.text_primary,
-                    )?;
-                }
-                self.detail(
-                    &format!("Your report: {}", report.snippet),
-                    RectF::new(x, card.y + 102.0, w, 22.0),
+                r.draw_feedback_layout(reply, x, card.y + 42.0, t.text_primary)?;
+                let footer_y = card.y + 42.0 + reply.height + 12.0;
+                let footer_h = summary.height.max(26.0);
+                r.draw_feedback_layout(
+                    summary, x, footer_y + (footer_h - summary.height) * 0.5,
+                    t.text_secondary,
                 )?;
+                let close_btn = RectF::new(x + w - 86.0, footer_y + (footer_h - 26.0) * 0.5, 86.0, 26.0);
+                self.button(state, close_btn, HitAction::DismissFeedbackReply(*key), "Got it", true)?;
                 cur_y += unread_card_h + GAP;
             }
 
@@ -1438,9 +1456,13 @@ impl SettingsView<'_> {
                 self.detail("No reports sent yet.", RectF::new(x, ry, w, 28.0))?;
             } else {
                 for (idx, report) in reports_snapshot.iter().enumerate() {
-                    let show_reply = report.reply.is_some() && report.seen;
-                    let row_h = if show_reply { 92.0 } else { 52.0 };
+                    let reply = history_replies[idx].as_ref();
+                    let row_h = reply.map_or(52.0, |reply| 66.0 + reply.height + 10.0);
                     let row = RectF::new(x, ry, w, row_h);
+                    ry += row_h + 8.0;
+                    if row.intersect(page).is_none() {
+                        continue;
+                    }
                     r.draw_sunken_field(row, 8.0, t)?;
                     let save_btn = RectF::new(row.x + row.w - 76.0, row.y + 10.0, 66.0, 26.0);
                     let save_label = if report.saved { "Saved" } else { "Save" };
@@ -1465,41 +1487,37 @@ impl SettingsView<'_> {
                         t.text_primary,
                         TextAlign::LeftCenter,
                     )?;
-                    if show_reply {
-                        if let Some(reply) = &report.reply {
-                            r.draw_text(
-                                "Dev reply",
-                                &r.font_small,
-                                RectF::new(row.x + 10.0, row.y + 49.0, row.w - 20.0, 16.0),
-                                t.accent,
-                                TextAlign::LeftCenter,
-                            )?;
-                            r.draw_text_wrapped(
-                                reply,
-                                &r.font_small,
-                                RectF::new(row.x + 10.0, row.y + 66.0, row.w - 20.0, 22.0),
-                                t.text_primary,
-                            )?;
-                        }
+                    if let Some(reply) = reply {
+                        r.draw_text(
+                            "Dev reply",
+                            &r.font_small,
+                            RectF::new(row.x + 10.0, row.y + 49.0, row.w - 20.0, 16.0),
+                            t.accent,
+                            TextAlign::LeftCenter,
+                        )?;
+                        r.draw_feedback_layout(
+                            reply, row.x + 10.0, row.y + 66.0, t.text_primary,
+                        )?;
                     }
-                    ry += row_h + 8.0;
                 }
             }
 
             Ok(())
         });
 
-        // Drop any hit regions scrolled completely outside the visible page viewport.
-        state.hit_regions.retain(|hr| {
-            let cy = hr.rect.y + hr.rect.h * 0.5;
-            cy >= page.y || !matches!(
-                hr.action,
-                HitAction::DismissFeedbackReply
-                    | HitAction::ToggleSaveFeedbackReport(_)
-                    | HitAction::SetFeedbackKind(_)
-                    | HitAction::FocusFeedbackMessage
-                    | HitAction::SendFeedback
-            )
+        // Clip feedback controls to the same viewport as their rendered pixels.
+        let mut index = 0;
+        state.hit_regions.retain_mut(|hit| {
+            index += 1;
+            if index <= hit_start {
+                return true;
+            }
+            if let Some(visible) = hit.rect.intersect(page) {
+                hit.rect = visible;
+                true
+            } else {
+                false
+            }
         });
         res
     }

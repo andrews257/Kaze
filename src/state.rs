@@ -543,13 +543,15 @@ pub enum HitAction {
     SetFeedbackKind(FeedbackKind),
     FocusFeedbackMessage,
     SendFeedback,
-    DismissFeedbackReply,
+    DismissFeedbackReply(u64),
     ToggleSaveFeedbackReport(usize),
     CheckForUpdates,
     InstallUpdate,
     ConfirmInstallUpdate,
     CancelInstallUpdate,
     DismissUpdate,
+    DismissReleaseNotice,
+    ReleaseNoticeFeedback,
     Collapse,
     SetVisibility(VisibilityMode),
     SetToggleHotkey(ToggleHotkey),
@@ -990,6 +992,8 @@ pub struct AppState {
     pub update_confirm_open: bool,
     pub update_prompt_pending: bool,
     pub update_prompt_active: bool,
+    pub release_notice_pending: bool,
+    pub release_notice_active: bool,
     pub hotkey_error: Option<String>,
     pub adjustment_hotkey_error: Option<&'static str>,
     pub trackpad_registration_error: bool,
@@ -1274,12 +1278,21 @@ pub struct AppState {
 #[derive(Clone, Copy, Debug)]
 pub enum PanelView {
     UpdatePrompt,
+    ReleaseNotice,
     Settings(SettingsSection),
     Lyrics(LyricsLayout),
     ControlsPicker(ControlsSubView),
     FocusTimer,
     Tab(TabId),
 }
+
+impl PanelView {
+    pub fn is_prompt(self) -> bool {
+        matches!(self, Self::UpdatePrompt | Self::ReleaseNotice)
+    }
+}
+
+pub const RELEASE_NOTICE_VERSION: &str = "0.3.3";
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
@@ -1335,6 +1348,8 @@ impl AppState {
             update_confirm_open: false,
             update_prompt_pending: false,
             update_prompt_active: false,
+            release_notice_pending: false,
+            release_notice_active: false,
             hotkey_error: None,
             adjustment_hotkey_error: None,
             trackpad_registration_error: false,
@@ -2163,8 +2178,61 @@ impl AppState {
         }
     }
 
+    /// Existing profiles receive the v0.3.3 notice once; a new install has
+    /// no previous release to announce. Returns whether config needs saving.
+    pub fn initialize_release_notice(&mut self, config_existed: bool, current_version: &str) -> bool {
+        if current_version != RELEASE_NOTICE_VERSION
+            || self.config.last_release_notice.as_deref() == Some(RELEASE_NOTICE_VERSION)
+        {
+            return false;
+        }
+        if config_existed {
+            self.release_notice_pending = true;
+            false
+        } else {
+            self.config.last_release_notice = Some(RELEASE_NOTICE_VERSION.into());
+            true
+        }
+    }
+
+    pub fn prompt_active(&self) -> bool {
+        self.update_prompt_active || self.release_notice_active
+    }
+
+    pub fn dismiss_release_notice(&mut self, feedback: bool) {
+        if !self.release_notice_active {
+            return;
+        }
+        self.begin_view_change();
+        self.release_notice_active = false;
+        if feedback {
+            self.select_settings_section(SettingsSection::Feedback);
+            self.feedback_scroll_target = 0.0;
+            self.feedback_scroll_anim = 0.0;
+            self.settings_open = true;
+        }
+        self.dirty = true;
+    }
+
     pub fn begin_expansion(&mut self, settings: bool) {
         self.reset_anim_clock();
+        if !settings
+            && !self.expanded
+            && !self.shelf_drag_hover
+            && (self.release_notice_pending || self.release_notice_active)
+        {
+            self.release_notice_pending = false;
+            self.release_notice_active = true;
+            self.config.last_release_notice = Some(RELEASE_NOTICE_VERSION.into());
+            self.expanded = true;
+            self.settings_open = false;
+            self.peeking = false;
+            self.battery_banner = None;
+            self.battery_banner_started = None;
+            self.battery_banner_until = None;
+            self.dirty = true;
+            return;
+        }
         if !settings
             && !self.expanded
             && !self.shelf_drag_hover
@@ -2182,6 +2250,11 @@ impl AppState {
             self.dirty = true;
             return;
         }
+        let leaving_release_notice = settings && self.release_notice_active;
+        if leaving_release_notice {
+            self.begin_view_change();
+            self.release_notice_active = false;
+        }
         if settings {
             self.update_prompt_active = false;
         }
@@ -2191,7 +2264,7 @@ impl AppState {
             && self.lyrics_mode
             && self.has_synced_lyrics();
         if settings && !self.settings_open {
-            if self.expanded {
+            if self.expanded && !leaving_release_notice {
                 self.begin_view_change();
             }
             self.select_settings_section(SettingsSection::Appearance);
@@ -2255,6 +2328,7 @@ impl AppState {
         self.weather_info_open = false;
         self.update_confirm_open = false;
         self.update_prompt_active = false;
+        self.release_notice_active = false;
     }
 
     /// Connected monitors verified to support brightness control (WMI/LCD or DDC/CI).
@@ -2305,7 +2379,9 @@ impl AppState {
     }
 
     pub fn panel_view(&self) -> PanelView {
-        if self.update_prompt_active {
+        if self.release_notice_active {
+            PanelView::ReleaseNotice
+        } else if self.update_prompt_active {
             PanelView::UpdatePrompt
         } else if self.settings_open {
             PanelView::Settings(self.settings_section)
@@ -2466,7 +2542,9 @@ impl AppState {
     }
 
     pub fn panel_size(&self) -> (f32, f32) {
-        if self.update_prompt_active {
+        if self.release_notice_active {
+            (560.0, 324.0)
+        } else if self.update_prompt_active {
             (460.0, 152.0)
         } else if self.settings_open {
             metrics::SETTINGS_SIZE
@@ -2512,13 +2590,14 @@ impl AppState {
     }
 
     pub fn select_tab(&mut self, tab: TabId) {
-        if self.active_tab != tab || self.settings_open {
+        if self.active_tab != tab || self.settings_open || self.release_notice_active {
             self.tab_dir = if tab.index() >= self.active_tab.index() {
                 1.0
             } else {
                 -1.0
             };
             self.begin_view_change();
+            self.release_notice_active = false;
             self.active_tab = tab;
         }
         if tab != TabId::Lyrics {
@@ -3084,7 +3163,7 @@ impl AppState {
 
     pub fn adjustment_overlay_visible(&self) -> bool {
         let Some(feedback) = self.active_adjustment() else { return false; };
-        if !self.expanded || self.settings_open || self.active_tab != TabId::Controls || self.update_prompt_active {
+        if !self.expanded || self.settings_open || self.active_tab != TabId::Controls || self.prompt_active() {
             return true;
         }
         match self.controls_view {
@@ -4438,6 +4517,61 @@ mod tests {
     use crate::sys::lyrics::{LyricLine, TrackLyrics};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn release_notice_is_once_per_updated_profile_and_only_on_expansion() {
+        use super::{PanelView, RELEASE_NOTICE_VERSION};
+
+        let config: AppConfig = serde_json::from_str("{}").unwrap();
+        let mut state = AppState::new(config);
+        assert!(!state.initialize_release_notice(true, RELEASE_NOTICE_VERSION));
+        assert!(state.release_notice_pending);
+        assert!(!state.expanded);
+        assert!(!state.release_notice_active);
+
+        state.begin_expansion(false);
+        assert!(matches!(state.panel_view(), PanelView::ReleaseNotice));
+        assert!(!state.release_notice_pending);
+        assert_eq!(state.config.last_release_notice.as_deref(), Some(RELEASE_NOTICE_VERSION));
+
+        let persisted = serde_json::to_string(&state.config).unwrap();
+        state.dismiss_release_notice(false);
+        assert!(matches!(state.panel_view(), PanelView::Tab(TabId::Controls)));
+        state.begin_collapse();
+        state.begin_expansion(false);
+        assert!(!state.release_notice_active);
+
+        let mut restarted = AppState::new(serde_json::from_str(&persisted).unwrap());
+        assert!(!restarted.initialize_release_notice(true, RELEASE_NOTICE_VERSION));
+        restarted.begin_expansion(false);
+        assert!(!restarted.release_notice_active);
+    }
+
+    #[test]
+    fn release_notice_can_open_feedback_and_does_not_interrupt_new_installs() {
+        use super::{PanelView, SettingsSection, RELEASE_NOTICE_VERSION};
+
+        let mut fresh = AppState::new(AppConfig::default());
+        assert!(fresh.initialize_release_notice(false, RELEASE_NOTICE_VERSION));
+        fresh.begin_expansion(false);
+        assert!(!fresh.release_notice_active);
+        assert_eq!(fresh.config.last_release_notice.as_deref(), Some(RELEASE_NOTICE_VERSION));
+
+        let mut future = AppState::new(AppConfig::default());
+        assert!(!future.initialize_release_notice(true, "0.3.4"));
+        assert!(!future.release_notice_pending);
+
+        let mut updated = AppState::new(AppConfig::default());
+        updated.initialize_release_notice(true, RELEASE_NOTICE_VERSION);
+        updated.begin_expansion(true);
+        assert!(!updated.release_notice_active);
+        assert!(updated.release_notice_pending);
+        updated.begin_collapse();
+        updated.begin_expansion(false);
+        updated.dismiss_release_notice(true);
+        assert!(matches!(updated.previous_view, Some(PanelView::ReleaseNotice)));
+        assert!(matches!(updated.panel_view(), PanelView::Settings(SettingsSection::Feedback)));
+    }
 
     fn with_captions() -> AppState {
         let mut state = AppState::new(AppConfig {
