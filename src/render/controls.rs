@@ -798,7 +798,20 @@ fn draw_now_playing_square(
         tokens.card_rim_bottom,
     )?;
 
-    let art_rect = RectF::new(np_card.x + 14.0, np_card.y + 14.0, 52.0, 52.0);
+    let inset = 14.0;
+    let art_size = 66.0;
+    let art_rect = RectF::new(np_card.x + inset, np_card.y + inset, art_size, art_size);
+    let text_x = np_card.x + inset;
+    let text_w = np_card.w - inset * 2.0;
+    let title_rect = RectF::new(text_x, art_rect.y + art_rect.h + 8.0, text_w, 22.0);
+    let artist_rect = RectF::new(text_x, title_rect.y + title_rect.h + 1.0, text_w, 17.0);
+    let btn_cy = np_card.y + np_card.h - 33.0;
+    let play_top = btn_cy - 23.0;
+    // Center the timeline and timestamps in the space between the track
+    // information and the transport controls.
+    let artist_bottom = artist_rect.y + artist_rect.h;
+    let timeline_h = 25.0;
+    let bar_y = artist_bottom + (play_top - artist_bottom - timeline_h).max(0.0) * 0.5 + 2.0;
     let glass_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
     if state.live.media.active && glass_glow > 0.01 {
         let mut inner = renderer.cached_art_glow.unwrap_or(tokens.accent);
@@ -851,10 +864,11 @@ fn draw_now_playing_square(
         )?;
     }
 
-    // Right of album art: App badge, Live Equalizer & Output device
+    // Source, output device and playback status aligned beside the cover.
     let info_x = art_rect.x + art_rect.w + 10.0;
+    let info_y = art_rect.y + 4.0;
     let eq_w = if state.live.media.playing { 28.0 } else { 0.0 };
-    let info_w = (np_card.x + np_card.w - 14.0 - info_x - eq_w).max(50.0);
+    let info_w = (np_card.x + np_card.w - inset - info_x - eq_w).max(50.0);
 
     let source_label = if state.live.media.app_id.is_empty() {
         "Media"
@@ -864,14 +878,14 @@ fn draw_now_playing_square(
     renderer.draw_text(
         source_label,
         &renderer.font_label,
-        RectF::new(info_x, np_card.y + 16.0, info_w, 17.0),
+        RectF::new(info_x, info_y, info_w, 17.0),
         tokens.accent_text,
         TextAlign::LeftCenter,
     )?;
 
     if state.live.media.playing {
         let bars_x = np_card.x + np_card.w - 36.0;
-        let cy = np_card.y + 24.0;
+        let cy = info_y + 8.5;
         for i in 0..5 {
             let level = state.wave_bars[i];
             let bh = (2.5 + level * 10.5).clamp(2.5, 13.0);
@@ -906,11 +920,11 @@ fn draw_now_playing_square(
     renderer.draw_text(
         &state.live.audio.device_name,
         &renderer.font_small,
-        RectF::new(info_x, np_card.y + 34.0, np_card.x + np_card.w - 14.0 - info_x, 15.0),
+        RectF::new(info_x, info_y + 21.0, np_card.x + np_card.w - inset - info_x, 16.0),
         tokens.text_muted,
         TextAlign::LeftCenter,
     )?;
-    let status_w = (np_card.x + np_card.w - 14.0 - info_x).max(40.0);
+    let status_w = (np_card.x + np_card.w - inset - info_x).max(40.0);
     let status_text = if state.live.media.playing {
         "Playing"
     } else if state.live.media.active {
@@ -921,7 +935,7 @@ fn draw_now_playing_square(
     renderer.draw_text(
         status_text,
         &renderer.font_small,
-        RectF::new(info_x, np_card.y + 50.0, status_w, 15.0),
+        RectF::new(info_x, info_y + 42.0, status_w, 16.0),
         tokens.text_secondary,
         TextAlign::LeftCenter,
     )?;
@@ -945,20 +959,19 @@ fn draw_now_playing_square(
     renderer.draw_text(
         title,
         &renderer.font_title,
-        RectF::new(np_card.x + 14.0, np_card.y + 77.0, np_card.w - 28.0, 22.0),
+        title_rect,
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
     renderer.draw_text(
         artist,
         &renderer.font_small,
-        RectF::new(np_card.x + 14.0, np_card.y + 100.0, np_card.w - 28.0, 17.0),
+        artist_rect,
         tokens.text_secondary,
         TextAlign::LeftCenter,
     )?;
 
-    // Timeline Progress Bar + Timestamps + Centered Compact Lyrics Pill
-    let bar_y = np_card.y + 126.0;
+    // Timeline progress and elapsed/total time.
     let dur = state.live.media.duration_secs;
     let pos = state.current_playback_pos().min(dur.max(0.0));
     let ratio = if dur > 0.5 {
@@ -967,8 +980,8 @@ fn draw_now_playing_square(
         0.0
     };
 
-    let tl_x = np_card.x + 14.0;
-    let tl_w = (np_card.w - 28.0).max(40.0);
+    let tl_x = text_x;
+    let tl_w = text_w.max(40.0);
     let tl_track = RectF::new(tl_x, bar_y - 1.75, tl_w, 3.5);
     let max_amp = if state.live.media.playing { 3.2 } else { 0.0 };
     let mut track_col = tokens.text_primary;
@@ -999,17 +1012,18 @@ fn draw_now_playing_square(
         "--:--".to_string()
     };
     let row_y = bar_y + 7.0;
+    let timestamp_w = (tl_w * 0.45).min(90.0);
     renderer.draw_text(
         &pos_str,
         &renderer.font_mono,
-        RectF::new(tl_x, row_y, 40.0, 16.0),
+        RectF::new(tl_x, row_y, timestamp_w, 16.0),
         tokens.text_muted,
         TextAlign::LeftCenter,
     )?;
     renderer.draw_text(
         &dur_str,
         &renderer.font_mono,
-        RectF::new(tl_x + tl_w - 40.0, row_y, 40.0, 16.0),
+        RectF::new(tl_x + tl_w - timestamp_w, row_y, timestamp_w, 16.0),
         tokens.text_muted,
         TextAlign::RightCenter,
     )?;
@@ -1017,7 +1031,6 @@ fn draw_now_playing_square(
     let center_x = np_card.x + np_card.w * 0.5;
 
     // Centered Circular Transport Controls
-    let btn_cy = np_card.y + np_card.h - 33.0;
     let play_rect = RectF::new(center_x - 23.0, btn_cy - 23.0, 46.0, 46.0);
     let prev_rect = RectF::new(play_rect.x - 48.0, btn_cy - 18.0, 36.0, 36.0);
     let next_rect = RectF::new(play_rect.x + play_rect.w + 12.0, btn_cy - 18.0, 36.0, 36.0);

@@ -114,6 +114,14 @@ pub(super) fn run() {
         let mut monitor = primary_monitor_rect();
         monitor.top += (70.0 * scale) as i32;
         let mut renderer = GlassRenderer::new(hwnd, 360, 48).unwrap();
+        if std::env::var_os("KAZE_PREVIEW_CONTROLS_PLAYER").is_some() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            preview_controls_player(hwnd, &mut renderer, monitor, scale);
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+            OleUninitialize();
+            return;
+        }
         if std::env::var_os("KAZE_PREVIEW_FEEDBACK_REPLY").is_some() {
             let _ = ShowWindow(hwnd, SW_SHOWNA);
             preview_feedback_replies(hwnd, &mut renderer, monitor, scale);
@@ -431,7 +439,7 @@ unsafe fn preview_feedback_replies(hwnd: HWND, renderer: &mut GlassRenderer, mon
         assert_eq!(state.feedback_store.unread_reply_report().unwrap().id, "0000-0003");
         assert!(state.hit_regions.iter().any(|r| r.action == HitAction::DismissFeedbackReply(key)));
         println!("Feedback reply rendered in {:?} unread", mode);
-        hold_feedback_preview();
+        hold_preview_frame();
 
         assert!(state.feedback_store.mark_reply_seen(key));
         renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
@@ -469,7 +477,7 @@ unsafe fn preview_feedback_replies(hwnd: HWND, renderer: &mut GlassRenderer, mon
         assert!(!state.hit_regions.iter().any(|r| matches!(r.action, HitAction::DismissFeedbackReply(_))));
         assert!(state.feedback_max_scroll > page_h);
         println!("Feedback reply rendered in {:?} history", mode);
-        hold_feedback_preview();
+        hold_preview_frame();
 
         state.feedback_scroll_target = state.feedback_max_scroll;
         state.feedback_scroll_anim = state.feedback_max_scroll;
@@ -478,7 +486,7 @@ unsafe fn preview_feedback_replies(hwnd: HWND, renderer: &mut GlassRenderer, mon
     }
 }
 
-fn hold_feedback_preview() {
+fn hold_preview_frame() {
     if std::env::var_os("KAZE_INSPECT").is_some() {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
@@ -489,6 +497,61 @@ fn hold_feedback_preview() {
                 }
             }
             std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+}
+
+
+/// Check the music card in both appearances and all three playback states.
+unsafe fn preview_controls_player(hwnd: HWND, renderer: &mut GlassRenderer, monitor: RECT, scale: f32) {
+    use crate::config::AppearanceMode;
+    use crate::state::PanelView;
+
+    for mode in [AppearanceMode::LiquidGlass, AppearanceMode::OledBlack] {
+        let mut state = sample_player();
+        state.config.appearance_mode = mode;
+        state.appearance_oled_anim = if mode == AppearanceMode::OledBlack { 1.0 } else { 0.0 };
+        state.lyrics_mode = false;
+        state.live.media.app_id = "Media Player".into();
+        state.live.media.artist = "Kaze Studio".into();
+        state.live.media.can_seek = true;
+        state.live.audio.device_name = "Speakers (Realtek Audio)".into();
+        state.begin_expansion(false);
+        for _ in 0..60 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            state.last_tick = Instant::now() - Duration::from_secs_f32(1.0 / 60.0);
+            state.step_animations();
+            renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+            let _ = DwmFlush();
+        }
+        assert!(matches!(state.panel_view(), PanelView::Tab(TabId::Controls)));
+        for playback in ["playing", "paused", "idle"] {
+            if playback == "paused" {
+                state.live.media.playing = false;
+                state.live.media.title = "Evening Light — Extended edition with a longer track title".into();
+            } else if playback == "idle" {
+                state.live.media = Default::default();
+            }
+            renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
+            let _ = DwmFlush();
+
+            let transport: Vec<_> = state.hit_regions.iter().filter(|hit| {
+                matches!(hit.action, HitAction::MediaPrev | HitAction::MediaPlayPause | HitAction::MediaNext)
+            }).collect();
+            assert_eq!(transport.len(), 3);
+            let seek = state.hit_regions.iter().find(|hit| hit.action == HitAction::MediaSeekBar);
+            assert_eq!(seek.is_some(), playback != "idle");
+            assert_eq!(state.media_seek_rect.is_some(), playback != "idle");
+            if let Some(seek) = seek {
+                for hit in transport {
+                    assert!(seek.rect.intersect(hit.rect).is_none());
+                }
+            }
+            println!("Controls player rendered in {:?} {}", mode, playback);
+            hold_preview_frame();
         }
     }
 }
