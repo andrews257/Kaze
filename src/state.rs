@@ -676,6 +676,13 @@ pub enum FocusPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactPage {
+    Idle,
+    Media,
+    Focus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusBannerKind {
     BreakStarted {
         elapsed_mins: u32,
@@ -1006,6 +1013,7 @@ pub struct AppState {
     pub spring_expand: Spring,
     pub spring_settings: Spring,
     pub spring_media: Spring,
+    compact_focus_selected: bool,
     pub spring_tab: Spring,
     lyrics_tab_spring: Spring,
     pub spring_power_confirm: Spring,
@@ -1341,6 +1349,7 @@ impl AppState {
             spring_expand: Spring::new(0.0),
             spring_settings: Spring::new(0.0),
             spring_media: Spring::new(0.0),
+            compact_focus_selected: false,
             spring_tab: Spring::new(1.0),
             lyrics_tab_spring: Spring::new(0.0),
             spring_power_confirm: Spring::new(0.0),
@@ -2038,6 +2047,45 @@ impl AppState {
             )
     }
 
+    pub fn has_compact_pages(&self) -> bool {
+        self.live.media.active && self.focus_running
+    }
+
+    pub fn compact_page(&self) -> CompactPage {
+        if self.focus_running && (!self.live.media.active || self.compact_focus_selected) {
+            CompactPage::Focus
+        } else if self.live.media.active {
+            CompactPage::Media
+        } else {
+            CompactPage::Idle
+        }
+    }
+
+    pub fn select_compact_page(&mut self, page: CompactPage) -> bool {
+        if !self.has_compact_pages() || page == CompactPage::Idle || self.compact_page() == page {
+            return false;
+        }
+        self.compact_focus_selected = page == CompactPage::Focus;
+        self.dirty = true;
+        true
+    }
+
+    pub fn sync_compact_pages(&mut self) {
+        if !self.has_compact_pages() {
+            self.compact_focus_selected = false;
+        }
+    }
+
+    fn compact_media_width(&self) -> f32 {
+        if self.lyrics_mode && self.has_synced_lyrics() {
+            (192.0 + self.lyric_display_width).clamp(360.0, 640.0)
+        } else if self.has_synced_lyrics() || self.is_lyrics_sticky() {
+            372.0
+        } else {
+            metrics::COMPACT_MEDIA_WIDTH
+        }
+    }
+
     pub fn compact_target_size(&self) -> (f32, f32) {
         if self.is_focus_banner_active() {
             return (
@@ -2051,39 +2099,23 @@ impl AppState {
                 metrics::COMPACT_BATTERY_BANNER_HEIGHT,
             );
         }
-        if !self.live.media.active {
-            let base_w = if self.live.power.has_battery {
-                metrics::COMPACT_WIDTH
-            } else {
-                metrics::COMPACT_DESKTOP_WIDTH
-            };
-            let base_h = metrics::COMPACT_HEIGHT;
-            if self.is_compact_hovered() {
-                (
-                    base_w * metrics::COMPACT_MEDIA_HOVER_SCALE,
-                    base_h * metrics::COMPACT_MEDIA_HOVER_SCALE,
-                )
-            } else {
-                (base_w, base_h)
+        let (base_w, base_h) = match self.compact_page() {
+            CompactPage::Idle => (
+                if self.live.power.has_battery { metrics::COMPACT_WIDTH } else { metrics::COMPACT_DESKTOP_WIDTH },
+                metrics::COMPACT_HEIGHT,
+            ),
+            CompactPage::Media => {
+                let indicator_width = if self.has_compact_pages() {
+                    metrics::COMPACT_PAGE_INDICATOR_WIDTH
+                } else {
+                    0.0
+                };
+                (self.compact_media_width() + indicator_width, metrics::COMPACT_MEDIA_HEIGHT)
             }
-        } else {
-            let (base_w, base_h) = if self.lyrics_mode && self.has_synced_lyrics() {
-                let total_w = (192.0 + self.lyric_display_width).clamp(360.0, 640.0);
-                (total_w, metrics::COMPACT_MEDIA_HEIGHT)
-            } else if self.has_synced_lyrics() || self.is_lyrics_sticky() {
-                (372.0, metrics::COMPACT_MEDIA_HEIGHT)
-            } else {
-                (metrics::COMPACT_MEDIA_WIDTH, metrics::COMPACT_MEDIA_HEIGHT)
-            };
-            if self.is_compact_hovered() {
-                (
-                    base_w * metrics::COMPACT_MEDIA_HOVER_SCALE,
-                    base_h * metrics::COMPACT_MEDIA_HOVER_SCALE,
-                )
-            } else {
-                (base_w, base_h)
-            }
-        }
+            CompactPage::Focus => (metrics::COMPACT_TIMER_WIDTH, metrics::COMPACT_TIMER_HEIGHT),
+        };
+        let scale = if self.is_compact_hovered() { metrics::COMPACT_MEDIA_HOVER_SCALE } else { 1.0 };
+        (base_w * scale, base_h * scale)
     }
 
     pub fn target_size(&self) -> (f32, f32) {
@@ -2681,7 +2713,7 @@ impl AppState {
         let target_hide = if self.should_hide() { 1.0 } else { 0.0 };
         let target_exp = if self.expanded { 1.0 } else { 0.0 };
         let target_settings = if self.settings_open { 1.0 } else { 0.0 };
-        let target_media = if self.live.media.active { 1.0 } else { 0.0 };
+        let target_media = if self.compact_page() == CompactPage::Media { 1.0 } else { 0.0 };
         let target_power = if self.pending_power.is_some() { 1.0 } else { 0.0 };
 
         let hover_key = self.hover_action.map(action_key);
@@ -3151,6 +3183,7 @@ impl AppState {
         let prev_rem = self.focus_display_remaining_secs();
         let seg0 = Self::focus_segment_secs(self.focus_duration_secs, self.focus_break_count, 0);
         self.focus_running = false;
+        self.sync_compact_pages();
         self.focus_has_started = false;
         self.focus_phase = FocusPhase::Focus { segment: 0 };
         self.focus_phase_duration_secs = seg0;
@@ -3206,6 +3239,7 @@ impl AppState {
     pub fn toggle_focus_timer(&mut self) {
         if self.focus_running {
             self.focus_running = false;
+            self.sync_compact_pages();
             self.save_focus_timer_state();
         } else {
             if !self.focus_has_started && self.focus_remaining_secs <= 0.0 {
@@ -3279,6 +3313,7 @@ impl AppState {
                     self.focus_remaining_secs = 0.0;
                     self.focus_progress_anim = 1.0;
                     self.focus_running = false;
+                    self.sync_compact_pages();
                     self.focus_has_started = false;
                     self.focus_finished_flash = Some(now);
                     if play_alerts {
@@ -3456,7 +3491,7 @@ impl AppState {
         let target_hide = if self.should_hide() { 1.0 } else { 0.0 };
         let target_exp = if self.expanded { 1.0 } else { 0.0 };
         let target_settings = if self.settings_open { 1.0 } else { 0.0 };
-        let target_media = if self.live.media.active { 1.0 } else { 0.0 };
+        let target_media = if self.compact_page() == CompactPage::Media { 1.0 } else { 0.0 };
         let target_power = if self.pending_power.is_some() { 1.0 } else { 0.0 };
         let target_oled = if self.config.appearance_mode == AppearanceMode::OledBlack {
             1.0
@@ -4185,8 +4220,10 @@ impl AppState {
         let _ = self.step_focus_timer();
 
         // Match the views that consume the spectrum, including a closing pill.
-        let media_visible = self.expand_progress < 1.0
-            || (!self.settings_open && matches!(self.active_tab, TabId::Controls | TabId::Lyrics));
+        let media_visible = (self.expand_progress < 1.0 && (target_media > 0.0 || self.spring_media.value > 0.01))
+            || (self.expand_progress > 0.0
+                && !self.settings_open
+                && matches!(self.active_tab, TabId::Controls | TabId::Lyrics));
         if self.live.media.playing && media_visible {
             self.wave_phase = (self.wave_phase + dt * 5.6) % std::f32::consts::TAU;
             let spec = self.spectrum.snapshot();
@@ -4322,7 +4359,7 @@ pub fn default_lyric_offset_for_app(app_id: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_lyric_offset_for_app, AppState, TabId};
+    use super::{default_lyric_offset_for_app, AppState, CompactPage, TabId};
     use crate::config::AppConfig;
     use crate::sys::lyrics::{LyricLine, TrackLyrics};
     use std::sync::Arc;
@@ -4390,6 +4427,77 @@ mod tests {
         state.hover_action = Some(super::HitAction::MediaNext);
         state.fit_lyric_width(180.0);
         assert_eq!(state.lyric_display_width, 180.0);
+    }
+
+    #[test]
+    fn compact_focus_pages_default_to_media_and_reset_when_either_page_goes_away() {
+        let mut state = AppState::new(AppConfig::default());
+        assert_eq!(state.compact_page(), CompactPage::Idle);
+        state.toggle_focus_timer();
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+        let timer_size = state.compact_target_size();
+        assert!(!state.has_compact_pages());
+        assert!(!state.select_compact_page(CompactPage::Media));
+
+        state.live.media.active = true;
+        assert!(state.has_compact_pages());
+        assert_eq!(state.compact_page(), CompactPage::Media, "a paused session keeps its media page");
+        let paired_size = state.compact_target_size();
+        assert!(state.select_compact_page(CompactPage::Focus));
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+        assert_eq!(state.compact_target_size(), timer_size);
+        assert!(timer_size.0 < paired_size.0);
+        assert!(state.select_compact_page(CompactPage::Media));
+        assert_eq!(state.compact_target_size(), paired_size);
+        assert!(state.select_compact_page(CompactPage::Focus));
+
+        state.live.media.playing = true;
+        state.live.media.art_key = "next song".into();
+        state.sync_compact_pages();
+        state.live.media.playing = false;
+        state.sync_compact_pages();
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+
+        state.live.media.active = false;
+        state.sync_compact_pages();
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+        assert!(!state.has_compact_pages());
+        assert_eq!(state.compact_target_size(), timer_size);
+
+        state.live.media.active = true;
+        assert_eq!(state.compact_page(), CompactPage::Media);
+        assert!(state.select_compact_page(CompactPage::Focus));
+        state.focus_phase_remaining_secs = 0.0;
+        assert!(state.step_focus_timer());
+        assert!(!state.has_compact_pages());
+        assert_eq!(state.compact_page(), CompactPage::Media);
+        state.toggle_focus_timer();
+        assert_eq!(state.compact_page(), CompactPage::Media);
+    }
+
+    #[test]
+    fn compact_timer_stays_narrow_and_returning_to_lyrics_uses_the_current_line_width() {
+        let mut state = with_captions();
+        state.toggle_focus_timer();
+        state.fit_lyric_width(448.0);
+        assert_eq!(state.compact_target_size().0, 640.0 + super::metrics::COMPACT_PAGE_INDICATOR_WIDTH);
+
+        assert!(state.select_compact_page(CompactPage::Focus));
+        assert_eq!(state.compact_target_size().0, super::metrics::COMPACT_TIMER_WIDTH);
+        state.fit_lyric_width(200.0);
+        assert_eq!(state.compact_target_size().0, super::metrics::COMPACT_TIMER_WIDTH);
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
+        assert_eq!(state.anim_w, super::metrics::COMPACT_TIMER_WIDTH);
+
+        assert!(state.select_compact_page(CompactPage::Media));
+        let paired_media_width = 392.0 + super::metrics::COMPACT_PAGE_INDICATOR_WIDTH;
+        assert_eq!(state.compact_target_size().0, paired_media_width);
+        for _ in 0..60 {
+            advance(&mut state, 60);
+        }
+        assert_eq!(state.anim_w, paired_media_width);
     }
 
     #[test]

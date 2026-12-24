@@ -13,7 +13,7 @@ pub mod today;
 pub mod wallpaper;
 
 use crate::config::{AppearanceMode, RgbColor};
-use crate::state::{AppState, HitAction, PanelView, RectF};
+use crate::state::{AppState, CompactPage, HitAction, PanelView, RectF};
 use crate::sys::media::{DecodedThumb, MediaState};
 use crate::theme::{metrics, ThemeTokens};
 use std::cell::{Cell, RefCell};
@@ -1152,12 +1152,12 @@ impl GlassRenderer {
         let panel = RectF::new((body.w - pw) * 0.5, body.y, pw, ph);
         let (cw, ch) = state.compact_origin;
         let compact = RectF::new((body.w - cw) * 0.5, body.y, cw, ch);
-        let shared_art = t < 1.0 && state.live.media.active
+        let shared_art = t < 1.0 && state.compact_page() == CompactPage::Media
             && matches!(state.panel_view(), PanelView::Lyrics(crate::config::LyricsLayout::Split))
             && state.previous_view.is_none();
         let moving_cover = shared_art.then(|| {
-            let scale = (ch / metrics::COMPACT_MEDIA_HEIGHT).clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE);
-            let start = RectF::new(compact.x + 8.0 * scale, compact.y + (ch - 26.0 * scale) * 0.5,
+            let (row, scale) = shell::compact_page_row(compact, state.has_compact_pages());
+            let start = RectF::new(row.x + 8.0 * scale, row.y + (row.h - 26.0) * 0.5 * scale,
                 26.0 * scale, 26.0 * scale);
             let end = lyrics::split_art_rect(shell::content_rect(panel));
             let art = start.interpolate(end, t);

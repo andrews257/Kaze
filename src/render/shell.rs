@@ -2,15 +2,16 @@ use crate::render::{
     apps, clipboard, controls, draw_chevron_up, focus, icons, lerp_color, lyrics, power,
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
-use crate::state::{AppState, PanelView, BatteryBannerKind, HitAction, HitRegion, RectF, TabId};
+use crate::state::{
+    AppState, BatteryBannerKind, CompactPage, FocusPhase, HitAction, HitRegion, PanelView, RectF, TabId,
+};
 use crate::sys::updater::UpdateStatus;
 use crate::theme::{metrics, rgba, ThemeTokens};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::core::Result;
 
-/// Renders the compact notch: priority battery event banners (even over music / fullscreen),
-/// sleek Time + minimal Battery pill when idle, or reactive Now Playing pill when media is active.
+/// Renders priority banners and the compact idle, media, or focus page.
 pub fn draw_compact_notch(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -39,21 +40,18 @@ pub fn draw_compact_notch(
         }
     }
 
-    if !state.live.media.active {
+    let page = state.compact_page();
+    if page == CompactPage::Idle {
         let alpha = 1.0 - crate::render::smooth(0.0, 0.95, state.spring_media.value);
         return renderer.fade(body, alpha, || draw_compact_idle_notch(renderer, state, tokens, body));
     }
 
-    // Smoothly fade in compact media content as the notch widens
-    let s = (body.h / metrics::COMPACT_MEDIA_HEIGHT)
-        .clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE);
+    let paged = state.has_compact_pages();
+    let (row, s) = compact_page_row(body, paged);
     let unscaled_body = RectF::new(body.x, body.y, body.w / s, body.h / s);
-
-    let media_alpha = ((unscaled_body.w - 190.0) / 80.0).clamp(0.0, 1.0)
-        .min(crate::render::smooth(0.0, 0.8, state.spring_media.value));
-    if media_alpha <= 0.01 {
-        return Ok(());
-    }
+    let media_mix = crate::render::smooth(0.0, 0.8, state.spring_media.value);
+    let media_alpha = ((row.w - 190.0) / 80.0).clamp(0.0, 1.0).min(media_mix);
+    let focus_alpha = ((row.w - 112.0) / 72.0).clamp(0.0, 1.0).min(1.0 - media_mix);
 
     let hit_start = state.hit_regions.len();
     let prev_mtx = if (s - 1.0).abs() > 0.001 {
@@ -62,8 +60,31 @@ pub fn draw_compact_notch(
         None
     };
 
-    let res = renderer.fade(unscaled_body, media_alpha, || {
-        draw_compact_media_inner(renderer, state, tokens, unscaled_body, shared_art)
+    let res = renderer.with_clip(unscaled_body, || {
+        if state.focus_running {
+            renderer.fade(row, focus_alpha, || draw_compact_focus_timer(renderer, state, tokens, row))?;
+        }
+        if state.live.media.active {
+            renderer.fade(row, media_alpha, || {
+                draw_compact_media_inner(renderer, state, tokens, row, shared_art)
+            })?;
+        }
+        if paged {
+            let cx = unscaled_body.x + unscaled_body.w - metrics::COMPACT_PAGE_INDICATOR_WIDTH * 0.5;
+            let cy = row.y + row.h * 0.5;
+            for (y, active) in [(cy - 4.5, media_mix), (cy + 4.5, 1.0 - media_mix)] {
+                let mut ink = tokens.text_primary;
+                ink.a *= 0.34 + active * 0.58;
+                let radius = 1.6 + 0.35 * active;
+                renderer.draw_rounded_card(
+                    RectF::new(cx - radius, y - radius, radius * 2.0, radius * 2.0),
+                    radius,
+                    ink,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
     });
 
     if let Some(mtx) = prev_mtx {
@@ -78,10 +99,63 @@ pub fn draw_compact_notch(
         }
     }
 
-    if media_alpha < 0.6 {
+    if page != CompactPage::Media || media_alpha < 0.6 {
         state.hit_regions.truncate(hit_start);
     }
     res
+}
+
+pub(super) fn compact_page_row(body: RectF, paged: bool) -> (RectF, f32) {
+    let scale = (body.h / metrics::COMPACT_MEDIA_HEIGHT).clamp(1.0, metrics::COMPACT_MEDIA_HOVER_SCALE);
+    let indicator_width = if paged { metrics::COMPACT_PAGE_INDICATOR_WIDTH } else { 0.0 };
+    let width = (body.w / scale - indicator_width).max(0.0);
+    (RectF::new(body.x, body.y, width, body.h / scale), scale)
+}
+
+fn draw_compact_focus_timer(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    row: RectF,
+) -> Result<()> {
+    let (hint, accent) = match state.focus_phase {
+        FocusPhase::Break { .. } => ("Until focus resumes", focus::amber_color(1.0)),
+        FocusPhase::Focus { segment } if segment < state.focus_break_count => ("Until break", tokens.accent),
+        FocusPhase::Focus { .. } => ("Until end", tokens.accent),
+    };
+    let secs = state.focus_display_remaining_secs().ceil() as u32;
+    let countdown = focus::countdown_text(secs);
+    let countdown_width = renderer.measure_text_width(&countdown, &renderer.font_title) + 2.0;
+    let hint_width = renderer.measure_text_width(hint, &renderer.font_small) + 2.0;
+    let gap = 8.0;
+    let text_x = row.x + (row.w - countdown_width - hint_width - gap) * 0.5;
+    let text_y = row.y + (row.h - 26.0) * 0.5;
+    renderer.draw_text(
+        &countdown,
+        &renderer.font_title,
+        RectF::new(text_x, text_y, countdown_width, 20.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        hint,
+        &renderer.font_small,
+        RectF::new(text_x + countdown_width + gap, text_y + 1.0, hint_width, 20.0),
+        tokens.text_secondary,
+        TextAlign::LeftCenter,
+    )?;
+
+    let bar_width = (row.w - 32.0).clamp(0.0, 176.0);
+    let bar = RectF::new(row.x + (row.w - bar_width) * 0.5, text_y + 23.0, bar_width, 2.5);
+    let track = D2D1_COLOR_F { a: 0.18, ..tokens.text_primary };
+    renderer.draw_rounded_card(bar, 1.25, track, None)?;
+    let fill_width = bar.w * state.focus_phase_progress();
+    if fill_width > 0.0 {
+        let fill = RectF::new(bar.x, bar.y, fill_width, bar.h);
+        let ink = lerp_color(tokens.text_primary, accent, 0.72);
+        renderer.draw_rounded_card(fill, 1.25_f32.min(fill_width * 0.5), ink, None)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -164,7 +238,7 @@ fn draw_compact_idle_notch(
     };
 
     let has_unread_reply = state.feedback_store.has_unread_reply();
-    let has_status_dot = state.focus_running || !state.live.shelf.is_empty() || has_unread_reply;
+    let has_status_dot = !state.live.shelf.is_empty() || has_unread_reply;
     let status_dot_color = if has_unread_reply {
         tokens.danger
     } else {
@@ -202,7 +276,7 @@ fn draw_compact_idle_notch(
             return Ok(());
         }
 
-        // Left: Crisp Time + optional Focus/Shelf status dot
+        // Left: Time and optional Shelf or feedback status dot
         let time_x = ubody.x + 12.0;
         let time_w = renderer.measure_text_width(&state.idle_time_str, &renderer.font_label);
         renderer.draw_text(

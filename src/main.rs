@@ -11,7 +11,10 @@ mod motion_preview;
 
 use crate::config::{AppConfig, LyricsLayout, MonitorMode, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
-use crate::state::{ActiveDrag, AppState, ControlsSubView, HitAction, SettingsSection, TabId, TodaySubView, FEEDBACK_LIMIT};
+use crate::state::{
+    ActiveDrag, AppState, CompactPage, ControlsSubView, HitAction, SettingsSection, TabId,
+    TodaySubView, FEEDBACK_LIMIT,
+};
 use crate::sys::fullscreen::{
     cursor_monitor, device_name_for_hmon, foreground_monitor, hmon_for_device,
     is_cursor_in_top_trigger, is_fullscreen_app_active, list_monitors, next_monitor_after,
@@ -47,7 +50,7 @@ use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HMONITOR, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, HMONITOR, PAINTSTRUCT};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
@@ -93,14 +96,14 @@ const WM_MOUSEHWHEEL: u32 = 0x020E;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
-struct HWheelSwipeGate {
+struct WheelSwipeGate {
     accum: f32,
     locked: bool,
     last_dir: i8,
     last_event: Option<Instant>,
 }
 
-impl HWheelSwipeGate {
+impl WheelSwipeGate {
     const fn new() -> Self {
         Self {
             accum: 0.0,
@@ -179,7 +182,8 @@ struct Runtime {
     wp_add_drop_active: Arc<AtomicBool>,
     shelf_drag_pending: Option<(Vec<String>, (f32, f32))>,
     render_retry_after: Option<Instant>,
-    hwheel_gate: HWheelSwipeGate,
+    hwheel_gate: WheelSwipeGate,
+    compact_wheel_gate: WheelSwipeGate,
     last_feedback_cooldown_shown: u64,
     last_reply_check: Option<Instant>,
     last_seasonal_check: Instant,
@@ -452,7 +456,8 @@ unsafe extern "system" fn wnd_proc(
                     wp_add_drop_active,
                     shelf_drag_pending: None,
                     render_retry_after: None,
-                    hwheel_gate: HWheelSwipeGate::new(),
+                    hwheel_gate: WheelSwipeGate::new(),
+                    compact_wheel_gate: WheelSwipeGate::new(),
                     last_feedback_cooldown_shown: 0,
                     last_reply_check,
                     last_seasonal_check: Instant::now(),
@@ -547,6 +552,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     rt.state.live = next;
                 }
+                rt.state.sync_compact_pages();
                 let power_banner_triggered = {
                     let info = rt.state.live.power.clone();
                     rt.state.sync_power_events(&info)
@@ -812,9 +818,12 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
+                if !rt.state.expanded {
+                    handle_compact_wheel(rt, lparam, -f32::from(delta));
+                    return;
+                }
                 let notches = -(delta as f32 / 120.0);
-                if rt.state.expanded
-                    && !rt.state.settings_open
+                if !rt.state.settings_open
                     && rt.state.active_tab == TabId::Controls
                     && rt.state.controls_view == ControlsSubView::AudioPicker
                 {
@@ -994,7 +1003,11 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                if !rt.state.expanded || rt.state.settings_open || rt.state.active_drag.is_some() {
+                if !rt.state.expanded {
+                    handle_compact_wheel(rt, lparam, delta);
+                    return;
+                }
+                if rt.state.settings_open || rt.state.active_drag.is_some() {
                     return;
                 }
                 // Suppress accidental horizontal/diagonal trackpad swipes from switching tabs
@@ -1132,6 +1145,7 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 rt.mouse_tracking = false;
+                rt.compact_wheel_gate.reset();
                 if rt.state.active_drag.is_none() && rt.state.update_hover(None) {
                     ensure_anim_timer(rt);
                 }
@@ -1779,9 +1793,48 @@ unsafe fn sync_window_visibility(rt: &mut Runtime) {
 fn needs_ambient_playback_pacing(rt: &Runtime) -> bool {
     rt.window_visible
         && rt.state.live.media.playing
-        && (!rt.state.expanded
-            || (!rt.state.settings_open
-                && matches!(rt.state.active_tab, TabId::Controls | TabId::Lyrics)))
+        && if rt.state.expanded {
+            !rt.state.settings_open && matches!(rt.state.active_tab, TabId::Controls | TabId::Lyrics)
+        } else {
+            rt.state.compact_page() == CompactPage::Media
+        }
+}
+
+unsafe fn handle_compact_wheel(rt: &mut Runtime, screen_pos: LPARAM, delta: f32) {
+    if !rt.window_visible
+        || rt.state.expand_progress > 0.0
+        || !rt.state.has_compact_pages()
+        || rt.state.is_focus_banner_active()
+        || rt.state.is_battery_banner_active()
+        || rt.state.is_dev_msg_banner_active()
+    {
+        rt.compact_wheel_gate.reset();
+        return;
+    }
+
+    // Wheel coordinates are signed screen pixels, including on monitors left of the primary.
+    let mut point = POINT {
+        x: (screen_pos.0 & 0xffff) as i16 as i32,
+        y: ((screen_pos.0 >> 16) & 0xffff) as i16 as i32,
+    };
+    if !ScreenToClient(rt.hwnd, &mut point).as_bool() {
+        return;
+    }
+    let x = rt.renderer.content_x(point.x as f32);
+    let y = point.y as f32 / rt.dpi_scale;
+    if !rt.state.hit_regions.iter().any(|region| {
+        region.action == HitAction::ExpandPill && region.rect.contains(x, y)
+    }) {
+        rt.compact_wheel_gate.reset();
+        return;
+    }
+
+    if let Some(direction) = rt.compact_wheel_gate.feed(delta, Instant::now()) {
+        let page = if direction > 0 { CompactPage::Focus } else { CompactPage::Media };
+        if rt.state.select_compact_page(page) {
+            ensure_anim_timer(rt);
+        }
+    }
 }
 
 unsafe fn set_ambient_timer(rt: &mut Runtime, enabled: bool) {
@@ -1956,7 +2009,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     }
     sync_live_power(rt);
     if rt.state.refresh_idle_clock()
-        && ((!rt.state.expanded && !rt.state.live.media.active)
+        && ((!rt.state.expanded && rt.state.compact_page() == CompactPage::Idle)
             || (rt.state.expanded && rt.state.active_tab == TabId::Today))
     {
         rt.state.dirty = true;
@@ -2035,6 +2088,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     if rt.state.focus_running && rt.state.step_focus_timer() {
         rt.state.dirty = true;
         if rt.state.is_focus_banner_active()
+            || (!rt.state.expanded && rt.window_visible && rt.state.compact_page() == CompactPage::Focus)
             || (rt.state.expanded && !rt.state.settings_open && rt.state.active_tab == TabId::Today)
         {
             ensure_anim_timer(rt);
@@ -3852,12 +3906,12 @@ unsafe fn handle_tray_command(cmd: u32) {
 
 #[cfg(test)]
 mod swipe_tests {
-    use super::HWheelSwipeGate;
+    use super::WheelSwipeGate;
     use std::time::{Duration, Instant};
 
     #[test]
     fn swipe_gate_fires_once_per_gesture_even_with_long_inertia() {
-        let mut gate = HWheelSwipeGate::new();
+        let mut gate = WheelSwipeGate::new();
         let mut now = Instant::now();
         let mut steps = Vec::new();
         // Long continuous right swipe + 1.5s inertia tail at 20ms intervals.

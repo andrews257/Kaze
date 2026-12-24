@@ -20,13 +20,24 @@ fn color_alpha(c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn amber_color(alpha: f32) -> D2D1_COLOR_F {
+pub(super) fn amber_color(alpha: f32) -> D2D1_COLOR_F {
     // Softer, less glaring amber for break mode across both appearances.
     rgba(235, 178, 56, alpha)
 }
 
 fn emerald_color(alpha: f32) -> D2D1_COLOR_F {
     rgba(52, 211, 153, alpha)
+}
+
+pub(super) fn countdown_text(secs: u32) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
 }
 
 fn format_compact_dur(secs: u32) -> String {
@@ -323,17 +334,10 @@ pub fn draw_focus_subview(
         let ease = clock_a * clock_a * (3.0 - 2.0 * clock_a);
         let clock_tokens = tokens.with_alpha(ease);
         let rem_secs = state.focus_phase_remaining_secs.ceil().max(0.0) as u32;
-        let hh = rem_secs / 3600;
-        let mm = (rem_secs % 3600) / 60;
-        let ss = rem_secs % 60;
-        let time_str = if hh > 0 {
-            format!("{hh}:{mm:02}:{ss:02}")
-        } else {
-            format!("{mm:02}:{ss:02}")
-        };
+        let time_str = countdown_text(rem_secs);
         let t_cx = hero_card.x + hero_card.w * 0.5;
         let t_cy = hero_card.y + 48.0 + (1.0 - ease) * 8.0;
-        let base_scale = if hh > 0 { 1.24 } else { 1.48 };
+        let base_scale = if rem_secs >= 3600 { 1.24 } else { 1.48 };
         let scale = base_scale * (0.92 + 0.08 * ease);
         renderer.fade(hero_card, ease, || -> Result<()> {
             let xf = renderer.push_scale_at(scale, t_cx, t_cy);
