@@ -15,6 +15,8 @@ use crate::state::{
     ActiveDrag, AppState, CompactPage, ControlsSubView, HitAction, SettingsSection, TabId,
     TodaySubView, FEEDBACK_LIMIT,
 };
+use crate::sys::adjustment::{AdjustmentDispatch, AdjustmentKind};
+use crate::sys::touchpad::TouchpadInput;
 use crate::sys::fullscreen::{
     cursor_monitor, device_name_for_hmon, foreground_monitor, hmon_for_device,
     is_cursor_in_top_trigger, is_fullscreen_app_active, list_monitors, next_monitor_after,
@@ -76,7 +78,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, PM_REMOVE, SPI_SETDESKWALLPAPER,
     SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, PCWSTR};
@@ -86,6 +88,12 @@ const TIMER_MONITOR: usize = 2;
 const TIMER_CARET: usize = 3;
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const HOTKEY_CYCLE_MONITOR_ID: i32 = 2;
+const LEVEL_HOTKEYS: [(i32, u32, AdjustmentKind, i32); 4] = [
+    (3, 0x26, AdjustmentKind::Volume, 5),
+    (4, 0x28, AdjustmentKind::Volume, -5),
+    (5, 0x27, AdjustmentKind::Brightness, 5),
+    (6, 0x25, AdjustmentKind::Brightness, -5),
+];
 const WM_HOTKEY: u32 = 0x0312;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -184,6 +192,8 @@ struct Runtime {
     render_retry_after: Option<Instant>,
     hwheel_gate: WheelSwipeGate,
     compact_wheel_gate: WheelSwipeGate,
+    touchpad: TouchpadInput,
+    adjustments: AdjustmentDispatch,
     last_feedback_cooldown_shown: u64,
     last_reply_check: Option<Instant>,
     last_seasonal_check: Instant,
@@ -430,6 +440,8 @@ unsafe extern "system" fn wnd_proc(
             let _ = SetTimer(hwnd, TIMER_MONITOR, 90, None);
 
             sync_global_hotkey(hwnd, &mut state);
+            sync_adjustment_hotkeys(hwnd, &mut state);
+            state.trackpad_registration_error = state.config.trackpad_edge_shortcuts && !TouchpadInput::register(hwnd, true);
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(Runtime {
                     hwnd,
@@ -458,6 +470,8 @@ unsafe extern "system" fn wnd_proc(
                     render_retry_after: None,
                     hwheel_gate: WheelSwipeGate::new(),
                     compact_wheel_gate: WheelSwipeGate::new(),
+                    touchpad: TouchpadInput::default(),
+                    adjustments: AdjustmentDispatch::default(),
                     last_feedback_cooldown_shown: 0,
                     last_reply_check,
                     last_seasonal_check: Instant::now(),
@@ -526,6 +540,7 @@ unsafe extern "system" fn wnd_proc(
                     if rt.state.active_drag == Some(ActiveDrag::Brightness) {
                         next.controls.brightness = rt.state.live.controls.brightness;
                     }
+                    reconcile_shortcut_levels(&mut rt.adjustments, &mut rt.state, &mut next);
                     next.power = read_power_status();
                     if let Some(notice) = next.notice.clone() {
                         if notice.id > rt.state.last_notice_id {
@@ -809,6 +824,28 @@ unsafe extern "system" fn wnd_proc(
             if let Some((paths, flag)) = pending_ole_drag {
                 let _ = start_ole_drag_out(&paths, &flag);
             }
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            RUNTIME.with(|cell| {
+                let Ok(mut borrow) = cell.try_borrow_mut() else { return; };
+                let Some(rt) = borrow.as_mut() else { return; };
+                if rt.state.config.trackpad_edge_shortcuts {
+                    if let Some(adjustments) = rt.touchpad.input(lparam) {
+                        for (kind, delta) in adjustments {
+                            if delta != 0 { adjust_level(rt, kind, delta); }
+                        }
+                    }
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() { rt.touchpad.device_changed(lparam); }
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1628,7 +1665,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            if id == HOTKEY_TOGGLE_ID {
+            if let Some((_, _, kind, delta)) = LEVEL_HOTKEYS.iter().find(|(hotkey_id, _, _, _)| *hotkey_id == id) {
+                RUNTIME.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    if let Some(rt) = borrow.as_mut().filter(|rt| rt.state.config.adjustment_hotkeys.modifiers().is_some()) {
+                        adjust_level(rt, *kind, *delta);
+                    }
+                });
+            } else if id == HOTKEY_TOGGLE_ID {
                 RUNTIME.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(rt) = borrow.as_mut() else {
@@ -1670,9 +1714,12 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
             let _ = UnregisterHotKey(hwnd, HOTKEY_CYCLE_MONITOR_ID);
+            for (id, _, _, _) in LEVEL_HOTKEYS { let _ = UnregisterHotKey(hwnd, id); }
+            TouchpadInput::register(hwnd, false);
             RUNTIME.with(|cell| {
-                if let Ok(borrow) = cell.try_borrow() {
-                    if let Some(rt) = borrow.as_ref() {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
                         rt.state.save_focus_timer_state();
                     }
                 }
@@ -1796,7 +1843,7 @@ fn needs_ambient_playback_pacing(rt: &Runtime) -> bool {
         && if rt.state.expanded {
             !rt.state.settings_open && matches!(rt.state.active_tab, TabId::Controls | TabId::Lyrics)
         } else {
-            rt.state.compact_page() == CompactPage::Media
+            rt.state.compact_page() == CompactPage::Media && rt.state.active_adjustment().is_none()
         }
 }
 
@@ -1807,6 +1854,7 @@ unsafe fn handle_compact_wheel(rt: &mut Runtime, screen_pos: LPARAM, delta: f32)
         || rt.state.is_focus_banner_active()
         || rt.state.is_battery_banner_active()
         || rt.state.is_dev_msg_banner_active()
+        || rt.state.active_adjustment().is_some()
     {
         rt.compact_wheel_gate.reset();
         return;
@@ -1936,6 +1984,9 @@ fn maybe_check_feedback_replies(rt: &mut Runtime, force: bool) {
 }
 
 unsafe fn tick_monitor(rt: &mut Runtime) {
+    rt.touchpad.check_release();
+    rt.adjustments.flush(&rt.worker.tx, Instant::now(), false);
+    let shortcut_expired = rt.state.refresh_adjustment();
     if let Some(refresh_list) = PENDING_DISPLAY_REFRESH.with(|flag| flag.take()) {
         refresh_target_monitor(rt, refresh_list);
     }
@@ -1999,7 +2050,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
             }
         }
     }
-    if rt.state.refresh_lyrics_hold()
+    if shortcut_expired || rt.state.refresh_lyrics_hold()
         || rt.state.refresh_battery_banner()
         || rt.state.refresh_focus_banner()
         || rt.state.refresh_toast()
@@ -2020,6 +2071,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         && !rt.state.is_lyrics_sticky()
         && !rt.state.is_battery_banner_active()
         && !rt.state.is_focus_banner_active()
+        && rt.state.active_adjustment().is_none()
         && matches!(
             rt.state.config.visibility_mode,
             VisibilityMode::SmartFullscreenHide | VisibilityMode::AutoHideTopHover
@@ -2193,6 +2245,9 @@ unsafe fn commit_target_monitor(
     rt.dpi_scale = dpi_scale;
     rt.state.active_monitor_device = device_name_for_hmon(target_hmon).unwrap_or_default();
     if changed_hmon && rt.state.brightness_monitor_override.is_none() {
+        rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
+        rt.adjustments.forget(AdjustmentKind::Brightness);
+        rt.state.live.brightness_target = None;
         let is_primary = rt
             .state
             .monitors
@@ -2296,6 +2351,101 @@ unsafe fn sync_global_hotkey(hwnd: HWND, state: &mut AppState) {
         HOT_KEY_MODIFIERS(MOD_CONTROL | MOD_ALT | MOD_NOREPEAT),
         VK_M,
     );
+}
+
+unsafe fn sync_adjustment_hotkeys(hwnd: HWND, state: &mut AppState) {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_HOTKEY_ALREADY_REGISTERED};
+    use windows::core::HRESULT;
+    state.adjustment_hotkey_error = None;
+    for (id, vk, _, _) in LEVEL_HOTKEYS {
+        let _ = UnregisterHotKey(hwnd, id);
+        if let Some(modifiers) = state.config.adjustment_hotkeys.modifiers() {
+            if let Err(error) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(modifiers), vk) {
+                let message = if error.code() == HRESULT::from_win32(ERROR_HOTKEY_ALREADY_REGISTERED.0) {
+                    "Some keys already in use"
+                } else if error.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+                    "Windows blocked shortcut registration"
+                } else {
+                    "Could not register some shortcuts"
+                };
+                state.adjustment_hotkey_error = Some(message);
+            }
+        }
+    }
+}
+
+fn reconcile_shortcut_levels(
+    dispatch: &mut AdjustmentDispatch,
+    state: &mut AppState,
+    next: &mut crate::sys::worker::LiveSnapshot,
+) {
+    for kind in [AdjustmentKind::Volume, AdjustmentKind::Brightness] {
+        let waiting = dispatch.waiting(kind);
+        let Some(request) = *waiting else { continue; };
+        let result = match kind {
+            AdjustmentKind::Volume => next.shortcut_volume,
+            AdjustmentKind::Brightness => next.shortcut_brightness,
+        };
+        if result.sequence < request.sequence {
+            match kind {
+                AdjustmentKind::Volume => {
+                    next.audio.volume = state.live.audio.volume;
+                    next.audio.muted = state.live.audio.muted;
+                }
+                AdjustmentKind::Brightness => next.controls.brightness = state.live.controls.brightness,
+            }
+        } else {
+            *waiting = None;
+            if !result.applied && state.active_adjustment().is_none() {
+                state.show_adjustment(kind, None);
+            } else if let Some(feedback) = state.adjustment_feedback.as_mut().filter(|feedback| feedback.kind == kind) {
+                feedback.percent = if result.applied {
+                    match kind {
+                        AdjustmentKind::Volume => Some(if next.audio.muted { 0 } else { (next.audio.volume * 100.0).round() as u8 }),
+                        AdjustmentKind::Brightness => next.controls.brightness,
+                    }
+                } else { None };
+            }
+        }
+    }
+}
+
+fn brightness_shortcut_target(rt: &Runtime) -> Option<(isize, bool)> {
+    if let Some(device) = rt.state.brightness_monitor_override.as_deref() {
+        let monitor = rt.state.monitors.iter().find(|monitor| monitor.device_name.eq_ignore_ascii_case(device))?;
+        let handle = hmon_for_device(device)?;
+        Some((handle.0 as isize, monitor.is_primary))
+    } else {
+        let primary = rt.state.monitors.iter().find(|monitor| monitor.device_name.eq_ignore_ascii_case(&rt.state.active_monitor_device))
+            .is_some_and(|monitor| monitor.is_primary);
+        Some((rt.target_hmon.0 as isize, primary))
+    }
+}
+
+unsafe fn adjust_level(rt: &mut Runtime, kind: AdjustmentKind, delta: i32) {
+    if rt.state.active_drag.is_some() { return; }
+    let (current, monitor) = match kind {
+        AdjustmentKind::Volume => (Some(if rt.state.live.audio.muted { 0 } else { (rt.state.live.audio.volume * 100.0).round() as u8 }), None),
+        AdjustmentKind::Brightness => {
+            let monitor = brightness_shortcut_target(rt);
+            (rt.state.live.controls.brightness.filter(|_| monitor.is_some() && monitor == rt.state.live.brightness_target), monitor)
+        }
+    };
+    let percent = current.map(|current| (i32::from(current) + delta).clamp(0, 100) as u8);
+    if let Some(value) = percent.filter(|value| Some(*value) != current) {
+        match kind {
+            AdjustmentKind::Volume => {
+                rt.state.live.audio.volume = value as f32 / 100.0;
+                if value > 0 { rt.state.live.audio.muted = false; }
+            }
+            AdjustmentKind::Brightness => rt.state.live.controls.brightness = Some(value),
+        }
+        rt.adjustments.stage(kind, value, monitor);
+        rt.adjustments.flush(&rt.worker.tx, Instant::now(), false);
+    }
+    rt.state.show_adjustment(kind, percent);
+    ensure_visible(rt);
+    ensure_anim_timer(rt);
 }
 
 fn handle_common_text_keydown(
@@ -2771,6 +2921,22 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::SetAdjustmentHotkeys(hotkeys) => {
+            rt.state.config.adjustment_hotkeys = hotkeys;
+            sync_adjustment_hotkeys(rt.hwnd, &mut rt.state);
+            rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleTrackpadEdgeShortcuts => {
+            let enabled = !rt.state.config.trackpad_edge_shortcuts;
+            rt.state.config.trackpad_edge_shortcuts = enabled;
+            rt.state.trackpad_registration_error = !TouchpadInput::register(rt.hwnd, enabled) && enabled;
+            rt.touchpad = TouchpadInput::default();
+            rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
         HitAction::SetPreferredMonitor(idx) => {
             // Use the snapshot shown when the row was clicked (avoids index mismatch on hot-plug).
             match idx {
@@ -2826,6 +2992,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::VolumeSlider => {
+            rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
+            rt.adjustments.forget(AdjustmentKind::Volume);
             rt.state.active_drag = Some(ActiveDrag::Volume);
             // Set target without snapping volume_anim so clicking empty track animates smoothly;
             // dragging snaps 1:1 in handle_drag_move.
@@ -2855,6 +3023,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::BrightnessSlider => {
+            rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
+            rt.adjustments.forget(AdjustmentKind::Brightness);
             rt.state.active_drag = Some(ActiveDrag::Brightness);
             if let Some(t) = AppState::vertical_slider_ratio(rt.state.brightness_slider_rect, dip_y) {
                 let pct = (t * 100.0).round() as u8;
@@ -2883,6 +3053,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                     rt.state.brightness_monitor_override = Some(dev.clone());
                 }
                 if let Some(hmon) = hmon_for_device(&dev) {
+                    rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
+                    rt.adjustments.forget(AdjustmentKind::Brightness);
+                    rt.state.live.brightness_target = None;
                     let _ = rt.worker.tx.send(SystemCommand::SetTargetMonitor {
                         hmon_raw: hmon.0 as isize,
                         is_primary,
@@ -3347,6 +3520,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::ToggleMute => {
+            rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
+            rt.adjustments.forget(AdjustmentKind::Volume);
             // Optimistically flip mute so the volume bar starts gliding smoothly on frame 0.
             rt.state.live.audio.muted = !rt.state.live.audio.muted;
             rt.state.dirty = true;

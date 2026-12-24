@@ -151,6 +151,34 @@ impl Default for ToggleHotkey {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdjustmentHotkeys {
+    #[default]
+    CtrlAlt,
+    CtrlAltShift,
+    Off,
+}
+
+impl AdjustmentHotkeys {
+    pub const ALL: [Self; 3] = [Self::CtrlAlt, Self::CtrlAltShift, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAlt => "Ctrl+Alt",
+            Self::CtrlAltShift => "Ctrl+Alt+Shift",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn modifiers(self) -> Option<u32> {
+        match self {
+            Self::CtrlAlt => Some(0x0001 | 0x0002),
+            Self::CtrlAltShift => Some(0x0001 | 0x0002 | 0x0004),
+            Self::Off => None,
+        }
+    }
+}
+
 impl ToggleHotkey {
     pub const ALL: [Self; 4] = [
         Self::CtrlShiftSpace,
@@ -262,6 +290,8 @@ pub struct AppConfig {
     pub lyrics_backdrop: LyricsBackdrop,
     /// Global shortcut to expand or collapse Kaze from anywhere.
     pub toggle_hotkey: ToggleHotkey,
+    pub adjustment_hotkeys: AdjustmentHotkeys,
+    pub trackpad_edge_shortcuts: bool,
     /// Which monitor Kaze appears on (`FollowActive` by default).
     pub monitor_mode: MonitorMode,
     /// Optional Win32 display device name (e.g. `\\.\DISPLAY2`) to pin Kaze to when `monitor_mode` is `Pinned`.
@@ -294,6 +324,8 @@ impl Default for AppConfig {
             lyrics_layout: LyricsLayout::Stacked,
             lyrics_backdrop: LyricsBackdrop::Aura,
             toggle_hotkey: ToggleHotkey::CtrlShiftSpace,
+            adjustment_hotkeys: AdjustmentHotkeys::default(),
+            trackpad_edge_shortcuts: true,
             monitor_mode: MonitorMode::FollowActive,
             preferred_monitor: None,
             last_reported_version: None,

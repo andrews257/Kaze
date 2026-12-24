@@ -1,7 +1,8 @@
 use crate::config::{
     AppConfig, AppearanceMode, LyricsBackdrop, LyricsLayout, MonitorMode, Posture, RgbColor,
-    ToggleHotkey, VisibilityMode,
+    AdjustmentHotkeys, ToggleHotkey, VisibilityMode,
 };
+use crate::sys::adjustment::AdjustmentKind;
 use crate::sys::clipboard::ClipboardFilter;
 use crate::sys::fullscreen::{resolve_monitor_index, MonitorEntry};
 use crate::sys::lyrics::LyricOffsetStore;
@@ -450,23 +451,25 @@ pub enum SettingsChoice {
     LyricsBackdrop,
     Visibility,
     Hotkey,
+    AdjustmentHotkey,
     FeedbackKind,
 }
 
 impl SettingsChoice {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Posture,
         Self::Theme,
         Self::LyricsBackdrop,
         Self::Visibility,
         Self::Hotkey,
+        Self::AdjustmentHotkey,
         Self::FeedbackKind,
     ];
 
     fn section(self) -> SettingsSection {
         match self {
             Self::Posture | Self::Theme | Self::LyricsBackdrop => SettingsSection::Appearance,
-            Self::Visibility | Self::Hotkey => SettingsSection::Behavior,
+            Self::Visibility | Self::Hotkey | Self::AdjustmentHotkey => SettingsSection::Behavior,
             Self::FeedbackKind => SettingsSection::Feedback,
         }
     }
@@ -496,6 +499,7 @@ impl SettingsChoice {
                 ToggleHotkey::CtrlShiftU => 2.0,
                 ToggleHotkey::Off => 3.0,
             },
+            Self::AdjustmentHotkey => config.adjustment_hotkeys as usize as f32,
             Self::FeedbackKind => feedback_kind as usize as f32,
         }
     }
@@ -506,6 +510,28 @@ pub struct UiToast {
     pub message: String,
     pub is_error: bool,
     pub until: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdjustmentFeedback {
+    pub kind: AdjustmentKind,
+    pub percent: Option<u8>,
+    pub started: Instant,
+    pub until: Instant,
+}
+
+impl AdjustmentFeedback {
+    pub fn alpha(self, now: Instant) -> f32 {
+        let enter = (now.saturating_duration_since(self.started).as_secs_f32() / 0.14).clamp(0.0, 1.0);
+        let leave = (self.until.saturating_duration_since(now).as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let t = enter.min(leave);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn animating(self, now: Instant) -> bool {
+        now < self.until && (now.saturating_duration_since(self.started) < Duration::from_millis(140)
+            || self.until.saturating_duration_since(now) < Duration::from_millis(160))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -527,6 +553,8 @@ pub enum HitAction {
     Collapse,
     SetVisibility(VisibilityMode),
     SetToggleHotkey(ToggleHotkey),
+    SetAdjustmentHotkeys(AdjustmentHotkeys),
+    ToggleTrackpadEdgeShortcuts,
     SetPreferredMonitor(usize),
     SetPosture(Posture),
     SetAppearanceMode(AppearanceMode),
@@ -963,6 +991,9 @@ pub struct AppState {
     pub update_prompt_pending: bool,
     pub update_prompt_active: bool,
     pub hotkey_error: Option<String>,
+    pub adjustment_hotkey_error: Option<&'static str>,
+    pub trackpad_registration_error: bool,
+    pub adjustment_feedback: Option<AdjustmentFeedback>,
     pub monitors: Vec<MonitorEntry>,
     pub monitor_pill: StretchyPill,
     pub text_edit: TextEdit,
@@ -1305,6 +1336,9 @@ impl AppState {
             update_prompt_pending: false,
             update_prompt_active: false,
             hotkey_error: None,
+            adjustment_hotkey_error: None,
+            trackpad_registration_error: false,
+            adjustment_feedback: None,
             monitors: Vec::new(),
             monitor_pill: StretchyPill::new(0.0, 1.0),
             text_edit: TextEdit::default(),
@@ -2087,6 +2121,9 @@ impl AppState {
     }
 
     pub fn compact_target_size(&self) -> (f32, f32) {
+        if self.active_adjustment().is_some() {
+            return (metrics::COMPACT_ADJUSTMENT_WIDTH, metrics::COMPACT_ADJUSTMENT_HEIGHT);
+        }
         if self.is_focus_banner_active() {
             return (
                 metrics::COMPACT_FOCUS_BANNER_WIDTH,
@@ -2463,6 +2500,7 @@ impl AppState {
             || self.is_battery_banner_active()
             || self.is_dev_msg_banner_active()
             || self.is_focus_banner_active()
+            || self.active_adjustment().is_some()
         {
             return false;
         }
@@ -2900,6 +2938,7 @@ impl AppState {
             || self.spring_focus_break_dur_num.is_moving(1.0, 0.004)
             || focus_anim_moving
             || self.is_focus_banner_active()
+            || (self.adjustment_overlay_visible() && self.active_adjustment().is_some_and(|feedback| feedback.animating(Instant::now())))
             || (self.focus_running
                 && self.expanded
                 && !self.settings_open
@@ -3027,6 +3066,40 @@ impl AppState {
                 .focus_banner_until
                 .map(|u| Instant::now() < u)
                 .unwrap_or(false)
+    }
+
+    pub fn active_adjustment(&self) -> Option<AdjustmentFeedback> {
+        self.adjustment_feedback.filter(|feedback| Instant::now() < feedback.until)
+    }
+
+    pub fn show_adjustment(&mut self, kind: AdjustmentKind, percent: Option<u8>) {
+        let now = Instant::now();
+        let started = self.active_adjustment().filter(|feedback| feedback.kind == kind)
+            .map_or(now, |feedback| feedback.started);
+        self.adjustment_feedback = Some(AdjustmentFeedback {
+            kind, percent, started, until: now + Duration::from_millis(1250),
+        });
+        self.dirty = true;
+    }
+
+    pub fn adjustment_overlay_visible(&self) -> bool {
+        let Some(feedback) = self.active_adjustment() else { return false; };
+        if !self.expanded || self.settings_open || self.active_tab != TabId::Controls || self.update_prompt_active {
+            return true;
+        }
+        match self.controls_view {
+            ControlsSubView::Main => false,
+            ControlsSubView::AudioPicker => feedback.kind != AdjustmentKind::Volume,
+            _ => true,
+        }
+    }
+
+    pub fn refresh_adjustment(&mut self) -> bool {
+        if self.adjustment_feedback.is_some() && self.active_adjustment().is_none() {
+            self.adjustment_feedback = None;
+            self.dirty = true;
+            true
+        } else { false }
     }
 
     pub fn trigger_focus_banner(&mut self, kind: FocusBannerKind, duration_ms: u64) {
@@ -3477,7 +3550,8 @@ impl AppState {
         let banner_expired = self.refresh_battery_banner();
         let focus_banner_expired = self.refresh_focus_banner();
         let dev_banner_expired = self.refresh_dev_msg_banner();
-        let mut any_moved = hold_expired || banner_expired || focus_banner_expired || dev_banner_expired;
+        let adjustment_expired = self.refresh_adjustment();
+        let mut any_moved = hold_expired || banner_expired || focus_banner_expired || dev_banner_expired || adjustment_expired;
         if self.is_battery_banner_active() {
             self.battery_anim_phase = (self.battery_anim_phase + dt * 4.2) % std::f32::consts::TAU;
             any_moved = true;
@@ -4498,6 +4572,31 @@ mod tests {
             advance(&mut state, 60);
         }
         assert_eq!(state.anim_w, paired_media_width);
+    }
+
+    #[test]
+    fn adjustment_feedback_reveals_hidden_notch_and_restores_selected_page() {
+        use crate::config::VisibilityMode;
+        use crate::sys::adjustment::AdjustmentKind;
+        let mut state = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, ..Default::default() });
+        state.toggle_focus_timer();
+        state.live.media.active = true;
+        assert!(state.select_compact_page(CompactPage::Focus));
+        assert!(state.should_hide());
+        state.show_adjustment(AdjustmentKind::Brightness, Some(65));
+        assert!(!state.should_hide());
+        assert_eq!(state.compact_target_size().0, super::metrics::COMPACT_ADJUSTMENT_WIDTH);
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+        state.expanded = true;
+        state.active_tab = TabId::Controls;
+        assert!(!state.adjustment_overlay_visible());
+        state.active_tab = TabId::Today;
+        assert!(state.adjustment_overlay_visible());
+        state.expanded = false;
+        state.adjustment_feedback.as_mut().unwrap().until = Instant::now() - Duration::from_millis(1);
+        assert!(state.refresh_adjustment());
+        assert!(state.should_hide());
+        assert_eq!(state.compact_target_size().0, super::metrics::COMPACT_TIMER_WIDTH);
     }
 
     #[test]

@@ -376,6 +376,8 @@ pub mod metrics {
     pub const COMPACT_TIMER_WIDTH: f32 = 208.0;
     pub const COMPACT_TIMER_HEIGHT: f32 = COMPACT_MEDIA_HEIGHT;
     pub const COMPACT_PAGE_INDICATOR_WIDTH: f32 = 18.0;
+    pub const COMPACT_ADJUSTMENT_WIDTH: f32 = 218.0;
+    pub const COMPACT_ADJUSTMENT_HEIGHT: f32 = 38.0;
     /// Uniform scale multiplier for the compact notch when hovered.
     pub const COMPACT_MEDIA_HOVER_SCALE: f32 = 1.14;
     pub const NAV_BAR_HEIGHT: f32 = 48.0;

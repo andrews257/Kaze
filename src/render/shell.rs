@@ -3,8 +3,9 @@ use crate::render::{
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
 use crate::state::{
-    AppState, BatteryBannerKind, CompactPage, FocusPhase, HitAction, HitRegion, PanelView, RectF, TabId,
+    AdjustmentFeedback, AppState, BatteryBannerKind, CompactPage, FocusPhase, HitAction, HitRegion, PanelView, RectF, TabId,
 };
+use crate::sys::adjustment::AdjustmentKind;
 use crate::sys::updater::UpdateStatus;
 use crate::theme::{metrics, rgba, ThemeTokens};
 use std::time::Instant;
@@ -23,6 +24,13 @@ pub fn draw_compact_notch(
         rect: body,
         action: HitAction::ExpandPill,
     });
+
+    if let Some(feedback) = state.active_adjustment() {
+        let alpha = feedback.alpha(Instant::now()) * ((body.w - 100.0) / 90.0).clamp(0.0, 1.0);
+        let width = body.w.min(metrics::COMPACT_ADJUSTMENT_WIDTH);
+        let row = RectF::new(body.x + (body.w - width) * 0.5, body.y, width, body.h);
+        return renderer.fade(body, alpha, || draw_adjustment_meter(renderer, tokens, row, feedback));
+    }
 
     if state.is_dev_msg_banner_active() {
         return draw_compact_dev_message_banner(renderer, state, tokens, body);
@@ -103,6 +111,41 @@ pub fn draw_compact_notch(
         state.hit_regions.truncate(hit_start);
     }
     res
+}
+
+fn draw_adjustment_meter(
+    renderer: &GlassRenderer,
+    tokens: &ThemeTokens,
+    row: RectF,
+    feedback: AdjustmentFeedback,
+) -> Result<()> {
+    let cy = row.y + row.h * 0.5;
+    let level = feedback.percent.unwrap_or(0) as f32 / 100.0;
+    match feedback.kind {
+        AdjustmentKind::Brightness => icons::draw_sun_level(renderer, row.x + 19.0, cy, level, tokens.text_primary)?,
+        AdjustmentKind::Volume => icons::draw_speaker_level(renderer, row.x + 19.0, cy, level == 0.0, level, tokens.text_primary)?,
+    }
+
+    if let Some(percent) = feedback.percent {
+        let bar = RectF::new(row.x + 36.0, cy - 2.5, (row.w - 82.0).max(0.0), 5.0);
+        let track = D2D1_COLOR_F { a: 0.19, ..tokens.text_primary };
+        renderer.draw_rounded_card(bar, 2.5, track, None)?;
+        let fill_width = bar.w * level;
+        if fill_width > 0.0 {
+            let fill = RectF::new(bar.x, bar.y, fill_width, bar.h);
+            renderer.draw_rounded_card(fill, 2.5_f32.min(fill_width * 0.5), lerp_color(tokens.text_primary, tokens.accent, 0.68), None)?;
+        }
+        renderer.draw_text(&format!("{percent}%"), &renderer.font_label,
+            RectF::new(row.x + row.w - 41.0, row.y, 29.0, row.h), tokens.text_primary, TextAlign::RightCenter)?;
+    } else {
+        let label = match feedback.kind {
+            AdjustmentKind::Brightness => "Brightness unavailable",
+            AdjustmentKind::Volume => "Volume unavailable",
+        };
+        renderer.draw_text(label, &renderer.font_small, RectF::new(row.x + 35.0, row.y, (row.w - 43.0).max(0.0), row.h),
+            tokens.text_secondary, TextAlign::LeftCenter)?;
+    }
+    Ok(())
 }
 
 pub(super) fn compact_page_row(body: RectF, paged: bool) -> (RectF, f32) {
@@ -1085,8 +1128,27 @@ pub fn draw_expanded_shell(
     if result.is_ok() {
         draw_toast_overlay(renderer, state, tokens, body)?;
         draw_focus_toast_overlay(renderer, state, tokens, body)?;
+        draw_adjustment_overlay(renderer, state, tokens, body)?;
     }
     result
+}
+
+fn draw_adjustment_overlay(renderer: &GlassRenderer, state: &AppState, tokens: &ThemeTokens, body: RectF) -> Result<()> {
+    let Some(feedback) = state.active_adjustment().filter(|_| state.adjustment_overlay_visible()) else { return Ok(()); };
+    let alpha = feedback.alpha(Instant::now());
+    if alpha <= 0.01 { return Ok(()); }
+    let bottom = 12.0 + if state.active_toast().is_some() { 36.0 } else { 0.0 }
+        + if state.is_focus_banner_active() { 36.0 } else { 0.0 };
+    let width = metrics::COMPACT_ADJUSTMENT_WIDTH;
+    let pill = RectF::new(body.x + (body.w - width) * 0.5, body.y + body.h - 34.0 - bottom + (1.0 - alpha) * 8.0, width, 34.0);
+    renderer.fade(pill, alpha, || {
+        let glass = 1.0 - tokens.oled_t.clamp(0.0, 1.0);
+        let top = lerp_color(rgba(14, 14, 17, 0.96), rgba(20, 24, 34, 0.94), glass);
+        let bottom = lerp_color(rgba(7, 7, 10, 0.98), rgba(12, 15, 22, 0.96), glass);
+        let rim = D2D1_COLOR_F { a: glass * 0.32, ..tokens.accent };
+        renderer.draw_glass_card(pill, 17.0, top, bottom, rim, rgba(255, 255, 255, 0.08 * glass))?;
+        draw_adjustment_meter(renderer, tokens, pill, feedback)
+    })
 }
 
 fn draw_update_prompt(

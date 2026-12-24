@@ -1,5 +1,6 @@
 use crate::config::RgbColor;
 use crate::render::extract_average_accent;
+use crate::sys::adjustment::{AdjustmentBatch, LevelResult};
 use crate::sys::apps::{AppItem, AppsCatalog};
 use crate::sys::audio::{
     set_default_audio_device, set_master_volume, set_mic_volume, toggle_mic_mute, toggle_mute,
@@ -7,9 +8,9 @@ use crate::sys::audio::{
 };
 use crate::sys::clipboard::{ClipboardEntry, ClipboardStore};
 use crate::sys::controls::{
-    connect_wifi_network, monitor_supports_brightness, pair_bluetooth_device, read_brightness,
+    brightness_target_matches, connect_wifi_network, monitor_supports_brightness, pair_bluetooth_device, read_brightness,
     read_controls_snapshot, scan_bluetooth_devices, scan_wifi_networks, set_brightness,
-    set_keep_awake, set_target_brightness_monitor, toggle_bluetooth_device, toggle_dark_mode,
+    set_brightness_for_monitor, set_keep_awake, set_target_brightness_monitor, toggle_bluetooth_device, toggle_dark_mode,
     toggle_night_light, toggle_radio, BluetoothDeviceItem, ControlsSnapshot, WifiNetwork,
 };
 use crate::sys::lyrics::{fetch_synced_lyrics_outcome, LyricLine, LyricsFetchOutcome, TrackLyrics};
@@ -115,6 +116,7 @@ fn command_forces_refresh(cmd: &SystemCommand) -> bool {
             | SystemCommand::SetVolume(_)
             | SystemCommand::SetMicVolume(_)
             | SystemCommand::SetBrightness(_)
+            | SystemCommand::ApplyShortcutLevels(_)
             | SystemCommand::SetTargetMonitor { .. }
             | SystemCommand::ProbeBrightnessMonitors(_)
     )
@@ -180,6 +182,7 @@ pub enum SystemCommand {
     ToggleKeepAwake,
     ToggleKeepScreenOn,
     SetBrightness(u8),
+    ApplyShortcutLevels(Arc<Mutex<AdjustmentBatch>>),
     SetTargetMonitor { hmon_raw: isize, is_primary: bool },
     ProbeBrightnessMonitors(Vec<(String, isize, bool)>),
     ScanWifi(bool),
@@ -262,6 +265,9 @@ pub struct LiveSnapshot {
     pub picker_feedback: Option<PickerFeedback>,
     pub notice: Option<UiNotice>,
     pub city_search: CitySearchResult,
+    pub shortcut_volume: LevelResult,
+    pub shortcut_brightness: LevelResult,
+    pub brightness_target: Option<(isize, bool)>,
 }
 
 pub struct SystemWorker {
@@ -425,8 +431,10 @@ impl SystemWorker {
 
                 let mut force_refresh = false;
                 let mut media_wake = false;
+                let mut shortcut_updated = false;
                 match rx.recv_timeout(timeout) {
                     Ok(cmd) => {
+                        shortcut_updated |= matches!(cmd, SystemCommand::ApplyShortcutLevels(_) | SystemCommand::SetTargetMonitor { .. });
                         if matches!(cmd, SystemCommand::MediaWake | SystemCommand::MediaSeek(_)) {
                             media_wake = true;
                         } else if command_forces_refresh(&cmd) {
@@ -462,7 +470,9 @@ impl SystemWorker {
                             &snap_clone,
                             hwnd_raw,
                         );
-                        while let Ok(extra) = rx.try_recv() {
+                        while !shortcut_updated {
+                            let Ok(extra) = rx.try_recv() else { break; };
+                            shortcut_updated |= matches!(extra, SystemCommand::ApplyShortcutLevels(_) | SystemCommand::SetTargetMonitor { .. });
                             if matches!(extra, SystemCommand::MediaWake | SystemCommand::MediaSeek(_)) {
                                 media_wake = true;
                             } else if command_forces_refresh(&extra) {
@@ -528,7 +538,7 @@ impl SystemWorker {
                     || (last_slow_poll.elapsed() >= Duration::from_millis(1800)
                         && (is_ui_open || last_slow_poll.elapsed() >= Duration::from_secs(5)));
 
-                let audio_polled = do_slow || force_refresh || is_visible || is_ui_open;
+                let audio_polled = do_slow || force_refresh || shortcut_updated || is_visible || is_ui_open;
                 let mut audio = if audio_polled {
                     let polled = audio_poller.poll(do_slow);
                     last_audio = polled.clone();
@@ -878,6 +888,7 @@ impl SystemWorker {
 
                 let pos_sec = media.position_secs.floor() as i64;
                 let changed = force_refresh
+                    || shortcut_updated
                     || media_wake
                     || do_stats
                     || clip_captured
@@ -1162,12 +1173,42 @@ impl SystemWorker {
                 set_brightness(b);
                 controls.brightness = Some(b.min(100));
             }
+            SystemCommand::ApplyShortcutLevels(pending) => {
+                let batch = pending.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default();
+                if let Some(request) = batch.volume {
+                    let applied = set_master_volume(request.percent as f32 / 100.0);
+                    if let Ok(mut guard) = snap.lock() {
+                        guard.shortcut_volume = LevelResult { sequence: request.sequence, applied };
+                        if applied {
+                            guard.audio.volume = request.percent as f32 / 100.0;
+                            if request.percent > 1 { guard.audio.muted = false; }
+                        }
+                    }
+                }
+                if let Some(request) = batch.brightness {
+                    let applied = request.monitor.is_some_and(|(raw, primary)| {
+                        let applied = set_brightness_for_monitor(raw, primary, request.percent);
+                        if brightness_target_matches(raw, primary) {
+                            controls.brightness = if applied { Some(request.percent) } else { read_brightness() };
+                        }
+                        applied
+                    });
+                    if let Ok(mut guard) = snap.lock() {
+                        guard.shortcut_brightness = LevelResult { sequence: request.sequence, applied };
+                        if request.monitor == guard.brightness_target { guard.controls.brightness = controls.brightness; }
+                    }
+                }
+            }
             SystemCommand::SetTargetMonitor {
                 hmon_raw,
                 is_primary,
             } => {
                 set_target_brightness_monitor(hmon_raw, is_primary);
                 controls.brightness = read_brightness();
+                if let Ok(mut guard) = snap.lock() {
+                    guard.brightness_target = Some((hmon_raw, is_primary));
+                    guard.controls.brightness = controls.brightness;
+                }
             }
             SystemCommand::ProbeBrightnessMonitors(candidates) => {
                 let snap_c = Arc::clone(snap);

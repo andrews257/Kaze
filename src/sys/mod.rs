@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod adjustment;
 pub mod audio;
 pub mod clipboard;
 pub mod controls;
@@ -13,6 +14,7 @@ pub mod startup;
 pub mod stats;
 pub mod timer_sound;
 pub mod today;
+pub mod touchpad;
 pub mod tray;
 pub mod tray_glyphs;
 pub mod updater;

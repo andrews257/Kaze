@@ -1153,6 +1153,7 @@ impl GlassRenderer {
         let (cw, ch) = state.compact_origin;
         let compact = RectF::new((body.w - cw) * 0.5, body.y, cw, ch);
         let shared_art = t < 1.0 && state.compact_page() == CompactPage::Media
+            && state.active_adjustment().is_none()
             && matches!(state.panel_view(), PanelView::Lyrics(crate::config::LyricsLayout::Split))
             && state.previous_view.is_none();
         let moving_cover = shared_art.then(|| {

@@ -1,4 +1,4 @@
-use crate::config::{AppearanceMode, LyricsBackdrop, Posture, ToggleHotkey, VisibilityMode, ACCENT_PRESETS};
+use crate::config::{AdjustmentHotkeys, AppearanceMode, LyricsBackdrop, Posture, ToggleHotkey, VisibilityMode, ACCENT_PRESETS};
 use crate::render::{draw_gear_icon, icons, lerp_color, GlassRenderer, SelectionIndicator, TextAlign};
 use crate::state::{
     ActiveDrag, AppState, FeedbackKind, HitAction, HitRegion, RectF, SettingsChoice, SettingsSection,
@@ -472,11 +472,12 @@ impl SettingsView<'_> {
         let vis_h = 212.0;
         let startup_h = 158.0;
         let hk_h = 84.0;
+        let adjustments_h = 140.0;
         let mon_rows = 2 + state.monitors.len();
         let mon_row_h = 40.0;
         let mon_stride = 45.0;
         let mon_h = 40.0 + (mon_rows as f32) * mon_stride;
-        let total_h = vis_h + GAP + startup_h + GAP + hk_h + GAP + mon_h;
+        let total_h = vis_h + GAP + startup_h + GAP + hk_h + GAP + adjustments_h + GAP + mon_h;
 
         state.behavior_max_scroll = (total_h - page.h).max(0.0);
         state.behavior_scroll_target = state
@@ -615,7 +616,29 @@ impl SettingsView<'_> {
                 )?;
             }
 
-            let mon_card = RectF::new(page.x, hk_card.y + hk_card.h + GAP, page.w, mon_h);
+            let adjustments = RectF::new(page.x, hk_card.y + hk_card.h + GAP, page.w, adjustments_h);
+            self.panel(adjustments)?;
+            self.label("Brightness & volume shortcuts", RectF::new(x, adjustments.y + 6.0, w, 22.0))?;
+            if let Some(message) = state.adjustment_hotkey_error {
+                r.draw_text(message, &r.font_small, RectF::new(x + 186.0, adjustments.y + 6.0, w - 186.0, 22.0),
+                    t.danger, TextAlign::RightCenter)?;
+            }
+            self.detail("↑ / ↓ Volume   ·   ← / → Brightness", RectF::new(x, adjustments.y + 26.0, w, 19.0))?;
+            let adjustment_seg_w = (w - 6.0 - seg_gap * 2.0) / 3.0;
+            let adjustment_slots = self.selection_group(state, SettingsChoice::AdjustmentHotkey,
+                RectF::new(x + 3.0, adjustments.y + 48.0, adjustment_seg_w, 28.0),
+                (adjustment_seg_w + seg_gap, 0.0), AdjustmentHotkeys::ALL.map(HitAction::SetAdjustmentHotkeys))?;
+            for (index, (hotkey, slot)) in AdjustmentHotkeys::ALL.into_iter().zip(adjustment_slots).enumerate() {
+                r.draw_text(hotkey.label(), &r.font_small, slot,
+                    self.selection_text(state, SettingsChoice::AdjustmentHotkey, index), TextAlign::Center)?;
+            }
+            let trackpad_detail = if state.trackpad_registration_error { "Touchpad input is unavailable." }
+                else { "Ctrl+Alt + swipe the left (brightness) or right (volume) edge." };
+            let enabled = state.config.trackpad_edge_shortcuts;
+            self.toggle(state, RectF::new(x, adjustments.y + 86.0, w, 46.0), HitAction::ToggleTrackpadEdgeShortcuts,
+                "Trackpad edge shortcuts", Some(trackpad_detail), enabled)?;
+
+            let mon_card = RectF::new(page.x, adjustments.y + adjustments.h + GAP, page.w, mon_h);
             self.panel(mon_card)?;
             self.label(
                 "Preferred monitor",
@@ -733,6 +756,8 @@ impl SettingsView<'_> {
                         | HitAction::ToggleLyricsEnabled
                         | HitAction::ToggleTimerSound
                         | HitAction::SetToggleHotkey(_)
+                        | HitAction::SetAdjustmentHotkeys(_)
+                        | HitAction::ToggleTrackpadEdgeShortcuts
                         | HitAction::SetPreferredMonitor(_)
                 )
         });
@@ -1517,6 +1542,7 @@ impl SettingsView<'_> {
             | SettingsChoice::Theme
             | SettingsChoice::LyricsBackdrop
             | SettingsChoice::Hotkey
+            | SettingsChoice::AdjustmentHotkey
             | SettingsChoice::FeedbackKind => SelectionIndicator::Bottom,
         };
         r.draw_selection_pill_with_indicator(pill, t, indicator)?;

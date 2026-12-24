@@ -266,21 +266,23 @@ pub fn read_audio_state(include_device_lists: bool) -> AudioState {
     }
 }
 
-pub fn set_master_volume(val: f32) {
+pub fn set_master_volume(val: f32) -> bool {
     let clamped = val.clamp(0.0, 1.0);
     unsafe {
         let Ok(enumerator) = create_enumerator() else {
-            return;
+            return false;
         };
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return;
+            return false;
         };
         if let Ok(ep_vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-            let _ = ep_vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+            if ep_vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null()).is_err() { return false; }
             if clamped > 0.01 {
-                let _ = ep_vol.SetMute(false, std::ptr::null());
+                return ep_vol.SetMute(false, std::ptr::null()).is_ok();
             }
+            return true;
         }
+        false
     }
 }
 
