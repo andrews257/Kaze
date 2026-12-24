@@ -169,6 +169,7 @@ pub struct ControlsSnapshot {
     pub night_light_on: bool,
     pub dark_mode_on: bool,
     pub keep_awake_on: bool,
+    pub keep_screen_on: bool,
     pub brightness: Option<u8>,
 }
 
@@ -180,12 +181,13 @@ impl Default for ControlsSnapshot {
             night_light_on: false,
             dark_mode_on: true,
             keep_awake_on: false,
+            keep_screen_on: false,
             brightness: None,
         }
     }
 }
 
-pub fn read_controls_snapshot(keep_awake_on: bool) -> ControlsSnapshot {
+pub fn read_controls_snapshot(keep_awake_on: bool, keep_screen_on: bool) -> ControlsSnapshot {
     let (wifi_on, bluetooth_on) = read_radios();
     ControlsSnapshot {
         wifi_on,
@@ -193,6 +195,7 @@ pub fn read_controls_snapshot(keep_awake_on: bool) -> ControlsSnapshot {
         night_light_on: is_night_light_on(),
         dark_mode_on: is_dark_mode_on(),
         keep_awake_on,
+        keep_screen_on,
         brightness: read_brightness(),
     }
 }
@@ -883,14 +886,15 @@ pub fn toggle_night_light() -> bool {
     }
 }
 
-pub fn set_keep_awake(enable: bool) {
-    unsafe {
-        if enable {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-        } else {
-            SetThreadExecutionState(ES_CONTINUOUS);
+pub fn set_keep_awake(enable: bool, keep_screen_on: bool) -> bool {
+    let mut flags = ES_CONTINUOUS;
+    if enable {
+        flags |= ES_SYSTEM_REQUIRED;
+        if keep_screen_on {
+            flags |= ES_DISPLAY_REQUIRED;
         }
     }
+    unsafe { SetThreadExecutionState(flags).0 != 0 }
 }
 
 /// Reads display brightness (0..=100) for the currently targeted monitor.

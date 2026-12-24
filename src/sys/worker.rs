@@ -177,6 +177,7 @@ pub enum SystemCommand {
     ToggleNightLight,
     ToggleDarkMode,
     ToggleKeepAwake,
+    ToggleKeepScreenOn,
     SetBrightness(u8),
     SetTargetMonitor { hmon_raw: isize, is_primary: bool },
     ProbeBrightnessMonitors(Vec<(String, isize, bool)>),
@@ -381,7 +382,6 @@ impl SystemWorker {
             let mut last_weather_fetch = Instant::now();
             let mut last_manual_weather_refresh: Option<Instant> = None;
             let mut stats_sort = StatsSort::Ram;
-            let mut keep_awake = false;
             let mut last_slow_poll = Instant::now() - Duration::from_secs(10);
             let mut last_stats_poll = Instant::now() - Duration::from_secs(10);
             let mut last_controls = ControlsSnapshot::default();
@@ -430,7 +430,6 @@ impl SystemWorker {
                         Self::handle_cmd(
                             cmd,
                             &mut media_ctrl,
-                            &mut keep_awake,
                             &mut last_controls,
                             &mut stats_sort,
                             &speed_test,
@@ -467,7 +466,6 @@ impl SystemWorker {
                             Self::handle_cmd(
                                 extra,
                                 &mut media_ctrl,
-                                &mut keep_awake,
                                 &mut last_controls,
                                 &mut stats_sort,
                                 &speed_test,
@@ -536,7 +534,10 @@ impl SystemWorker {
 
                 let mut wp_accent_updated = false;
                 if do_slow {
-                    last_controls = read_controls_snapshot(keep_awake);
+                    last_controls = read_controls_snapshot(
+                        last_controls.keep_awake_on,
+                        last_controls.keep_screen_on,
+                    );
                     last_power = read_power_status();
                     wp_accent_updated = sync_active_wallpaper_accent(
                         &mut wp_catalog,
@@ -927,7 +928,7 @@ impl SystemWorker {
                 }
             }
 
-            set_keep_awake(false);
+            set_keep_awake(false, false);
             if com_initialized {
                 CoUninitialize();
             }
@@ -948,7 +949,6 @@ impl SystemWorker {
     fn handle_cmd(
         cmd: SystemCommand,
         media: &mut MediaController,
-        keep_awake: &mut bool,
         controls: &mut ControlsSnapshot,
         stats_sort: &mut StatsSort,
         speed_test: &SpeedTestHandle,
@@ -1127,9 +1127,17 @@ impl SystemWorker {
                 controls.dark_mode_on = toggle_dark_mode();
             }
             SystemCommand::ToggleKeepAwake => {
-                *keep_awake = !*keep_awake;
-                set_keep_awake(*keep_awake);
-                controls.keep_awake_on = *keep_awake;
+                let enable = !controls.keep_awake_on;
+                if set_keep_awake(enable, false) {
+                    controls.keep_awake_on = enable;
+                    controls.keep_screen_on = false;
+                }
+            }
+            SystemCommand::ToggleKeepScreenOn => {
+                let enable = !controls.keep_screen_on;
+                if controls.keep_awake_on && set_keep_awake(true, enable) {
+                    controls.keep_screen_on = enable;
+                }
             }
             SystemCommand::SetBrightness(b) => {
                 set_brightness(b);

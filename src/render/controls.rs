@@ -365,7 +365,7 @@ fn draw_connectivity_pod(
         },
         ConnNode {
             title: "Stay Awake",
-            sub: if awake_on { "Active" } else { "Off" }.to_string(),
+            sub: "Off".to_string(),
             active: awake_on,
             circle_action: HitAction::ToggleKeepAwake,
             label_action: HitAction::ToggleKeepAwake,
@@ -391,10 +391,17 @@ fn draw_connectivity_pod(
             circle_sz,
             circle_sz,
         );
+        let is_stay_awake = matches!(node.icon, TileIcon::KeepAwake);
+        let t_on = state.toggle_t(node.circle_action, node.active);
         let label_rect = RectF::new(cx0 + 2.0, cy0 + 57.0, cell_w - 4.0, 35.0);
+        let title_hit = if is_stay_awake {
+            RectF::new(label_rect.x, label_rect.y, label_rect.w, 17.0)
+        } else {
+            label_rect
+        };
 
         push_hit(state, interactive, circle_rect, node.circle_action);
-        push_hit(state, interactive, label_rect, node.label_action);
+        push_hit(state, interactive, title_hit, node.label_action);
 
         let c_hover = if interactive {
             state.hover_t(node.circle_action)
@@ -407,7 +414,6 @@ fn draw_connectivity_pod(
             0.0
         };
 
-        let t_on = state.toggle_t(node.circle_action, node.active);
         let glass_glow = (1.0 - tokens.oled_t).clamp(0.0, 1.0);
         if t_on > 0.005 && glass_glow > 0.01 {
             let mut inner = tokens.accent;
@@ -472,7 +478,7 @@ fn draw_connectivity_pod(
         if l_hover > 0.01 {
             let mut bg = tokens.nav_pill_hover;
             bg.a *= l_hover * 1.3;
-            renderer.draw_rounded_card(label_rect, 8.0, bg, None)?;
+            renderer.draw_rounded_card(title_hit, 8.0, bg, None)?;
         }
 
         renderer.draw_text(
@@ -482,13 +488,88 @@ fn draw_connectivity_pod(
             tokens.text_primary,
             TextAlign::Center,
         )?;
-        renderer.draw_text(
-            &node.sub,
-            &renderer.font_small,
-            RectF::new(label_rect.x + 2.0, label_rect.y + 17.0, label_rect.w - 4.0, 15.0),
-            lerp_color(tokens.text_muted, tokens.accent_text, t_on),
-            TextAlign::Center,
-        )?;
+        let sub_rect = RectF::new(label_rect.x + 2.0, label_rect.y + 17.0, label_rect.w - 4.0, 15.0);
+        if is_stay_awake {
+            let action = HitAction::ToggleKeepScreenOn;
+            let screen_on = state.toggle_t(action, state.live.controls.keep_screen_on);
+            if awake_on && t_on > 0.005 {
+                let button_hit = RectF::new(sub_rect.x, sub_rect.y, sub_rect.w, 18.0);
+                push_hit(state, interactive, button_hit, action);
+            }
+            let hover = if interactive && awake_on {
+                state.hover_t(action)
+            } else {
+                0.0
+            };
+            let press = if interactive && awake_on {
+                state.press_t(action)
+            } else {
+                0.0
+            };
+
+            // Ease the row into place as the main toggle brightens.
+            let button_rect = sub_rect.offset(0.0, 3.0 * (1.0 - t_on));
+            let glow = t_on * screen_on;
+            if glow > 0.005 {
+                let mut inner = tokens.accent;
+                inner.a = glow * (0.37 - 0.10 * tokens.oled_t);
+                let mut outer = inner;
+                outer.a = 0.0;
+                renderer.draw_radial_glow(
+                    button_rect.x + button_rect.w * 0.5,
+                    button_rect.y + button_rect.h * 0.5,
+                    (button_rect.w * 0.5).min(44.0),
+                    10.0,
+                    inner,
+                    outer,
+                )?;
+            }
+            if hover > 0.01 || press > 0.01 {
+                let mut bg = tokens.nav_pill_hover;
+                bg.a *= t_on * (hover + press * 0.3);
+                renderer.draw_rounded_card(button_rect, 6.0, bg, None)?;
+            }
+
+            for (label, rect, mut color, opacity) in [
+                (
+                    node.sub.as_str(),
+                    sub_rect.offset(0.0, -2.0 * t_on),
+                    tokens.text_muted,
+                    1.0 - t_on,
+                ),
+                (
+                    "Screen: Auto",
+                    button_rect.offset(0.0, -2.0 * screen_on),
+                    tokens.text_primary,
+                    t_on * (1.0 - screen_on),
+                ),
+                (
+                    "Screen: On",
+                    button_rect.offset(0.0, 2.0 * (1.0 - screen_on)),
+                    tokens.accent_text,
+                    glow,
+                ),
+            ] {
+                if opacity > 0.005 {
+                    color.a *= opacity;
+                    renderer.draw_text(
+                        label,
+                        &renderer.font_small,
+                        rect,
+                        color,
+                        TextAlign::Center,
+                    )?;
+                }
+            }
+        } else {
+            renderer.draw_text(
+                &node.sub,
+                &renderer.font_small,
+                sub_rect,
+                lerp_color(tokens.text_muted, tokens.accent_text, t_on),
+                TextAlign::Center,
+            )?;
+        }
     }
 
     Ok(())

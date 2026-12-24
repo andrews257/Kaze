@@ -3271,6 +3271,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::ToggleKeepAwake => {
             let _ = rt.worker.tx.send(SystemCommand::ToggleKeepAwake);
         }
+        HitAction::ToggleKeepScreenOn => {
+            let _ = rt.worker.tx.send(SystemCommand::ToggleKeepScreenOn);
+        }
         HitAction::MediaPlayPause => {
             let _ = rt.worker.tx.send(SystemCommand::MediaPlayPause);
         }

@@ -575,6 +575,7 @@ pub enum HitAction {
     ToggleNightLight,
     ToggleDarkMode,
     ToggleKeepAwake,
+    ToggleKeepScreenOn,
     VolumeSlider,
     MicVolumeSlider,
     BrightnessSlider,
