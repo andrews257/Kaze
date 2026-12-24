@@ -39,7 +39,7 @@ use crate::sys::worker::{
     PickerFeedback, PickerFeedbackStatus, SecretString, SystemCommand, SystemWorker,
     WM_SYSTEM_UPDATE,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -187,6 +187,9 @@ struct Runtime {
 
 thread_local! {
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    // Defers monitor refresh when WM_DPICHANGED/WM_DISPLAYCHANGE fires synchronously
+    // inside SetWindowPos while RUNTIME is already mutably borrowed.
+    static PENDING_DISPLAY_REFRESH: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 fn main() {
@@ -463,9 +466,11 @@ unsafe extern "system" fn wnd_proc(
             let _ = BeginPaint(hwnd, &mut ps);
             let _ = EndPaint(hwnd, &ps);
             RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    if rt.window_visible && !rt.anim_timer_active {
-                        rt.state.dirty = true;
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        if rt.window_visible && !rt.anim_timer_active {
+                            rt.state.dirty = true;
+                        }
                     }
                 }
             });
@@ -731,7 +736,9 @@ unsafe extern "system" fn wnd_proc(
             let mut release_capture = false;
 
             RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
@@ -1102,7 +1109,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSELEAVE => {
             RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
@@ -1548,10 +1557,20 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            let refresh_list = msg == WM_DISPLAYCHANGE;
+            // Use try_borrow_mut: SetWindowPos can fire WM_DPICHANGED synchronously
+            // while RUNTIME is borrowed (e.g. when crossing a stacked top/bottom
+            // monitor boundary with different DPI).
             RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                if let Some(rt) = borrow.as_mut() {
-                    refresh_target_monitor(rt, true);
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        refresh_target_monitor(rt, refresh_list);
+                    }
+                } else {
+                    PENDING_DISPLAY_REFRESH.with(|flag| {
+                        let prev = flag.get().unwrap_or(false);
+                        flag.set(Some(prev || refresh_list));
+                    });
                 }
             });
             LRESULT(0)
@@ -1559,15 +1578,19 @@ unsafe extern "system" fn wnd_proc(
         WM_SETTINGCHANGE => {
             if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize {
                 RUNTIME.with(|cell| {
-                    if let Some(rt) = cell.borrow().as_ref() {
-                        let _ = rt.worker.tx.send(SystemCommand::RefreshActiveWallpaper);
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(rt) = borrow.as_ref() {
+                            let _ = rt.worker.tx.send(SystemCommand::RefreshActiveWallpaper);
+                        }
                     }
                 });
             }
             RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    if let Some(t) = rt.tray.as_mut() {
-                        t.refresh_theme();
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        if let Some(t) = rt.tray.as_mut() {
+                            t.refresh_theme();
+                        }
                     }
                 }
             });
@@ -1844,6 +1867,10 @@ fn maybe_check_feedback_replies(rt: &mut Runtime, force: bool) {
 }
 
 unsafe fn tick_monitor(rt: &mut Runtime) {
+    if let Some(refresh_list) = PENDING_DISPLAY_REFRESH.with(|flag| flag.take()) {
+        refresh_target_monitor(rt, refresh_list);
+    }
+
     // 0. In FollowActive mode, follow the active foreground monitor cheaply (no full enumeration).
     if rt.state.config.monitor_mode == MonitorMode::FollowActive
         && !rt.state.expanded
