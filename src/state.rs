@@ -1544,6 +1544,12 @@ impl AppState {
             && self.live.lyrics.track_key == self.live.media.art_key
     }
 
+    pub fn should_drive_lyrics(&self) -> bool {
+        self.has_synced_lyrics()
+            && (self.lyrics_mode
+                || (self.expanded && !self.settings_open && self.active_tab == TabId::Lyrics))
+    }
+
     pub fn is_lyrics_loading(&self) -> bool {
         self.live.media.active
             && (self.live.lyrics.loading || self.live.lyrics.track_key != self.live.media.art_key)
@@ -2777,7 +2783,7 @@ impl AppState {
         };
         let posture_moving = self.spring_posture.is_moving(target_posture, 0.002);
 
-        let lyric_scrolling = self.lyrics_mode && self.has_synced_lyrics()
+        let lyric_scrolling = self.should_drive_lyrics()
             && ((self.lyric_scroll_pos - self.lyric_target()).abs() > 0.004
                 || self.lyric_scroll_vel.abs() > 0.01
                 || self.lyric_returning);
@@ -3650,7 +3656,7 @@ impl AppState {
             self.media_clock_slew = 0.0;
         }
 
-        if self.lyrics_mode && self.has_synced_lyrics() {
+        if self.should_drive_lyrics() {
             if let Some((_, until)) = self.lyric_manual_scroll {
                 if now >= until {
                     self.lyric_manual_scroll = None;
@@ -4641,6 +4647,35 @@ mod tests {
         st.active_tab = TabId::Lyrics;
         st.expanded = false;
         assert!(!st.lyrics_tab_visible());
+    }
+
+    #[test]
+    fn expanded_lyrics_tab_scrolls_even_when_compact_lyrics_mode_is_off() {
+        let mut st = AppState::new(AppConfig::default());
+        st.live.media.active = true;
+        st.live.media.art_key = "track-1".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-1".into(),
+            loading: false,
+            lines: Arc::new(vec![
+                LyricLine {
+                    time_secs: 1.0,
+                    text: "First".into(),
+                },
+                LyricLine {
+                    time_secs: 5.0,
+                    text: "Second".into(),
+                },
+            ]),
+        };
+        st.lyrics_mode = false;
+        st.expanded = true;
+        st.select_tab(TabId::Lyrics);
+        st.media_pos_anchor = 6.0;
+
+        assert!(st.should_drive_lyrics());
+        st.step_animations();
+        assert_eq!(st.active_lyric_idx, Some(1));
     }
 
     #[test]
