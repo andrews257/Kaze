@@ -587,6 +587,7 @@ pub enum HitAction {
     SeekLyricLine(usize),
     ToggleLyrics,
     ToggleLyricsLayout,
+    EnableLyrics,
     NudgeLyrics(i8),
 
     // Section 3: Power
@@ -927,6 +928,7 @@ pub struct AppState {
     pub config: AppConfig,
     pub expanded: bool,
     pub active_tab: TabId,
+    pub last_non_lyrics_tab: TabId,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     settings_section_pill: StretchyPill,
@@ -1267,6 +1269,7 @@ impl AppState {
             config,
             expanded: false,
             active_tab: TabId::Controls,
+            last_non_lyrics_tab: TabId::Controls,
             settings_open: false,
             settings_section: SettingsSection::Appearance,
             settings_section_pill: StretchyPill::new(0.0, 1.0),
@@ -1583,7 +1586,8 @@ impl AppState {
     }
 
     pub fn lyrics_tab_visible(&self) -> bool {
-        self.is_lyrics_sticky() || (self.expanded && self.active_tab == TabId::Lyrics)
+        self.live.media.active
+            || (self.expanded && !self.settings_open && self.active_tab == TabId::Lyrics)
     }
 
     pub fn lyrics_tab_progress(&self) -> f32 {
@@ -2099,7 +2103,9 @@ impl AppState {
         }
         let auto_lyrics = !settings
             && !self.shelf_drag_hover
-            && self.is_lyrics_sticky();
+            && self.config.lyrics_enabled
+            && self.lyrics_mode
+            && self.has_synced_lyrics();
         if settings && !self.settings_open {
             if self.expanded {
                 self.begin_view_change();
@@ -2116,8 +2122,17 @@ impl AppState {
             if self.expand_progress == 0.0 {
                 self.lyric_scroll_pos = self.active_lyric_target_pos();
             }
-        } else if self.active_tab == TabId::Lyrics && !self.is_lyrics_sticky() {
+        } else if self.active_tab == TabId::Lyrics && !self.live.media.active {
             self.active_tab = TabId::Controls;
+            self.previous_view = None;
+            self.spring_tab.set(1.0);
+            self.tab_pill_init = false;
+        } else if self.active_tab == TabId::Lyrics
+            && self.config.lyrics_enabled
+            && !self.has_synced_lyrics()
+            && !self.is_lyrics_loading()
+        {
+            self.active_tab = self.last_non_lyrics_tab;
             self.previous_view = None;
             self.spring_tab.set(1.0);
             self.tab_pill_init = false;
@@ -2142,7 +2157,7 @@ impl AppState {
     fn finish_collapse(&mut self) {
         self.previous_view = None;
         self.spring_tab.set(1.0);
-        if self.active_tab == TabId::Lyrics && !self.is_lyrics_sticky() {
+        if self.active_tab == TabId::Lyrics && !self.live.media.active {
             self.active_tab = TabId::Controls;
             self.previous_view = None;
             self.tab_pill_init = false;
@@ -2420,6 +2435,9 @@ impl AppState {
             };
             self.begin_view_change();
             self.active_tab = tab;
+        }
+        if tab != TabId::Lyrics {
+            self.last_non_lyrics_tab = tab;
         }
         self.settings_open = false;
         self.controls_view = ControlsSubView::Main;
@@ -4538,13 +4556,20 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_tab_visibility_tracks_active_lyrics_mode() {
+    fn lyrics_tab_visibility_tracks_active_media_and_preserves_preference() {
         let mut st = AppState::new(AppConfig::default());
         assert!(!st.lyrics_tab_visible());
         assert!(!st.visible_tabs().contains(&TabId::Lyrics));
 
+        // Media becomes active (even without compact lyrics_mode or synced lyrics):
+        // Lyrics tab appears immediately in the expanded tab bar.
         st.live.media.active = true;
         st.live.media.art_key = "track-1".into();
+        assert!(st.lyrics_tab_visible());
+        let tabs = st.visible_tabs();
+        assert_eq!(tabs[0], TabId::Controls);
+        assert_eq!(tabs[1], TabId::Lyrics);
+
         st.live.lyrics = TrackLyrics {
             track_key: "track-1".into(),
             loading: false,
@@ -4559,14 +4584,7 @@ mod tests {
                 },
             ]),
         };
-        assert!(!st.lyrics_tab_visible());
-        assert!(!st.visible_tabs().contains(&TabId::Lyrics));
-
-        st.lyrics_mode = true;
         assert!(st.lyrics_tab_visible());
-        let tabs = st.visible_tabs();
-        assert_eq!(tabs[0], TabId::Controls);
-        assert_eq!(tabs[1], TabId::Lyrics);
 
         st.media_pos_anchor = 1.0;
         assert_eq!(st.active_lyric_target_pos(), -1.0);
@@ -4577,10 +4595,12 @@ mod tests {
         st.media_pos_anchor = 11.0;
         assert_eq!(st.active_lyric_target_pos(), 1.0);
 
+        // User turns on compact lyrics mode -> opening expands directly to Lyrics.
+        st.lyrics_mode = true;
         st.expanded = true;
         st.active_tab = TabId::Lyrics;
 
-        // Track changes to a song whose lyrics are still loading: stays on Lyrics tab
+        // Track changes to a song whose lyrics are still loading: stays on Lyrics tab.
         st.live.media.art_key = "track-2".into();
         st.live.lyrics.loading = true;
         assert!(st.is_lyrics_loading());
@@ -4588,7 +4608,8 @@ mod tests {
         st.step_animations();
         assert_eq!(st.active_tab, TabId::Lyrics);
 
-        // New track finishes loading with no synced lyrics: still stays on Lyrics tab
+        // New track finishes loading with no synced lyrics: Lyrics tab remains visible
+        // and user's lyrics_mode preference stays true for the next song with lyrics.
         st.live.lyrics = TrackLyrics {
             track_key: "track-2".into(),
             loading: false,
@@ -4597,13 +4618,78 @@ mod tests {
         assert!(!st.is_lyrics_loading());
         assert!(!st.has_synced_lyrics());
         assert!(st.lyrics_tab_visible());
-        st.step_animations();
-        assert_eq!(st.active_tab, TabId::Lyrics);
+        assert!(st.lyrics_mode);
 
-        // User switches away to Controls: Lyrics tab is removed from the menu
+        // Switching to Controls keeps Lyrics tab visible while media is active.
+        st.select_tab(TabId::Controls);
+        assert!(st.lyrics_tab_visible());
+        assert!(st.visible_tabs().contains(&TabId::Lyrics));
+
+        // Media stops while user is on expanded Lyrics tab -> stays visible until leaving or collapsing.
+        st.select_tab(TabId::Lyrics);
+        st.expanded = true;
+        st.live.media.active = false;
+        assert!(st.lyrics_tab_visible());
+        assert!(st.visible_tabs().contains(&TabId::Lyrics));
+
+        // Leaving Lyrics tab hides it immediately.
         st.select_tab(TabId::Controls);
         assert!(!st.lyrics_tab_visible());
         assert!(!st.visible_tabs().contains(&TabId::Lyrics));
+
+        // Collapsing from Lyrics tab while no media is active also hides it.
+        st.active_tab = TabId::Lyrics;
+        st.expanded = false;
+        assert!(!st.lyrics_tab_visible());
+    }
+
+    #[test]
+    fn expand_falls_back_to_last_opened_tab_when_no_lyrics_after_load() {
+        let mut st = AppState::new(AppConfig::default());
+        st.select_tab(TabId::Today);
+        assert_eq!(st.last_non_lyrics_tab, TabId::Today);
+
+        st.live.media.active = true;
+        st.live.media.art_key = "track-with-lyrics".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-with-lyrics".into(),
+            loading: false,
+            lines: Arc::new(vec![LyricLine {
+                time_secs: 2.0,
+                text: "Hello".into(),
+            }]),
+        };
+        st.lyrics_mode = true;
+
+        // With synced lyrics available and lyrics_mode ON -> opens Lyrics directly.
+        st.begin_expansion(false);
+        assert_eq!(st.active_tab, TabId::Lyrics);
+
+        // Next song finishes loading with no synced lyrics -> expanding opens Today.
+        st.live.media.art_key = "track-no-lyrics".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-no-lyrics".into(),
+            loading: false,
+            lines: Arc::new(Vec::new()),
+        };
+        st.expanded = false;
+        st.begin_expansion(false);
+        assert_eq!(st.active_tab, TabId::Today);
+
+        // When lyrics are disabled in Settings -> does not auto-open Lyrics on expand.
+        st.config.lyrics_enabled = false;
+        st.live.media.art_key = "track-with-lyrics".into();
+        st.live.lyrics = TrackLyrics {
+            track_key: "track-with-lyrics".into(),
+            loading: false,
+            lines: Arc::new(vec![LyricLine {
+                time_secs: 2.0,
+                text: "Hello".into(),
+            }]),
+        };
+        st.expanded = false;
+        st.begin_expansion(false);
+        assert_eq!(st.active_tab, TabId::Today);
     }
 
     #[test]

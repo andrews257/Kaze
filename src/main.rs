@@ -1960,24 +1960,17 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     if needs_peek_check {
         let (cw, ch) = rt.state.compact_target_size();
-        let (probe_hmon, probe_mon, probe_dpi) =
-            if rt.state.config.monitor_mode == MonitorMode::FollowActive && !rt.state.peeking {
-                cursor_monitor().unwrap_or((target_hmon, mon, rt.dpi_scale))
-            } else {
-                (target_hmon, mon, rt.dpi_scale)
-            };
+        // Only peek on the current target (active/pinned) monitor; hovering the top
+        // edge of an inactive monitor must not pull Kaze over before focus changes.
         let in_zone = is_cursor_in_top_trigger(
-            probe_mon,
-            probe_dpi,
+            mon,
+            rt.dpi_scale,
             rt.state.config.hover_trigger_width,
             cw,
             ch,
             rt.state.peeking,
         );
         if in_zone {
-            if probe_hmon != rt.target_hmon {
-                apply_target_monitor(rt, probe_hmon, probe_mon, probe_dpi);
-            }
             rt.state.peek_grace_until = Some(Instant::now() + Duration::from_millis(360));
             if !rt.state.peeking {
                 rt.state.peeking = true;
@@ -2014,7 +2007,8 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
             let (x, y, w, h) = GlassRenderer::target_screen_bounds(&rt.state, mon, rt.dpi_scale);
-            let inside = pt.x >= x && pt.x <= x + w && pt.y >= y && pt.y <= y + h;
+            let top = y.max(mon.top);
+            let inside = pt.x >= x && pt.x <= x + w && pt.y >= top && pt.y <= y + h;
             if !inside {
                 collapse_panel(rt);
             }
@@ -3359,9 +3353,6 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 }
             } else {
                 rt.state.lyrics_hold_until = None;
-                if rt.state.active_tab == TabId::Lyrics {
-                    rt.state.select_tab(TabId::Controls);
-                }
             }
             rt.state.dirty = true;
             if !rt.state.should_hide() {
@@ -3377,6 +3368,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 LyricsLayout::Split => LyricsLayout::Stacked,
             };
             rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::EnableLyrics => {
+            rt.state.config.lyrics_enabled = true;
+            rt.state.config.save();
+            let _ = rt.worker.tx.send(SystemCommand::SetLyricsEnabled(true));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }

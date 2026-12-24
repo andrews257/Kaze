@@ -71,14 +71,11 @@ fn draw_split_lyrics_tab(
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
 
-    // Subtle top-right corner icons (unobtrusive until hovered, matching Apple Music)
+    // Subtle top-right layout toggle icon (unobtrusive until hovered, matching Apple Music)
     let util_y = content.y + 12.0;
     let inset = (content.w + 32.0 - state.anim_w).max(0.0) * 0.5;
     let right_edge = content.x + content.w - 14.0 - inset;
-    let toggle_rect = RectF::new(right_edge - 24.0, util_y, 24.0, 22.0);
-    draw_compact_lyrics_button(renderer, state, tokens, toggle_rect, true)?;
-
-    let layout_rect = RectF::new(toggle_rect.x - 28.0, util_y, 24.0, 22.0);
+    let layout_rect = RectF::new(right_edge - 24.0, util_y, 24.0, 22.0);
     draw_layout_toggle_button(renderer, state, tokens, layout_rect, true)?;
 
     // Left half: artwork, centered track info, inline scrubber, and minimal transport
@@ -300,6 +297,52 @@ fn draw_stacked_scrolling_lyrics(
         return Ok(());
     }
 
+    if !state.config.lyrics_enabled {
+        let mut head_col = tokens.text_primary;
+        head_col.a *= 0.90 * view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "Lyrics are disabled",
+            &renderer.font_lyric_active,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy - 38.0, text_w, 32.0),
+            head_col,
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            "Turn on synced lyrics to follow along",
+            &renderer.font_small,
+            RectF::new(stage_cx - text_w * 0.5, stage_cy - 4.0, text_w, 18.0),
+            sub_col,
+            TextAlign::Center,
+        )?;
+        let btn_w = 138.0;
+        let btn_h = 30.0;
+        let btn_rect = RectF::new(stage_cx - btn_w * 0.5, stage_cy + 24.0, btn_w, btn_h);
+        state.hit_regions.push(HitRegion {
+            rect: btn_rect,
+            action: HitAction::EnableLyrics,
+        });
+        renderer.draw_interactive_card(
+            state,
+            btn_rect,
+            btn_h * 0.5,
+            true,
+            HitAction::EnableLyrics,
+            tokens,
+        )?;
+        let mut label_col = tokens.accent_text;
+        label_col.a *= view_alpha;
+        renderer.draw_text(
+            "Turn on Lyrics",
+            &renderer.font_label,
+            btn_rect,
+            label_col,
+            TextAlign::Center,
+        )?;
+        return Ok(());
+    }
+
     if state.is_lyrics_loading() {
         draw_instrumental_wave(
             renderer,
@@ -512,6 +555,52 @@ fn draw_split_scrolling_lyrics(
             RectF::new(text_x, stage_cy + 12.0, text_w, 18.0),
             sub_col,
             TextAlign::LeftCenter,
+        )?;
+        return Ok(());
+    }
+
+    if !state.config.lyrics_enabled {
+        let mut head_col = tokens.text_primary;
+        head_col.a *= 0.90 * view_alpha;
+        let mut sub_col = tokens.text_muted;
+        sub_col.a *= view_alpha;
+        renderer.draw_text(
+            "Lyrics are disabled",
+            lyric_font,
+            RectF::new(text_x, stage_cy - 42.0, text_w, 36.0),
+            head_col,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "Turn on synced lyrics to follow along",
+            &renderer.font_small,
+            RectF::new(text_x, stage_cy - 4.0, text_w, 18.0),
+            sub_col,
+            TextAlign::LeftCenter,
+        )?;
+        let btn_w = 138.0;
+        let btn_h = 30.0;
+        let btn_rect = RectF::new(text_x, stage_cy + 24.0, btn_w, btn_h);
+        state.hit_regions.push(HitRegion {
+            rect: btn_rect,
+            action: HitAction::EnableLyrics,
+        });
+        renderer.draw_interactive_card(
+            state,
+            btn_rect,
+            btn_h * 0.5,
+            true,
+            HitAction::EnableLyrics,
+            tokens,
+        )?;
+        let mut label_col = tokens.accent_text;
+        label_col.a *= view_alpha;
+        renderer.draw_text(
+            "Turn on Lyrics",
+            &renderer.font_label,
+            btn_rect,
+            label_col,
+            TextAlign::Center,
         )?;
         return Ok(());
     }
@@ -1118,11 +1207,8 @@ fn draw_bottom_bar(
         renderer, state, tokens, center_x, content_cy, play_size, skip_size, btn_gap, false,
     )?;
 
-    // 3. Right: Timestamp + Sync Nudge (- / offset / +) + Layout Toggle + Lyrics Toggle Pill
-    let toggle_rect = RectF::new(bar.x + bar.w - 38.0, content_cy - 13.0, 28.0, 26.0);
-    draw_compact_lyrics_button(renderer, state, tokens, toggle_rect, false)?;
-
-    let layout_rect = RectF::new(toggle_rect.x - 32.0, content_cy - 13.0, 26.0, 26.0);
+    // 3. Right: Timestamp + Sync Nudge (- / offset / +) + Layout Toggle
+    let layout_rect = RectF::new(bar.x + bar.w - 36.0, content_cy - 13.0, 26.0, 26.0);
     draw_layout_toggle_button(renderer, state, tokens, layout_rect, false)?;
 
     let has_lyrics = state.has_synced_lyrics();
@@ -1457,33 +1543,6 @@ fn draw_layout_toggle_button(
         rect.x + rect.w * 0.5,
         rect.y + rect.h * 0.5,
         is_split,
-        icon_col,
-    )?;
-    Ok(())
-}
-
-fn draw_compact_lyrics_button(
-    renderer: &GlassRenderer,
-    state: &mut AppState,
-    tokens: &ThemeTokens,
-    rect: RectF,
-    ghost_style: bool,
-) -> Result<()> {
-    let icon_col = if ghost_style {
-        let h = draw_ghost_pill(renderer, state, tokens, rect, 8.0, HitAction::ToggleLyrics)?;
-        lerp_color(tokens.text_secondary, tokens.text_primary, 0.45 + h * 0.55)
-    } else {
-        state.hit_regions.push(HitRegion {
-            rect,
-            action: HitAction::ToggleLyrics,
-        });
-        renderer.draw_interactive_card(state, rect, 8.0, true, HitAction::ToggleLyrics, tokens)?;
-        tokens.accent
-    };
-    icons::draw_lyrics(
-        renderer,
-        rect.x + rect.w * 0.5,
-        rect.y + rect.h * 0.5,
         icon_col,
     )?;
     Ok(())

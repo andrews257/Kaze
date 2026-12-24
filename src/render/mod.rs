@@ -59,7 +59,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, SetWindowRgn, ValidateRect, HGDIOBJ,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, ValidateRect,
+    HGDIOBJ, RGN_AND,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
@@ -187,7 +188,7 @@ pub struct GlassRenderer {
     noise_brush: Option<ID2D1BitmapBrush>,
     frost_noise_brush: Option<ID2D1BitmapBrush>,
     last_composition_policy: (u32, u32),
-    last_rgn_state: Option<(i32, i32, i32, i32)>,
+    last_rgn_state: Option<(i32, i32, i32, i32, i32)>,
     content_left_px: f32,
     last_bounds: (i32, i32, i32, i32),
     last_px_size: (u32, u32),
@@ -740,13 +741,33 @@ impl GlassRenderer {
     }
 
     // The region clips both acrylic and input. Windows owns the HRGN on success.
-    fn sync_window_region(&mut self, hwnd: HWND, rect: (i32, i32, i32, i32)) -> Result<()> {
+    fn sync_window_region(&mut self, hwnd: HWND, rect: (i32, i32, i32, i32, i32)) -> Result<()> {
         if self.last_rgn_state == Some(rect) {
             return Ok(());
         }
-        let (left, right, height, diameter) = rect;
+        let (left, right, height, diameter, clip_top) = rect;
         unsafe {
-            let region = CreateRoundRectRgn(left, 0, right + 1, height + 1, diameter, diameter);
+            let region = if clip_top >= height {
+                CreateRectRgn(0, 0, 0, 0)
+            } else {
+                let rgn = CreateRoundRectRgn(left, 0, right + 1, height + 1, diameter, diameter);
+                if !rgn.is_invalid() && clip_top > 0 {
+                    let clip = CreateRectRgn(left, clip_top, right + 1, height + 1);
+                    if clip.is_invalid() {
+                        let error = windows::core::Error::from_win32();
+                        let _ = DeleteObject(HGDIOBJ(rgn.0));
+                        return Err(error);
+                    }
+                    let combined = CombineRgn(rgn, rgn, clip, RGN_AND);
+                    let _ = DeleteObject(HGDIOBJ(clip.0));
+                    if combined.0 == 0 {
+                        let error = windows::core::Error::from_win32();
+                        let _ = DeleteObject(HGDIOBJ(rgn.0));
+                        return Err(error);
+                    }
+                }
+                rgn
+            };
             if region.is_invalid() {
                 return Err(windows::core::Error::from_win32());
             }
@@ -883,11 +904,13 @@ impl GlassRenderer {
         let dst_x = x - left;
         let bounds = (dst_x, dst_y, px_w, px_h);
         let diameter = (16.0 * dpi_scale).round().max(4.0) as i32;
-        let region = (left, left + width, height, diameter);
+        // Never let Top Notch bleed or the auto-hide slide poke into a monitor stacked above.
+        let clip_top = (monitor_rect.top - dst_y).max(0);
+        let region = (left, left + width, height, diameter, clip_top);
         // Clip before exposing a larger HWND or drawing a smaller shell.
         // Reveal new pixels only after Direct2D has painted them.
         if self.last_bounds != bounds || self.last_rgn_state.is_some_and(
-            |(l, r, h, _)| left >= l && left + width <= r && height <= h,
+            |(l, r, h, _, ct)| left >= l && left + width <= r && height <= h && clip_top >= ct,
         ) {
             self.sync_window_region(hwnd, region)?;
         }
@@ -971,8 +994,10 @@ impl GlassRenderer {
             }
             result?;
             self.sync_window_region(hwnd, region)?;
-            if effective_mode == AppearanceMode::LiquidGlass {
-                self.backdrop.sync(hwnd, (x, dst_y, width, height))?;
+            let bd_top = dst_y.max(monitor_rect.top);
+            let bd_h = (dst_y + height) - bd_top;
+            if effective_mode == AppearanceMode::LiquidGlass && bd_h > 0 {
+                self.backdrop.sync(hwnd, (x, bd_top, width, bd_h))?;
             } else {
                 self.hide_backdrop();
             }

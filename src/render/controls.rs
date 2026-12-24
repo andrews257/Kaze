@@ -910,31 +910,19 @@ fn draw_now_playing_square(
         tokens.text_muted,
         TextAlign::LeftCenter,
     )?;
-    let has_lyrics = state.has_synced_lyrics();
     let status_w = (np_card.x + np_card.w - 14.0 - info_x).max(40.0);
-    let base_status = if state.live.media.playing {
+    let status_text = if state.live.media.playing {
         "Playing"
     } else if state.live.media.active {
         "Paused"
     } else {
         "Idle"
     };
-    let status_buf;
-    let status_text = if has_lyrics && state.lyrics_mode && state.lyric_offset_secs.abs() > 0.05 {
-        status_buf = format!("{base_status} · {:+.1}s", state.lyric_offset_secs);
-        status_buf.as_str()
-    } else {
-        base_status
-    };
     renderer.draw_text(
         status_text,
         &renderer.font_small,
         RectF::new(info_x, np_card.y + 50.0, status_w, 15.0),
-        if has_lyrics && state.lyrics_mode && state.lyric_offset_secs.abs() > 0.05 {
-            tokens.accent_text
-        } else {
-            tokens.text_secondary
-        },
+        tokens.text_secondary,
         TextAlign::LeftCenter,
     )?;
 
@@ -1027,60 +1015,6 @@ fn draw_now_playing_square(
     )?;
 
     let center_x = np_card.x + np_card.w * 0.5;
-    if has_lyrics {
-        let lyrics_hover = if interactive {
-            state.hover_t(HitAction::ToggleLyrics)
-        } else {
-            0.0
-        };
-        let label_w = 38.0;
-        if state.lyrics_mode {
-            let btn_s = 16.0;
-            let gap = 5.0;
-            let total_w = btn_s + gap + label_w + gap + btn_s;
-            let start_x = center_x - total_w * 0.5;
-            let minus = RectF::new(start_x, row_y, btn_s, btn_s);
-            let label_rect = RectF::new(minus.x + btn_s + gap, row_y, label_w, 16.0);
-            let plus = RectF::new(label_rect.x + label_w + gap, row_y, btn_s, btn_s);
-
-            for (rect, is_plus, act) in [
-                (minus, false, HitAction::NudgeLyrics(-1)),
-                (plus, true, HitAction::NudgeLyrics(1)),
-            ] {
-                push_hit(state, interactive, rect, act);
-                if interactive {
-                    renderer.draw_interactive_card(state, rect, btn_s * 0.5, false, act, tokens)?;
-                }
-                let h = if interactive { state.hover_t(act) } else { 0.0 };
-                icons::draw_plus_minus(
-                    renderer,
-                    rect.x + rect.w * 0.5,
-                    rect.y + rect.h * 0.5,
-                    is_plus,
-                    lerp_color(tokens.text_secondary, tokens.text_primary, h),
-                )?;
-            }
-
-            push_hit(state, interactive, label_rect, HitAction::ToggleLyrics);
-            renderer.draw_text(
-                "Lyrics",
-                &renderer.font_micro,
-                label_rect,
-                lerp_color(tokens.accent_text, tokens.text_primary, lyrics_hover * 0.28),
-                TextAlign::Center,
-            )?;
-        } else {
-            let label_rect = RectF::new(center_x - label_w * 0.5, row_y, label_w, 16.0);
-            push_hit(state, interactive, label_rect, HitAction::ToggleLyrics);
-            renderer.draw_text(
-                "Lyrics",
-                &renderer.font_micro,
-                label_rect,
-                lerp_color(tokens.text_secondary, tokens.text_primary, lyrics_hover),
-                TextAlign::Center,
-            )?;
-        }
-    }
 
     // Centered Circular Transport Controls
     let btn_cy = np_card.y + np_card.h - 33.0;
