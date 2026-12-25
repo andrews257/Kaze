@@ -103,7 +103,9 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 2. Run it. Kaze installs to `%LOCALAPPDATA%\Programs\Kaze` and does not need administrator rights.
 3. Optionally tick the options to create a desktop shortcut and to launch Kaze when Windows starts.
 
-> **SmartScreen warning:** Kaze's executables are not code-signed yet, so Windows SmartScreen or Defender may warn you on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
+> **SmartScreen warning:** Kaze's current v0.3.3 executables are not code-signed yet, so Windows SmartScreen or Defender may warn you on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
+>
+> **Code signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application submitted for upcoming signed releases).
 
 **Requirements:** Windows 10 or 11, x64. Windows 11 is recommended, since some visuals (rounded corners, Segoe UI Variable fonts) are Windows 11 features. Kaze falls back gracefully on Windows 10.
 
