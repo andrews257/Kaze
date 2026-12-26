@@ -38,6 +38,7 @@ use crate::sys::tray::{
 use crate::sys::feedback::{
     self, FeedbackStatus, WM_FEEDBACK_REPLIES, WM_FEEDBACK_RESULT, WM_VERSION_PING_DONE,
 };
+use crate::sys::ipc::{self, IpcBridge, IpcCommand, WM_LIVE_IPC};
 use crate::sys::updater::{UpdateService, UpdateStatus, WM_UPDATE_STATE};
 use crate::sys::today::WeatherSource;
 use crate::sys::worker::{
@@ -197,6 +198,8 @@ struct Runtime {
     last_feedback_cooldown_shown: u64,
     last_reply_check: Option<Instant>,
     last_seasonal_check: Instant,
+    last_downloads_check: Instant,
+    ipc: IpcBridge,
 }
 
 thread_local! {
@@ -207,6 +210,9 @@ thread_local! {
 }
 
 fn main() {
+    if ipc::try_handle_cli_args() {
+        return;
+    }
     #[cfg(feature = "motion-preview")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--motion-preview") {
         motion_preview::run();
@@ -445,6 +451,8 @@ unsafe extern "system" fn wnd_proc(
             sync_global_hotkey(hwnd, &mut state);
             sync_adjustment_hotkeys(hwnd, &mut state);
             state.trackpad_registration_error = state.config.trackpad_edge_shortcuts && !TouchpadInput::register(hwnd, true);
+            let ipc_bridge = IpcBridge::new();
+            ipc_bridge.spawn_listener(hwnd);
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(Runtime {
                     hwnd,
@@ -478,6 +486,8 @@ unsafe extern "system" fn wnd_proc(
                     last_feedback_cooldown_shown: 0,
                     last_reply_check,
                     last_seasonal_check: Instant::now(),
+                    last_downloads_check: Instant::now(),
+                    ipc: ipc_bridge,
                 });
             });
             LRESULT(0)
@@ -493,6 +503,59 @@ unsafe extern "system" fn wnd_proc(
                         if rt.window_visible && !rt.anim_timer_active {
                             rt.state.dirty = true;
                         }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LIVE_IPC => {
+            RUNTIME.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    let cmds = rt.ipc.drain();
+                    let mut changed = false;
+                    for cmd in cmds {
+                        match cmd {
+                            IpcCommand::Event { event, reply_tx } => {
+                                if let Some(tx) = reply_tx {
+                                    rt.ipc.register_reply(event.id.clone(), tx);
+                                }
+                                rt.state.push_live_event(event);
+                                changed = true;
+                            }
+                            IpcCommand::Activity { activity, reply_tx } => {
+                                if let Some(tx) = reply_tx {
+                                    rt.ipc.register_reply(activity.id.clone(), tx);
+                                }
+                                rt.state.upsert_live_activity(activity);
+                                changed = true;
+                            }
+                            IpcCommand::Clear { id } => {
+                                rt.ipc.clear_reply(&id);
+                                if id == "all" {
+                                    rt.state.live_events.clear();
+                                    rt.state.live_activities.clear();
+                                    rt.state.compact_activity_id = None;
+                                    rt.state.sync_compact_pages();
+                                    rt.state.dirty = true;
+                                    changed = true;
+                                } else {
+                                    let ev_prev = rt.state.live_events.len();
+                                    rt.state.live_events.retain(|e| e.id != id);
+                                    if rt.state.live_events.len() != ev_prev {
+                                        rt.state.dirty = true;
+                                        changed = true;
+                                    }
+                                    if rt.state.remove_live_activity(&id) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        ensure_visible(rt);
+                        sync_window_visibility(rt);
+                        ensure_anim_timer(rt);
                     }
                 }
             });
@@ -575,6 +638,7 @@ unsafe extern "system" fn wnd_proc(
                     let info = rt.state.live.power.clone();
                     rt.state.sync_power_events(&info)
                 };
+                let fp_event_triggered = rt.state.sync_first_party_live_events();
                 if !rt.state.wallpaper_accent_seeded
                     && rt.state.live.active_wallpaper_accent.is_some()
                 {
@@ -619,6 +683,7 @@ unsafe extern "system" fn wnd_proc(
                     || rt.state.has_synced_lyrics() != prev_has_lyrics
                     || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
                     || power_banner_triggered
+                    || fp_event_triggered
                     || rt.state.is_battery_banner_active()
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
@@ -2039,6 +2104,17 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     }
 
     // 1b. Expire temporary lyrics-loading hold, battery event banner, or toast; refresh clock & power
+    if rt.last_downloads_check.elapsed() >= Duration::from_secs(3) {
+        rt.last_downloads_check = Instant::now();
+        if let Some(dir) = crate::sys::downloads::downloads_dir() {
+            let found = crate::sys::downloads::scan_active_downloads(&dir, std::time::SystemTime::now());
+            if rt.state.sync_active_downloads(found) {
+                ensure_visible(rt);
+                sync_window_visibility(rt);
+                ensure_anim_timer(rt);
+            }
+        }
+    }
     if rt.last_seasonal_check.elapsed() >= Duration::from_secs(60) {
         rt.last_seasonal_check = Instant::now();
         let active_window = crate::sys::today::is_christmas_window();
@@ -2756,6 +2832,41 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             if rt.state.dismiss_active_live_event() {
                 ensure_anim_timer(rt);
             }
+        }
+        HitAction::ToggleTodayActivityView => {
+            rt.state.today_activity_view = !rt.state.today_activity_view;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::DismissLiveActivity(idx) => {
+            if let Some(id) = rt.state.live_activities.get(idx).map(|a| a.id.clone()) {
+                rt.ipc.clear_reply(&id);
+                if rt.state.remove_live_activity(&id) {
+                    ensure_anim_timer(rt);
+                }
+            }
+        }
+        HitAction::OpenLiveActivityTarget(idx) => {
+            if let Some(act) = rt.state.live_activities.get(idx) {
+                ipc::focus_window_or_open_url(act.target_hwnd, act.target_url.as_deref());
+            }
+        }
+        HitAction::TriggerLiveActivityAction(act_idx, action_idx) => {
+            if let Some((act_id, action_id)) = rt
+                .state
+                .live_activities
+                .get(act_idx)
+                .and_then(|a| a.actions.get(action_idx).map(|ac| (a.id.clone(), ac.id.clone())))
+            {
+                rt.ipc.send_reply(&act_id, &action_id);
+                let _ = rt.state.remove_live_activity(&act_id);
+                ensure_anim_timer(rt);
+            }
+        }
+        HitAction::ClearRecentLiveEvents => {
+            rt.state.recent_live_events.clear();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::Collapse => collapse_panel(rt),
         HitAction::SelectTab(tab) => {

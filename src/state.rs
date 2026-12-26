@@ -627,6 +627,11 @@ pub enum HitAction {
 
     // Live Events & Activities
     DismissLiveEvent,
+    ToggleTodayActivityView,
+    DismissLiveActivity(usize),
+    OpenLiveActivityTarget(usize),
+    TriggerLiveActivityAction(usize, usize),
+    ClearRecentLiveEvents,
 
     // Section 4: Stats
     SetStatsSort(StatsSort),
@@ -1318,6 +1323,13 @@ pub struct AppState {
     pub live_anim_phase: f32,
     pub compact_activity_id: Option<String>,
     pub today_activity_view: bool,
+    pub live_fp_seeded: bool,
+    pub live_prev_output_device: String,
+    pub live_prev_input_device: String,
+    pub live_prev_wifi_on: Option<bool>,
+    pub live_prev_wifi_ssid: Option<String>,
+    pub live_prev_bt_connected: Vec<(u64, String)>,
+    pub live_prev_download_name: Option<String>,
     pub todo_input_active: bool,
     pub weather_info_open: bool,
     pub weather_spin_angle: f32,
@@ -1657,6 +1669,13 @@ impl AppState {
             live_anim_phase: 0.0,
             compact_activity_id: None,
             today_activity_view: false,
+            live_fp_seeded: false,
+            live_prev_output_device: String::new(),
+            live_prev_input_device: String::new(),
+            live_prev_wifi_on: None,
+            live_prev_wifi_ssid: None,
+            live_prev_bt_connected: Vec::new(),
+            live_prev_download_name: None,
             todo_input_active: false,
             weather_info_open: false,
             weather_spin_angle: 0.0,
@@ -2451,7 +2470,237 @@ impl AppState {
 
     pub fn has_live_animation(&self) -> bool {
         self.is_live_event_banner_active()
-            || matches!(self.compact_page(), CompactPage::Activity(_))
+            || (!self.expanded && matches!(self.compact_page(), CompactPage::Activity(_)))
+            || (self.expanded && self.active_tab == TabId::Today && self.today_activity_view)
+    }
+
+    /// Compares the latest `LiveSnapshot` against the previously seen state and emits
+    /// clean first-party `LiveEvent` banners for:
+    /// - Audio output / input device switches
+    /// - Wi-Fi disconnect / reconnect
+    /// - Bluetooth device connect / disconnect
+    /// Silently seeds on the first snapshot so startup never spams banners.
+    pub fn sync_first_party_live_events(&mut self) -> bool {
+        let cur_out = self.live.audio.device_name.trim().to_string();
+        let cur_in = self.live.audio.mic_device_name.trim().to_string();
+        let cur_wifi_on = self.live.controls.wifi_on;
+        let cur_ssid = self
+            .live
+            .wifi_networks
+            .iter()
+            .find(|n| n.connected)
+            .map(|n| n.ssid.clone());
+        let cur_bt: Vec<(u64, String)> = self
+            .live
+            .bt_devices
+            .iter()
+            .filter(|d| d.connected)
+            .map(|d| (d.address, d.name.clone()))
+            .collect();
+
+        if !self.live_fp_seeded {
+            self.live_fp_seeded = true;
+            self.live_prev_output_device = cur_out;
+            self.live_prev_input_device = cur_in;
+            self.live_prev_wifi_on = cur_wifi_on;
+            self.live_prev_wifi_ssid = cur_ssid;
+            self.live_prev_bt_connected = cur_bt;
+            return false;
+        }
+
+        let now = Instant::now();
+        let mut emitted = false;
+
+        // Audio output switch
+        if !cur_out.is_empty()
+            && !self.live_prev_output_device.is_empty()
+            && cur_out != self.live_prev_output_device
+        {
+            self.push_live_event(LiveEvent {
+                id: "fp-audio-out".into(),
+                source: LiveSource::System,
+                state: LiveItemState::Info,
+                title: "Audio Output".into(),
+                detail: Some(cur_out.clone()),
+                progress: None,
+                priority: 4,
+                started: now,
+                until: Some(now + Duration::from_millis(3200)),
+                sticky: false,
+                paused_remaining: None,
+                actions: Vec::new(),
+                target_hwnd: None,
+                target_url: None,
+            });
+            emitted = true;
+        }
+        self.live_prev_output_device = cur_out;
+
+        // Audio input switch
+        if !cur_in.is_empty()
+            && !self.live_prev_input_device.is_empty()
+            && cur_in != self.live_prev_input_device
+        {
+            self.push_live_event(LiveEvent {
+                id: "fp-audio-in".into(),
+                source: LiveSource::System,
+                state: LiveItemState::Info,
+                title: "Microphone".into(),
+                detail: Some(cur_in.clone()),
+                progress: None,
+                priority: 4,
+                started: now,
+                until: Some(now + Duration::from_millis(3200)),
+                sticky: false,
+                paused_remaining: None,
+                actions: Vec::new(),
+                target_hwnd: None,
+                target_url: None,
+            });
+            emitted = true;
+        }
+        self.live_prev_input_device = cur_in;
+
+        // Wi-Fi state change
+        if let (Some(prev_on), Some(on)) = (self.live_prev_wifi_on, cur_wifi_on) {
+            if prev_on != on {
+                let (st, detail) = if on {
+                    (
+                        LiveItemState::Done,
+                        cur_ssid.clone().unwrap_or_else(|| "Connected".into()),
+                    )
+                } else {
+                    (LiveItemState::Error, "Disconnected".into())
+                };
+                self.push_live_event(LiveEvent {
+                    id: "fp-wifi".into(),
+                    source: LiveSource::System,
+                    state: st,
+                    title: "Wi-Fi".into(),
+                    detail: Some(detail),
+                    progress: None,
+                    priority: 5,
+                    started: now,
+                    until: Some(now + Duration::from_millis(3800)),
+                    sticky: false,
+                    paused_remaining: None,
+                    actions: Vec::new(),
+                    target_hwnd: None,
+                    target_url: None,
+                });
+                emitted = true;
+            }
+        }
+        self.live_prev_wifi_on = cur_wifi_on;
+        self.live_prev_wifi_ssid = cur_ssid;
+
+        // Bluetooth connect / disconnect (only when both lists are non-empty or state transitions)
+        let prev_bt = std::mem::take(&mut self.live_prev_bt_connected);
+        for (addr, name) in &cur_bt {
+            if !prev_bt.iter().any(|(a, _)| a == addr) {
+                self.push_live_event(LiveEvent {
+                    id: format!("fp-bt-{addr:x}"),
+                    source: LiveSource::System,
+                    state: LiveItemState::Done,
+                    title: name.clone(),
+                    detail: Some("Connected".into()),
+                    progress: None,
+                    priority: 5,
+                    started: now,
+                    until: Some(now + Duration::from_millis(4000)),
+                    sticky: false,
+                    paused_remaining: None,
+                    actions: Vec::new(),
+                    target_hwnd: None,
+                    target_url: None,
+                });
+                emitted = true;
+            }
+        }
+        for (addr, name) in &prev_bt {
+            if !cur_bt.iter().any(|(a, _)| a == addr) {
+                self.push_live_event(LiveEvent {
+                    id: format!("fp-bt-{addr:x}"),
+                    source: LiveSource::System,
+                    state: LiveItemState::Info,
+                    title: name.clone(),
+                    detail: Some("Disconnected".into()),
+                    progress: None,
+                    priority: 4,
+                    started: now,
+                    until: Some(now + Duration::from_millis(3400)),
+                    sticky: false,
+                    paused_remaining: None,
+                    actions: Vec::new(),
+                    target_hwnd: None,
+                    target_url: None,
+                });
+                emitted = true;
+            }
+        }
+        self.live_prev_bt_connected = cur_bt;
+
+        emitted
+    }
+
+    /// Updates or clears the active browser download `LiveActivity` and emits a quick
+    /// completion banner when a tracked download finishes.
+    pub fn sync_active_downloads(&mut self, found: Option<crate::sys::downloads::ActiveDownload>) -> bool {
+        let now = Instant::now();
+        match found {
+            Some(dl) => {
+                let size = crate::sys::downloads::format_bytes(dl.bytes);
+                let detail = if dl.active_count > 1 {
+                    format!("{size}  ·  +{} more", dl.active_count - 1)
+                } else {
+                    size
+                };
+                let started = self
+                    .live_activities
+                    .iter()
+                    .find(|a| a.id == "downloads-active")
+                    .map(|a| a.started)
+                    .unwrap_or(now);
+                self.live_prev_download_name = Some(dl.display_name.clone());
+                self.upsert_live_activity(LiveActivity {
+                    id: "downloads-active".into(),
+                    source: LiveSource::System,
+                    state: LiveItemState::Working,
+                    title: dl.display_name,
+                    detail: Some(detail),
+                    progress: None,
+                    started,
+                    updated: now,
+                    actions: Vec::new(),
+                    target_hwnd: None,
+                    target_url: None,
+                });
+                true
+            }
+            None => {
+                let removed = self.remove_live_activity("downloads-active");
+                if let Some(prev_name) = self.live_prev_download_name.take() {
+                    self.push_live_event(LiveEvent {
+                        id: "fp-download-done".into(),
+                        source: LiveSource::System,
+                        state: LiveItemState::Done,
+                        title: "Download complete".into(),
+                        detail: Some(prev_name),
+                        progress: None,
+                        priority: 4,
+                        started: now,
+                        until: Some(now + Duration::from_millis(4000)),
+                        sticky: false,
+                        paused_remaining: None,
+                        actions: Vec::new(),
+                        target_hwnd: None,
+                        target_url: None,
+                    });
+                    return true;
+                }
+                removed
+            }
+        }
     }
 
     fn compact_media_width(&self) -> f32 {
@@ -4006,7 +4255,7 @@ impl AppState {
             self.focus_banner_phase = (self.focus_banner_phase + dt * 4.0) % std::f32::consts::TAU;
             any_moved = true;
         }
-        if !self.expanded && self.has_live_animation() {
+        if self.has_live_animation() {
             self.live_anim_phase = (self.live_anim_phase + dt * 3.0) % (std::f32::consts::TAU * 2.0);
             any_moved = true;
         }
@@ -6078,6 +6327,52 @@ mod tests {
             });
         }
         assert_eq!(st.recent_live_events.len(), MAX_RECENT_LIVE_EVENTS);
+    }
+
+    #[test]
+    fn first_party_events_seed_silently_and_emit_on_transitions() {
+        use super::LiveItemState;
+        let mut st = AppState::new(AppConfig::default());
+        st.live.audio.device_name = "Speakers".into();
+        st.live.controls.wifi_on = Some(true);
+
+        // First call seeds silently without spamming banners
+        assert!(!st.sync_first_party_live_events());
+        assert!(st.active_live_event().is_none());
+
+        // Switching output device emits an event
+        st.live.audio.device_name = "WH-1000XM5".into();
+        assert!(st.sync_first_party_live_events());
+        assert_eq!(st.active_live_event().map(|e| e.title.as_str()), Some("Audio Output"));
+        assert_eq!(
+            st.active_live_event().and_then(|e| e.detail.as_deref()),
+            Some("WH-1000XM5")
+        );
+
+        // Wi-Fi disconnect emits an error event with higher priority
+        st.live.controls.wifi_on = Some(false);
+        assert!(st.sync_first_party_live_events());
+        assert_eq!(st.active_live_event().map(|e| e.title.as_str()), Some("Wi-Fi"));
+        assert_eq!(st.active_live_event().map(|e| e.state), Some(LiveItemState::Error));
+    }
+
+    #[test]
+    fn active_downloads_add_activity_and_emit_done_banner_on_finish() {
+        let mut st = AppState::new(AppConfig::default());
+        assert!(st.sync_active_downloads(Some(crate::sys::downloads::ActiveDownload {
+            display_name: "kaze-setup.exe".into(),
+            bytes: 1024 * 1024,
+            active_count: 1,
+        })));
+        assert_eq!(st.live_activities.len(), 1);
+        assert_eq!(st.live_activities[0].id, "downloads-active");
+
+        assert!(st.sync_active_downloads(None));
+        assert!(st.live_activities.is_empty());
+        assert_eq!(
+            st.active_live_event().map(|e| e.title.as_str()),
+            Some("Download complete")
+        );
     }
 }
 

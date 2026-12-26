@@ -1,7 +1,8 @@
 use crate::render::{focus, icons, lerp_color, GlassRenderer, TextAlign};
-use crate::state::{AppState, HitAction, HitRegion, RectF};
+use crate::state::{AppState, HitAction, HitRegion, LiveItemState, RectF};
 use crate::sys::today::{format_last_updated, read_local_calendar};
 use crate::theme::{rgba, ThemeTokens};
+use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::core::Result;
 
@@ -13,7 +14,320 @@ pub fn draw_today_tab(
     tokens: &ThemeTokens,
     content: RectF,
 ) -> Result<()> {
-    draw_today_main(renderer, state, tokens, content, true)
+    // Sleek compact switcher bar in the top-right when Today has live activities/events or is viewing them.
+    let active_count = state.live_activities.len();
+    let show_toggle = state.today_activity_view || active_count > 0 || !state.recent_live_events.is_empty();
+    let body = if show_toggle {
+        let bar_h = 28.0;
+        let toggle_w = 138.0;
+        let toggle_rect = RectF::new(content.x + content.w - toggle_w, content.y, toggle_w, bar_h);
+        renderer.draw_sunken_field(toggle_rect, 14.0, tokens)?;
+
+        let half = toggle_w * 0.5;
+        let today_btn = RectF::new(toggle_rect.x + 2.0, toggle_rect.y + 2.0, half - 2.0, bar_h - 4.0);
+        let act_btn = RectF::new(toggle_rect.x + half, toggle_rect.y + 2.0, half - 2.0, bar_h - 4.0);
+        let pill = if state.today_activity_view { act_btn } else { today_btn };
+        renderer.draw_rounded_card(pill, 11.0, tokens.accent_soft_top, Some(tokens.accent_stroke))?;
+
+        let act_label = if active_count > 0 {
+            format!("Live ({active_count})")
+        } else {
+            "Live".to_string()
+        };
+        renderer.draw_text(
+            "Today",
+            &renderer.font_micro,
+            today_btn,
+            if state.today_activity_view { tokens.text_muted } else { tokens.text_primary },
+            TextAlign::Center,
+        )?;
+        renderer.draw_text(
+            &act_label,
+            &renderer.font_micro,
+            act_btn,
+            if state.today_activity_view { tokens.text_primary } else { tokens.text_muted },
+            TextAlign::Center,
+        )?;
+
+        if state.today_activity_view {
+            state.hit_regions.push(HitRegion {
+                rect: today_btn,
+                action: HitAction::ToggleTodayActivityView,
+            });
+        } else {
+            state.hit_regions.push(HitRegion {
+                rect: act_btn,
+                action: HitAction::ToggleTodayActivityView,
+            });
+        }
+
+        RectF::new(content.x, content.y + bar_h + 8.0, content.w, (content.h - bar_h - 8.0).max(120.0))
+    } else {
+        content
+    };
+
+    if state.today_activity_view {
+        return draw_today_live_activity_view(renderer, state, tokens, body);
+    }
+    draw_today_main(renderer, state, tokens, body, true)
+}
+
+fn draw_today_live_activity_view(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    area: RectF,
+) -> Result<()> {
+    let mut y = area.y;
+    let gap = 8.0;
+    let now = Instant::now();
+
+    if state.live_activities.is_empty() && state.recent_live_events.is_empty() {
+        let card = RectF::new(area.x, y, area.w, 128.0);
+        renderer.draw_glass_card(
+            card,
+            13.0,
+            tokens.card_top,
+            tokens.card_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+        icons::draw_agent_blob(
+            renderer,
+            card.x + 36.0,
+            card.y + 44.0,
+            14.0,
+            crate::state::LiveSource::Antigravity,
+            crate::state::LiveItemState::Working,
+            state.live_anim_phase,
+            tokens.accent,
+        )?;
+        renderer.draw_text(
+            "No active agents or events yet",
+            &renderer.font_title,
+            RectF::new(card.x + 68.0, card.y + 24.0, card.w - 86.0, 22.0),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "Trigger a live pill or agent card from PowerShell:",
+            &renderer.font_small,
+            RectF::new(card.x + 68.0, card.y + 48.0, card.w - 86.0, 18.0),
+            tokens.text_secondary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            "kaze.exe --activity --source claude --title \"Claude Code\" --detail \"Editing state.rs\"",
+            &renderer.font_mono,
+            RectF::new(card.x + 18.0, card.y + 84.0, card.w - 36.0, 24.0),
+            tokens.accent_text,
+            TextAlign::LeftCenter,
+        )?;
+        return Ok(());
+    }
+
+    // Active Live Activities
+    let activities = state.live_activities.clone();
+    for (idx, act) in activities.iter().enumerate() {
+        let card_h = 74.0;
+        if y + card_h > area.y + area.h {
+            break;
+        }
+        let card = RectF::new(area.x, y, area.w, card_h);
+        renderer.draw_glass_card(
+            card,
+            13.0,
+            tokens.card_top,
+            tokens.card_bottom,
+            tokens.card_rim_top,
+            tokens.card_rim_bottom,
+        )?;
+        let accent = act.source.mascot_color(tokens.accent);
+        let semantic = match act.state {
+            LiveItemState::Waiting => rgba(255, 184, 56, 0.96),
+            LiveItemState::Done => rgba(68, 219, 138, 0.96),
+            LiveItemState::Error => rgba(245, 92, 92, 0.96),
+            LiveItemState::Working | LiveItemState::Info => accent,
+        };
+
+        icons::draw_agent_blob(
+            renderer,
+            card.x + 30.0,
+            card.y + card.h * 0.5,
+            13.0,
+            act.source,
+            act.state,
+            state.live_anim_phase,
+            tokens.accent,
+        )?;
+
+        let secs = now.saturating_duration_since(act.started).as_secs();
+        let elapsed = if secs < 60 {
+            format!("{secs}s")
+        } else {
+            format!("{}m {:02}s", secs / 60, secs % 60)
+        };
+        let state_label = match act.state {
+            LiveItemState::Working => "Working",
+            LiveItemState::Waiting => "Needs input",
+            LiveItemState::Done => "Done",
+            LiveItemState::Error => "Error",
+            LiveItemState::Info => "Active",
+        };
+
+        // Right-side action buttons
+        let mut bx = card.x + card.w - 12.0;
+        let by = card.y + (card.h - 26.0) * 0.5;
+
+        // Dismiss X
+        let close_rect = RectF::new(bx - 24.0, by, 24.0, 26.0);
+        let close_hover = state.mouse_pos.is_some_and(|(hx, hy)| close_rect.contains(hx, hy));
+        if close_hover {
+            renderer.draw_rounded_card(close_rect, 8.0, rgba(255, 255, 255, 0.12), None)?;
+        }
+        icons::draw_close_x(
+            renderer,
+            close_rect.x + close_rect.w * 0.5,
+            close_rect.y + close_rect.h * 0.5,
+            4.0,
+            if close_hover { tokens.text_primary } else { tokens.text_muted },
+        )?;
+        state.hit_regions.push(HitRegion {
+            rect: close_rect,
+            action: HitAction::DismissLiveActivity(idx),
+        });
+        bx = close_rect.x - 6.0;
+
+        // Open button when target_hwnd or target_url exists
+        if act.target_hwnd.is_some() || act.target_url.is_some() {
+            let open_w = 54.0;
+            let open_rect = RectF::new(bx - open_w, by, open_w, 26.0);
+            let hovered = state.mouse_pos.is_some_and(|(hx, hy)| open_rect.contains(hx, hy));
+            renderer.draw_rounded_card(
+                open_rect,
+                8.0,
+                if hovered { rgba(255, 255, 255, 0.16) } else { rgba(255, 255, 255, 0.08) },
+                Some(tokens.card_rim_top),
+            )?;
+            renderer.draw_text("Open", &renderer.font_micro, open_rect, tokens.text_primary, TextAlign::Center)?;
+            state.hit_regions.push(HitRegion {
+                rect: open_rect,
+                action: HitAction::OpenLiveActivityTarget(idx),
+            });
+            bx = open_rect.x - 6.0;
+        }
+
+        // Custom interactive action buttons (e.g. Approve / Deny)
+        for (ac_idx, ac) in act.actions.iter().enumerate().rev() {
+            let bw = (ac.label.len() as f32 * 6.5 + 18.0).clamp(54.0, 96.0);
+            let btn = RectF::new(bx - bw, by, bw, 26.0);
+            let hovered = state.mouse_pos.is_some_and(|(hx, hy)| btn.contains(hx, hy));
+            let (bg, rim, fg) = if ac.is_primary {
+                (
+                    if hovered { semantic } else { rgba(68, 219, 138, 0.22) },
+                    rgba(68, 219, 138, 0.55),
+                    if hovered { rgba(10, 14, 18, 0.96) } else { tokens.text_primary },
+                )
+            } else if ac.is_destructive {
+                (
+                    if hovered { rgba(245, 92, 92, 0.85) } else { rgba(245, 92, 92, 0.18) },
+                    rgba(245, 92, 92, 0.45),
+                    tokens.text_primary,
+                )
+            } else {
+                (
+                    if hovered { rgba(255, 255, 255, 0.16) } else { rgba(255, 255, 255, 0.08) },
+                    tokens.card_rim_top,
+                    tokens.text_primary,
+                )
+            };
+            renderer.draw_rounded_card(btn, 8.0, bg, Some(rim))?;
+            renderer.draw_text(&ac.label, &renderer.font_micro, btn, fg, TextAlign::Center)?;
+            state.hit_regions.push(HitRegion {
+                rect: btn,
+                action: HitAction::TriggerLiveActivityAction(idx, ac_idx),
+            });
+            bx = btn.x - 6.0;
+        }
+
+        let tx = card.x + 56.0;
+        let tw = (bx - tx - 8.0).max(80.0);
+        renderer.draw_text(
+            &format!("{}  ·  {}", act.title, elapsed),
+            &renderer.font_small,
+            RectF::new(tx, card.y + 13.0, tw, 18.0),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        let sub = act.detail.as_deref().unwrap_or(state_label);
+        renderer.draw_text(
+            sub,
+            &renderer.font_micro,
+            RectF::new(tx, card.y + 34.0, tw, 16.0),
+            semantic,
+            TextAlign::LeftCenter,
+        )?;
+
+        if let Some(p) = act.progress {
+            let track = RectF::new(tx, card.y + 56.0, tw, 4.0);
+            renderer.draw_rounded_card(track, 2.0, rgba(255, 255, 255, 0.12), None)?;
+            let fw = (tw * p.clamp(0.0, 1.0)).max(4.0);
+            renderer.draw_rounded_card(RectF::new(tx, card.y + 56.0, fw, 4.0), 2.0, semantic, None)?;
+        }
+
+        y += card_h + gap;
+    }
+
+    // Recent Events list
+    if !state.recent_live_events.is_empty() && y + 36.0 < area.y + area.h {
+        renderer.draw_text(
+            "Recent Events",
+            &renderer.font_micro,
+            RectF::new(area.x + 4.0, y, 160.0, 20.0),
+            tokens.text_muted,
+            TextAlign::LeftCenter,
+        )?;
+        let clear_rect = RectF::new(area.x + area.w - 56.0, y, 52.0, 20.0);
+        renderer.draw_text("Clear", &renderer.font_micro, clear_rect, tokens.text_muted, TextAlign::RightCenter)?;
+        state.hit_regions.push(HitRegion {
+            rect: clear_rect,
+            action: HitAction::ClearRecentLiveEvents,
+        });
+        y += 24.0;
+
+        for ev in state.recent_live_events.iter().take(5) {
+            let row_h = 30.0;
+            if y + row_h > area.y + area.h {
+                break;
+            }
+            let row = RectF::new(area.x, y, area.w, row_h);
+            renderer.draw_rounded_card(row, 8.0, tokens.surface_sunken, Some(tokens.surface_sunken_rim))?;
+            icons::draw_agent_blob(
+                renderer,
+                row.x + 18.0,
+                row.y + row.h * 0.5,
+                6.5,
+                ev.source,
+                ev.state,
+                state.live_anim_phase,
+                tokens.accent,
+            )?;
+            let text = match &ev.detail {
+                Some(d) => format!("{} — {}", ev.title, d),
+                None => ev.title.clone(),
+            };
+            renderer.draw_text(
+                &text,
+                &renderer.font_micro,
+                RectF::new(row.x + 34.0, row.y, row.w - 46.0, row.h),
+                tokens.text_secondary,
+                TextAlign::LeftCenter,
+            )?;
+            y += row_h + 4.0;
+        }
+    }
+
+    Ok(())
 }
 
 fn draw_today_main(
