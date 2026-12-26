@@ -253,6 +253,7 @@ pub const ACCENT_PRESETS: [(&str, RgbColor); 7] = [
 #[serde(default)]
 pub struct AppConfig {
     pub visibility_mode: VisibilityMode,
+    pub agent_notch_pinned: bool,
     pub posture: Posture,
     pub appearance_mode: AppearanceMode,
     /// Controls frosted glass density over live background blur (0.0 = very clear glass, 1.0 = deep smoked frost).
@@ -306,6 +307,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             visibility_mode: VisibilityMode::SmartFullscreenHide,
+            agent_notch_pinned: false,
             posture: Posture::Notch,
             appearance_mode: AppearanceMode::LiquidGlass,
             glass_frost: 0.28,

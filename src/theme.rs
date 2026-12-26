@@ -379,6 +379,8 @@ pub mod metrics {
     pub const COMPACT_ACTIVITY_WIDTH: f32 = 286.0;
     pub const COMPACT_ACTIVITY_HEIGHT: f32 = 42.0;
     /// Compact transient live event banner dimensions.
+    pub const COMPACT_APPROVAL_WIDTH: f32 = 460.0;
+    pub const COMPACT_APPROVAL_HEIGHT: f32 = 48.0;
     pub const COMPACT_EVENT_BANNER_WIDTH: f32 = 312.0;
     pub const COMPACT_EVENT_BANNER_HEIGHT: f32 = 44.0;
     pub const COMPACT_PAGE_INDICATOR_WIDTH: f32 = 18.0;

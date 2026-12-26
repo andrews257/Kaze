@@ -33,6 +33,10 @@ pub fn draw_compact_notch(
         return renderer.fade(body, alpha, || draw_adjustment_meter(renderer, tokens, row, feedback));
     }
 
+    if let Some(approval) = state.pending_agent_approval().cloned() {
+        return draw_compact_pending_approval(renderer, state, tokens, body, &approval);
+    }
+
     if let Some(event) = state.active_live_event().cloned() {
         return draw_compact_live_event_banner(renderer, state, tokens, body, &event);
     }
@@ -134,7 +138,7 @@ pub fn draw_compact_notch(
         }
     }
 
-    if page != CompactPage::Media || media_alpha < 0.6 {
+    if (page == CompactPage::Media && media_alpha < 0.6) || page == CompactPage::Focus {
         state.hit_regions.truncate(hit_start);
     }
     res
@@ -285,6 +289,17 @@ fn draw_minimal_battery(
             None,
         )?;
     }
+    Ok(())
+}
+
+fn draw_agent_notch_pin(renderer: &GlassRenderer, state: &mut AppState, tokens: &ThemeTokens, rect: RectF) -> Result<()> {
+    let pinned = state.config.agent_notch_pinned;
+    let hovered = state.hover_t(HitAction::ToggleAgentNotchPin);
+    if hovered > 0.01 || pinned {
+        renderer.draw_rounded_card(RectF::new(rect.x + 2.0, rect.y + 3.0, rect.w - 4.0, rect.h - 6.0), 8.0, tokens.surface_sunken, None)?;
+    }
+    icons::draw_pin(renderer, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, pinned, if pinned { tokens.accent } else { tokens.text_secondary })?;
+    state.hit_regions.push(HitRegion { rect, action: HitAction::ToggleAgentNotchPin });
     Ok(())
 }
 
@@ -628,6 +643,38 @@ fn draw_system_alert_icon(
     }
 }
 
+fn draw_compact_pending_approval(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    activity: &LiveActivity,
+) -> Result<()> {
+    let amber = rgba(255, 184, 56, 0.96);
+    let cy = body.y + body.h * 0.5;
+    icons::draw_agent_blob(renderer, body.x + 24.0, cy, 10.0, activity.source, activity.state, state.live_anim_phase, tokens.accent)?;
+    let text_x = body.x + 43.0;
+    let text_w = (body.w - 198.0).max(80.0);
+    renderer.draw_text(&format!("{} · Approval required", activity.source.label()), &renderer.font_small,
+        RectF::new(text_x, body.y + 5.0, text_w, 17.0), amber, TextAlign::LeftCenter)?;
+    renderer.draw_text(activity.detail.as_deref().unwrap_or("Review the pending request"), &renderer.font_micro,
+        RectF::new(text_x, body.y + 23.0, text_w, 17.0), tokens.text_primary, TextAlign::LeftCenter)?;
+    // Do not expose action hit regions until the expanded-width banner is visible.
+    if body.w < 320.0 { return Ok(()); }
+    for (label, offset, color) in [("Allow", 146.0, rgba(68, 219, 138, 0.94)), ("Deny", 84.0, rgba(245, 92, 92, 0.92))] {
+        let Some(action) = activity.actions.iter().find(|action| action.label == label) else { continue; };
+        let rect = RectF::new(body.x + body.w - offset, cy - 13.0, 56.0, 26.0);
+        let hovered = state.mouse_pos.is_some_and(|(x, y)| rect.contains(x, y));
+        let mut fill = color;
+        fill.a = if hovered { 0.35 } else { 0.16 };
+        renderer.draw_rounded_card(rect, 8.0, fill, Some(color))?;
+        renderer.draw_text(label, &renderer.font_micro, rect, tokens.text_primary, TextAlign::Center)?;
+        state.hit_regions.push(HitRegion { rect, action: HitAction::TriggerLiveActivityAction(crate::state::live_activity_action_key(&activity.id, &action.id)) });
+    }
+    draw_agent_notch_pin(renderer, state, tokens, RectF::new(body.x + body.w - 26.0, body.y, 22.0, body.h))?;
+    Ok(())
+}
+
 fn draw_compact_live_event_banner(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -683,7 +730,12 @@ fn draw_compact_live_event_banner(
     }
 
     let show_close = state.is_compact_hovered() || event.sticky;
-    let right_pad = if show_close { 34.0 } else { 14.0 };
+    let agent_pin = event.source.is_agent() && matches!(event.state, LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error);
+    let pin_width = if agent_pin { 24.0 } else { 0.0 };
+    if agent_pin {
+        draw_agent_notch_pin(renderer, state, tokens, RectF::new(body.x + body.w - 30.0, body.y, 24.0, body.h))?;
+    }
+    let right_pad = if show_close { 34.0 + pin_width } else { 14.0 + pin_width };
     let text_x = cx + 18.0;
     let text_w = (body.x + body.w - right_pad - text_x).max(80.0);
 
@@ -713,7 +765,7 @@ fn draw_compact_live_event_banner(
     }
 
     if show_close {
-        let close_rect = RectF::new(body.x + body.w - 28.0, cy - 10.0, 20.0, 20.0);
+        let close_rect = RectF::new(body.x + body.w - 28.0 - pin_width, cy - 10.0, 20.0, 20.0);
         let hovered = state
             .mouse_pos
             .is_some_and(|(hx, hy)| close_rect.contains(hx, hy));
@@ -759,7 +811,7 @@ fn draw_compact_live_event_banner(
 
 fn draw_compact_live_activity(
     renderer: &GlassRenderer,
-    state: &AppState,
+    state: &mut AppState,
     tokens: &ThemeTokens,
     row: RectF,
     activity: &LiveActivity,
@@ -797,6 +849,13 @@ fn draw_compact_live_activity(
     )?;
 
     let elapsed = format_elapsed_short(Instant::now().saturating_duration_since(activity.started).as_secs());
+    let row = if activity.source.is_agent() && matches!(activity.state, LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error) {
+        let pin = RectF::new(row.x + row.w - 26.0, row.y, 24.0, row.h);
+        draw_agent_notch_pin(renderer, state, tokens, pin)?;
+        RectF::new(row.x, row.y, row.w - 26.0, row.h)
+    } else {
+        row
+    };
     let right_w = 46.0;
     let text_x = cx + 17.0;
     let text_w = (row.x + row.w - right_w - 6.0 - text_x).max(60.0);

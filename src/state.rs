@@ -224,6 +224,13 @@ impl FluidSliderState {
     }
 }
 
+pub fn live_activity_action_key(activity_id: &str, action_id: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    activity_id.hash(&mut hasher);
+    action_id.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub fn action_key(action: HitAction) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     action.hash(&mut hasher);
@@ -630,10 +637,16 @@ pub enum HitAction {
 
     // Live Events & Activities
     DismissLiveEvent,
+    ToggleAgentNotchPin,
     ToggleTodayActivityView,
+    OpenAgentDetails(usize),
+    CloseAgentDetails,
+    ToggleAgentTimeline,
+    AgentTimelinePage(i32),
+    AgentSessionPage(i32),
     DismissLiveActivity(usize),
     OpenLiveActivityTarget(usize),
-    TriggerLiveActivityAction(usize, usize),
+    TriggerLiveActivityAction(u64),
     ClearRecentLiveEvents,
 
     // Settings -> Integrations
@@ -642,6 +655,9 @@ pub enum HitAction {
     DisconnectIntegration(LiveSource),
     CopyIntegrationSnippet(LiveSource),
     TestIntegrationPing(LiveSource),
+    OpenCodexHookReview,
+    FocusAgentSource(LiveSource),
+    OpenIntegrationsSettings,
 
     // Section 4: Stats
     SetStatsSort(StatsSort),
@@ -731,7 +747,7 @@ pub enum CompactPage {
     Activity(usize),
 }
 
-pub const MAX_LIVE_ACTIVITIES: usize = 5;
+pub const MAX_LIVE_ACTIVITIES: usize = 64;
 pub const MAX_RECENT_LIVE_EVENTS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -749,6 +765,10 @@ pub enum LiveSource {
 }
 
 impl LiveSource {
+    pub fn is_agent(self) -> bool {
+        matches!(self, Self::Antigravity | Self::Claude | Self::Codex | Self::Cursor | Self::Gemini | Self::Copilot | Self::Windsurf)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity",
@@ -868,6 +888,42 @@ pub struct LiveActivity {
     pub actions: Vec<LiveAction>,
     pub target_hwnd: Option<isize>,
     pub target_url: Option<String>,
+    pub telemetry: AgentTelemetry,
+}
+
+impl LiveActivity {
+    pub fn is_pending_agent_approval(&self) -> bool {
+        self.source.is_agent()
+            && self.state == LiveItemState::Waiting
+            && self.actions.iter().any(|action| action.id == "allow")
+            && self.actions.iter().any(|action| action.id == "deny")
+    }
+}
+
+/// Optional values reported by the agent. Missing values remain unknown.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AgentTelemetry {
+    pub session: Option<String>,
+    pub hook_event: Option<String>,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    pub tool: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub context_percent: Option<f32>,
+    pub limit_percent: Option<f32>,
+    pub limit_reset: Option<String>,
+    pub secondary_limit_percent: Option<f32>,
+    pub secondary_limit_reset: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentHistoryEntry {
+    pub at: Instant,
+    pub state: LiveItemState,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1345,10 +1401,25 @@ pub struct AppState {
     pub live_anim_phase: f32,
     pub compact_activity_id: Option<String>,
     pub today_activity_view: bool,
+    pub selected_agent_activity: Option<String>,
+    pub agent_timeline: bool,
+    pub agent_timeline_page: usize,
+    pub agent_session_page: usize,
+    pub agent_history: HashMap<String, Vec<AgentHistoryEntry>>,
     pub selected_integration_agent: LiveSource,
     pub integrations_claude_connected: bool,
     pub integrations_codex_connected: bool,
     pub integrations_antigravity_connected: bool,
+    pub integrations_cursor_connected: bool,
+    pub integrations_gemini_connected: bool,
+    pub integrations_copilot_connected: bool,
+    pub integrations_windsurf_connected: bool,
+    pub last_agent_hook: HashMap<LiveSource, Instant>,
+    agent_completion_times: HashMap<String, u64>,
+    pub pending_agent_prompts: HashMap<String, LiveActivity>,
+    pub running_agent_apps: Vec<LiveSource>,
+    pub agent_done_until: [Option<Instant>; 10],
+    pub live_card_alpha: HashMap<String, f32>,
     pub live_fp_seeded: bool,
     pub live_prev_output_device: Option<String>,
     pub live_prev_input_device: Option<String>,
@@ -1696,10 +1767,25 @@ impl AppState {
             live_anim_phase: 0.0,
             compact_activity_id: None,
             today_activity_view: false,
+            selected_agent_activity: None,
+            agent_timeline: false,
+            agent_timeline_page: 0,
+            agent_session_page: 0,
+            agent_history: HashMap::new(),
             selected_integration_agent: LiveSource::Claude,
             integrations_claude_connected: false,
             integrations_codex_connected: false,
             integrations_antigravity_connected: false,
+            integrations_cursor_connected: false,
+            integrations_gemini_connected: false,
+            integrations_copilot_connected: false,
+            integrations_windsurf_connected: false,
+            last_agent_hook: HashMap::new(),
+            agent_completion_times: HashMap::new(),
+            pending_agent_prompts: HashMap::new(),
+            running_agent_apps: Vec::new(),
+            agent_done_until: [None; 10],
+            live_card_alpha: HashMap::new(),
             live_fp_seeded: false,
             live_prev_output_device: None,
             live_prev_input_device: None,
@@ -2381,6 +2467,30 @@ impl AppState {
         }
     }
 
+    pub fn pending_agent_approval(&self) -> Option<&LiveActivity> {
+        self.live_activities.iter().filter(|activity| activity.is_pending_agent_approval())
+            .min_by_key(|activity| activity.started)
+    }
+
+    pub fn resolve_approval_notice(&mut self, id: &str, action: Option<&str>, delivered: bool) {
+        let notice = format!("{id}:notice");
+        if let Some(event) = self.recent_live_events.iter_mut().find(|event| event.id == notice) {
+            let result = match (action, delivered) {
+                (Some("allow"), true) => "Allowed",
+                (Some("deny"), true) => "Denied",
+                (Some(_), false) => "Delivery failed",
+                _ => "Approval expired or cancelled",
+            };
+            event.detail = Some(match event.detail.take() {
+                Some(detail) => format!("{result} · {detail}"),
+                None => result.to_string(),
+            });
+            event.state = if delivered { LiveItemState::Done } else { LiveItemState::Info };
+            event.actions.clear();
+            self.dirty = true;
+        }
+    }
+
     pub fn active_live_event(&self) -> Option<&LiveEvent> {
         let now = Instant::now();
         self.live_events
@@ -2394,6 +2504,18 @@ impl AppState {
     }
 
     pub fn push_live_event(&mut self, event: LiveEvent) {
+        if event.state == LiveItemState::Done && event.source.is_agent() {
+            if let Some(id) = event.id.strip_suffix(":done").filter(|id| id.starts_with("hook:")) {
+                self.finish_hook_activity(id, event.source, crate::sys::agents::now_unix_ms());
+            }
+        }
+        if event.id.starts_with("hook:") {
+            self.last_agent_hook.insert(event.source, Instant::now());
+        }
+        if event.state == LiveItemState::Done && event.source != LiveSource::System {
+            let key = (event.source as usize).min(self.agent_done_until.len() - 1);
+            self.agent_done_until[key] = Some(Instant::now() + Duration::from_secs(60));
+        }
         // Only non-system events (agents, IPC, CLI) belong in Today -> Live recent history.
         if event.system_icon.is_none() {
             if let Some(pos) = self.recent_live_events.iter().position(|e| e.id == event.id) {
@@ -2466,8 +2588,128 @@ impl AppState {
         }
     }
 
-    pub fn upsert_live_activity(&mut self, activity: LiveActivity) {
+    fn finish_hook_activity(&mut self, id: &str, source: LiveSource, completed_ms: u64) -> bool {
+        self.agent_completion_times.entry(id.to_string()).and_modify(|old| *old = (*old).max(completed_ms)).or_insert(completed_ms);
+        if self.pending_agent_prompts.remove(id).is_some() { return false; }
+        let exact = self.live_activities.iter().any(|a| crate::sys::agents::hook_session_id(&a.id) == id && a.source == source);
+        if exact {
+            return self.remove_live_activity(id);
+        }
+        // Some integrations omit the session identifier on one lifecycle event.
+        // Only reconcile an anonymous identifier when there is exactly one candidate.
+        let candidates: std::collections::HashSet<_> = self.live_activities.iter().filter(|a| a.source == source && a.id.starts_with("hook:")).map(|a| crate::sys::agents::hook_session_id(&a.id).to_string()).collect();
+        if candidates.len() == 1 {
+            if let Some(fallback) = candidates.iter().next().filter(|candidate| id.ends_with(":default") || candidate.ends_with(":default")) {
+                self.agent_completion_times.insert(fallback.clone(), completed_ms);
+                return self.remove_live_activity(fallback);
+            }
+        }
+        false
+    }
+
+    pub fn upsert_live_activity(&mut self, mut activity: LiveActivity) {
+        if activity.is_pending_agent_approval() && !self.live_activities.iter().any(|existing| existing.id == activity.id) {
+            // A new pending request must be discoverable even if Live was on a later page or details view.
+            self.agent_session_page = 0;
+            self.selected_agent_activity = None;
+            self.compact_activity_id = Some(activity.id.clone());
+            self.compact_focus_selected = false;
+        }
+        if activity.source.is_agent() && activity.id.starts_with("hook:") {
+            let parent_id = crate::sys::agents::hook_session_id(&activity.id);
+            if parent_id != activity.id {
+                self.pending_agent_prompts.remove(parent_id);
+            }
+            let prompt_only = matches!(activity.telemetry.hook_event.as_deref(), Some("userpromptsubmit" | "userpromptsubmitted"))
+                || (activity.telemetry.hook_event.is_none() && activity.telemetry.tool.is_none() && activity.detail.as_deref() == Some("Working…"));
+            let known_session = self.live.agents.native_sessions.contains(&activity.id);
+            let already_active = self.live_activities.iter().any(|a| a.id == activity.id);
+            if prompt_only && activity.state == LiveItemState::Working && !activity.id.ends_with(":default")
+                && self.live.agents.native_sources.contains(&activity.source) && !known_session && !already_active
+            {
+                // Codex can submit short internal prompts that never become a user turn.
+                // Wait for a transcript or subsequent tool hook before displaying them.
+                if self.pending_agent_prompts.len() >= MAX_LIVE_ACTIVITIES {
+                    if let Some(oldest) = self.pending_agent_prompts.values().min_by_key(|a| a.started).map(|a| a.id.clone()) {
+                        self.pending_agent_prompts.remove(&oldest);
+                    }
+                }
+                self.pending_agent_prompts.entry(activity.id.clone()).or_insert(activity);
+                return;
+            }
+            if let Some(pending) = self.pending_agent_prompts.remove(&activity.id) {
+                activity.started = pending.started;
+            }
+        }
+        if activity.source.is_agent() && activity.id.starts_with("hook:") {
+            let post_tool = matches!(activity.telemetry.hook_event.as_deref(), Some("posttooluse" | "posttoolusefailure"));
+            if post_tool && self.agent_completion_times.contains_key(&activity.id) && !self.live_activities.iter().any(|a| a.id == activity.id) {
+                return;
+            }
+        }
+        if activity.source != LiveSource::System {
+            let previous = self.live_activities.iter().find(|a| a.id == activity.id).or_else(|| self.live_activities.iter().find(|a| a.source == activity.source && a.id.ends_with("-passive"))).map(|a| a.state);
+            let notify = match activity.state {
+                LiveItemState::Working => matches!(previous, None | Some(LiveItemState::Done | LiveItemState::Info)),
+                LiveItemState::Waiting | LiveItemState::Error | LiveItemState::Done => previous != Some(activity.state),
+                LiveItemState::Info => false,
+            };
+            if previous == Some(LiveItemState::Waiting) && activity.state == LiveItemState::Working {
+                let notice_id = format!("{}:notice", activity.id);
+                self.live_events.retain(|e| e.id != notice_id);
+            }
+            if notify {
+                let now = Instant::now();
+                self.push_live_event(LiveEvent {
+                    id: format!("{}:notice", activity.id), source: activity.source, state: activity.state,
+                    title: activity.source.label().to_string(),
+                    detail: Some(match activity.state {
+                        LiveItemState::Working => "Started working".into(),
+                        _ => activity.detail.clone().unwrap_or_else(|| activity.title.clone()),
+                    }), progress: None,
+                    priority: if activity.state == LiveItemState::Waiting { 7 } else { 5 },
+                    started: now, until: Some(now + Duration::from_secs(5)), sticky: false,
+                    paused_remaining: None, actions: Vec::new(), target_hwnd: activity.target_hwnd,
+                    target_url: activity.target_url.clone(), system_icon: None,
+                });
+            }
+            if self.agent_history.len() >= 64 && !self.agent_history.contains_key(&activity.id) {
+                if let Some(oldest) = self.agent_history.iter().min_by_key(|(_, entries)| entries.last().map(|e| e.at)).map(|(id, _)| id.clone()) {
+                    self.agent_history.remove(&oldest);
+                }
+            }
+            let entries = self.agent_history.entry(activity.id.clone()).or_default();
+            let detail = activity.detail.clone().unwrap_or_else(|| activity.title.clone());
+            if !entries.last().is_some_and(|e| e.state == activity.state && e.detail == detail) {
+                entries.push(AgentHistoryEntry { at: activity.updated, state: activity.state, detail });
+                if entries.len() > 40 { entries.remove(0); }
+            }
+        }
+        if activity.id.starts_with("hook:") {
+            self.last_agent_hook.insert(activity.source, Instant::now());
+        }
         if let Some(pos) = self.live_activities.iter().position(|a| a.id == activity.id) {
+            let old = &self.live_activities[pos];
+            let mut activity = activity;
+            let starts_turn = matches!(activity.telemetry.hook_event.as_deref(), Some("userpromptsubmit" | "userpromptsubmitted" | "preinvocation" | "beforesubmitprompt" | "beforeagent" | "pre_user_prompt"));
+            if !starts_turn {
+                activity.started = old.started;
+            }
+            if activity.telemetry.session.is_some() || activity.id.starts_with("hook:") {
+                let previous = &old.telemetry;
+                if activity.telemetry.project.is_none() { activity.telemetry.project = previous.project.clone(); }
+                if activity.telemetry.model.is_none() { activity.telemetry.model = previous.model.clone(); }
+                if activity.telemetry.session.is_none() { activity.telemetry.session = previous.session.clone(); }
+                if activity.telemetry.input_tokens.is_none() { activity.telemetry.input_tokens = previous.input_tokens; }
+                if activity.telemetry.output_tokens.is_none() { activity.telemetry.output_tokens = previous.output_tokens; }
+                if activity.telemetry.cached_tokens.is_none() { activity.telemetry.cached_tokens = previous.cached_tokens; }
+                if activity.telemetry.context_percent.is_none() { activity.telemetry.context_percent = previous.context_percent; }
+                if activity.telemetry.limit_percent.is_none() { activity.telemetry.limit_percent = previous.limit_percent; }
+                if activity.telemetry.limit_reset.is_none() { activity.telemetry.limit_reset = previous.limit_reset.clone(); }
+                if activity.telemetry.secondary_limit_percent.is_none() { activity.telemetry.secondary_limit_percent = previous.secondary_limit_percent; }
+                if activity.telemetry.secondary_limit_reset.is_none() { activity.telemetry.secondary_limit_reset = previous.secondary_limit_reset.clone(); }
+                if activity.progress.is_none() { activity.progress = old.progress; }
+            }
             self.live_activities[pos] = activity;
         } else {
             self.live_activities.push(activity);
@@ -2489,9 +2731,37 @@ impl AppState {
     }
 
     pub fn remove_live_activity(&mut self, id: &str) -> bool {
+        let mut removed = self.remove_one_live_activity(id);
+        if id.starts_with("hook:") && crate::sys::agents::hook_session_id(id) == id {
+            let approvals: Vec<_> = self.live_activities.iter().filter(|activity| {
+                crate::sys::agents::hook_session_id(&activity.id) == id
+            }).map(|activity| activity.id.clone()).collect();
+            for approval in approvals {
+                removed |= self.remove_one_live_activity(&approval);
+            }
+        }
+        removed
+    }
+
+    fn remove_one_live_activity(&mut self, id: &str) -> bool {
+        self.pending_agent_prompts.remove(id);
+        let removed_src = self
+            .live_activities
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.source);
         let prev_len = self.live_activities.len();
         self.live_activities.retain(|a| a.id != id);
         if self.live_activities.len() != prev_len {
+            let notice_id = format!("{id}:notice");
+            self.live_events.retain(|e| e.id != notice_id);
+            if let Some(src) = removed_src {
+                if src != LiveSource::System {
+                    let key = (src as usize).min(self.agent_done_until.len() - 1);
+                    self.agent_done_until[key] = Some(Instant::now() + Duration::from_secs(60));
+                }
+            }
+            self.live_card_alpha.remove(id);
             if self.compact_activity_id.as_deref() == Some(id) {
                 self.compact_activity_id = None;
             }
@@ -2504,6 +2774,7 @@ impl AppState {
 
     pub fn has_live_animation(&self) -> bool {
         self.is_live_event_banner_active()
+            || (!self.expanded && self.pending_agent_approval().is_some())
             || (!self.expanded && matches!(self.compact_page(), CompactPage::Activity(_)))
             || (self.expanded && self.active_tab == TabId::Today)
             || (self.expanded && self.settings_open && self.settings_section == SettingsSection::Integrations)
@@ -2513,6 +2784,10 @@ impl AppState {
         self.integrations_claude_connected = crate::sys::integrations::is_connected(LiveSource::Claude);
         self.integrations_codex_connected = crate::sys::integrations::is_connected(LiveSource::Codex);
         self.integrations_antigravity_connected = crate::sys::integrations::is_connected(LiveSource::Antigravity);
+        self.integrations_cursor_connected = crate::sys::integrations::is_connected(LiveSource::Cursor);
+        self.integrations_gemini_connected = crate::sys::integrations::is_connected(LiveSource::Gemini);
+        self.integrations_copilot_connected = crate::sys::integrations::is_connected(LiveSource::Copilot);
+        self.integrations_windsurf_connected = crate::sys::integrations::is_connected(LiveSource::Windsurf);
     }
 
     pub fn is_integration_connected(&self, source: LiveSource) -> bool {
@@ -2520,6 +2795,10 @@ impl AppState {
             LiveSource::Claude => self.integrations_claude_connected,
             LiveSource::Codex => self.integrations_codex_connected,
             LiveSource::Antigravity => self.integrations_antigravity_connected,
+            LiveSource::Cursor => self.integrations_cursor_connected,
+            LiveSource::Gemini => self.integrations_gemini_connected,
+            LiveSource::Copilot => self.integrations_copilot_connected,
+            LiveSource::Windsurf => self.integrations_windsurf_connected,
             _ => false,
         }
     }
@@ -2707,6 +2986,145 @@ impl AppState {
 
     /// Updates or clears the active browser download `LiveActivity` and emits a quick
     /// completion banner when a tracked download finishes.
+    pub fn sync_discovered_agents(&mut self) -> bool {
+        let now = Instant::now();
+        let snap = self.live.agents.clone();
+        let mut changed = false;
+        let mut keep_passive_ids = std::collections::HashSet::new();
+        let now_ms = crate::sys::agents::now_unix_ms();
+        self.agent_completion_times.retain(|_, ts| now_ms.saturating_sub(*ts) < 30 * 60 * 1000);
+        // Reconcile lost Stop messages and native turn-completion records even when a hook card exists.
+        let completed: Vec<_> = self.live_activities.iter().filter_map(|activity| {
+            if !activity.source.is_agent() || !activity.id.starts_with("hook:") { return None; }
+            let session_id = crate::sys::agents::hook_session_id(&activity.id);
+            let default_id = crate::sys::agents::hook_activity_id(activity.source, None);
+            let completed_ms = snap.completed_sessions.get(session_id).or_else(|| {
+                let unique = self.live_activities.iter().filter(|a| a.source == activity.source && a.id.starts_with("hook:")).count() == 1;
+                if unique { snap.completed_sessions.get(&default_id) } else { None }
+            }).copied()?;
+            let started_ms = now_ms.saturating_sub(now.saturating_duration_since(activity.started).as_millis() as u64);
+            let has_newer_activity = self.live_activities.iter().any(|other| {
+                crate::sys::agents::hook_session_id(&other.id) == session_id
+                    && now_ms.saturating_sub(now.saturating_duration_since(other.started).as_millis() as u64) > completed_ms
+            });
+            (completed_ms >= started_ms && !has_newer_activity).then(|| (session_id.to_string(), activity.source, completed_ms))
+        }).collect();
+        for (id, source, completed_ms) in completed {
+            if self.finish_hook_activity(&id, source, completed_ms) {
+                self.push_live_event(LiveEvent {
+                    id: format!("{id}:recovered"), source, state: LiveItemState::Done,
+                    title: source.label().to_string(), detail: Some("Task complete".into()),
+                    progress: None, priority: 5, started: now,
+                    until: Some(now + Duration::from_secs(5)), sticky: false,
+                    paused_remaining: None, actions: Vec::new(), target_hwnd: None,
+                    target_url: None, system_icon: None,
+                });
+                changed = true;
+            }
+        }
+        for (id, completed_ms) in &snap.completed_sessions {
+            if now_ms.saturating_sub(*completed_ms) < 30 * 60 * 1000 {
+                self.agent_completion_times.entry(id.clone()).and_modify(|old| *old = (*old).max(*completed_ms)).or_insert(*completed_ms);
+            }
+        }
+
+        let confirmed: Vec<_> = self.pending_agent_prompts.iter().filter_map(|(id, activity)| {
+            if snap.native_sessions.contains(id) && !snap.completed_sessions.get(id).is_some_and(|completed| {
+                *completed >= now_ms.saturating_sub(now.saturating_duration_since(activity.started).as_millis() as u64)
+            }) {
+                Some(id.clone())
+            } else {
+                None
+            }
+        }).collect();
+        for id in confirmed {
+            if let Some(activity) = self.pending_agent_prompts.remove(&id) {
+                self.upsert_live_activity(activity);
+                changed = true;
+            }
+        }
+        self.pending_agent_prompts.retain(|_, activity| now.saturating_duration_since(activity.started) < Duration::from_secs(15));
+
+        for hint in &snap.hints {
+            // Only truly active/waiting/errored sessions become working cards; idle apps stay resting.
+            if !matches!(
+                hint.state,
+                LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error
+            ) {
+                continue;
+            }
+            let default_id = crate::sys::agents::hook_activity_id(hint.source, None);
+            if self.agent_completion_times.get(&hint.hook_id).into_iter().chain(self.agent_completion_times.get(&default_id)).any(|completed| *completed >= hint.observed_ms) {
+                continue;
+            }
+            // If an instant hook card is already active for this agent, prefer it and keep passive hidden.
+            let has_hook_card = self
+                .live_activities
+                .iter()
+                .any(|a| a.source == hint.source && !a.id.ends_with("-passive"));
+            if has_hook_card {
+                continue;
+            }
+            keep_passive_ids.insert(hint.id.clone());
+            let detail = if hint.tokens >= 1000 {
+                format!("{} · {}k tok", hint.detail, hint.tokens / 1000)
+            } else if hint.tokens > 0 {
+                format!("{} · {} tok", hint.detail, hint.tokens)
+            } else {
+                hint.detail.clone()
+            };
+            let started = self
+                .live_activities
+                .iter()
+                .find(|a| a.id == hint.id)
+                .map(|a| a.started)
+                .unwrap_or(now);
+            let existing = self.live_activities.iter().find(|a| a.id == hint.id);
+            let same = existing.is_some_and(|a| {
+                a.state == hint.state
+                    && a.detail.as_deref() == Some(detail.as_str())
+                    && a.target_hwnd == hint.target_hwnd
+            });
+            if !same {
+                self.upsert_live_activity(LiveActivity {
+                    id: hint.id.clone(),
+                    source: hint.source,
+                    state: hint.state,
+                    title: hint.title.clone(),
+                    detail: Some(detail),
+                    progress: None,
+                    started,
+                    updated: now,
+                    actions: Vec::new(),
+                    target_hwnd: hint.target_hwnd,
+                    target_url: None,
+                    telemetry: AgentTelemetry::default(),
+                });
+                changed = true;
+            }
+        }
+
+        let finished: Vec<_> = self.live_activities.iter()
+            .filter(|a| a.id.ends_with("-passive") && !keep_passive_ids.contains(&a.id))
+            .map(|a| (a.id.clone(), a.source)).collect();
+        for (id, source) in finished {
+            self.remove_live_activity(&id);
+            let still_working = self.live_activities.iter().any(|a| a.source == source && matches!(a.state, LiveItemState::Working | LiveItemState::Waiting));
+            if !still_working {
+                self.push_live_event(LiveEvent {
+                    id: format!("{id}:done"), source, state: LiveItemState::Done,
+                    title: source.label().to_string(), detail: Some("Activity ended".into()),
+                    progress: None, priority: 5, started: now,
+                    until: Some(now + Duration::from_secs(5)), sticky: false,
+                    paused_remaining: None, actions: Vec::new(), target_hwnd: None,
+                    target_url: None, system_icon: None,
+                });
+            }
+            changed = true;
+        }
+        changed
+    }
+
     pub fn sync_active_downloads(&mut self, found: Option<crate::sys::downloads::ActiveDownload>) -> bool {
         let now = Instant::now();
         match found {
@@ -2725,6 +3143,7 @@ impl AppState {
                     .unwrap_or(now);
                 self.live_prev_download_name = Some(dl.display_name.clone());
                 self.upsert_live_activity(LiveActivity {
+                    telemetry: AgentTelemetry::default(),
                     id: "downloads-active".into(),
                     source: LiveSource::System,
                     state: LiveItemState::Working,
@@ -2776,9 +3195,35 @@ impl AppState {
         }
     }
 
+    fn compact_agent_is_active(&self) -> bool {
+        match self.compact_page() {
+            CompactPage::Activity(idx) => self.live_activities.get(idx).is_some_and(|activity| {
+                activity.source.is_agent() && matches!(activity.state, LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error)
+            }),
+            _ => false,
+        }
+    }
+
+    pub fn toggle_agent_notch_pin(&mut self) {
+        self.config.agent_notch_pinned = !self.config.agent_notch_pinned;
+        if self.config.agent_notch_pinned {
+            if let Some(event) = self.active_live_event().filter(|event| event.source.is_agent()) {
+                if let Some(idx) = self.live_activities.iter().position(|activity| {
+                    activity.source == event.source && matches!(activity.state, LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error)
+                }) {
+                    self.select_compact_page(CompactPage::Activity(idx));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     pub fn compact_target_size(&self) -> (f32, f32) {
         if self.active_adjustment().is_some() {
             return (metrics::COMPACT_ADJUSTMENT_WIDTH, metrics::COMPACT_ADJUSTMENT_HEIGHT);
+        }
+        if self.pending_agent_approval().is_some() {
+            return (metrics::COMPACT_APPROVAL_WIDTH, metrics::COMPACT_APPROVAL_HEIGHT);
         }
         if self.is_live_event_banner_active() {
             return (
@@ -2811,7 +3256,7 @@ impl AppState {
             CompactPage::Media => (self.compact_media_width() + indicator_width, metrics::COMPACT_MEDIA_HEIGHT),
             CompactPage::Focus => (metrics::COMPACT_TIMER_WIDTH, metrics::COMPACT_TIMER_HEIGHT),
             CompactPage::Activity(_) => (
-                metrics::COMPACT_ACTIVITY_WIDTH + indicator_width,
+                metrics::COMPACT_ACTIVITY_WIDTH + indicator_width + if self.compact_agent_is_active() { 26.0 } else { 0.0 },
                 metrics::COMPACT_ACTIVITY_HEIGHT,
             ),
         };
@@ -2910,7 +3355,8 @@ impl AppState {
         let smart_live_activity = !settings
             && !self.expanded
             && !self.shelf_drag_hover
-            && (self.is_live_event_banner_active()
+            && (self.pending_agent_approval().is_some()
+                || self.is_live_event_banner_active()
                 || matches!(self.compact_page(), CompactPage::Activity(_)));
         let smart_focus = !settings
             && !self.expanded
@@ -2935,6 +3381,10 @@ impl AppState {
         if smart_live_activity {
             self.active_tab = TabId::Today;
             self.today_activity_view = true;
+            if self.pending_agent_approval().is_some() {
+                self.agent_session_page = 0;
+                self.selected_agent_activity = None;
+            }
             self.previous_view = None;
             self.spring_tab.set(1.0);
             self.tab_pill_init = false;
@@ -3228,9 +3678,28 @@ impl AppState {
                 ControlsSubView::AudioPicker => (720.0, 452.0),
             }
         } else if self.active_tab == TabId::Today {
-            match self.today_view {
-                TodaySubView::Main => TabId::Today.expanded_size(),
-                TodaySubView::FocusTimer => metrics::FOCUS_SUBVIEW_SIZE,
+            if self.today_activity_view {
+                let (base_w, _) = TabId::Today.expanded_size();
+                let active_shown = self.live_activities.len().min(4);
+                let has_more = self.live_activities.len() > 2;
+                let has_recent = !self.recent_live_events.is_empty();
+                let mut h = 400.0; // room for the station and session telemetry
+                if active_shown >= 2 {
+                    h += 130.0;
+                }
+                if has_more {
+                    h += 20.0;
+                }
+                if has_recent {
+                    let rc = self.recent_live_events.len().min(3);
+                    h += 24.0 + rc as f32 * 22.0;
+                }
+                (base_w, h.clamp(400.0, metrics::SETTINGS_SIZE.1))
+            } else {
+                match self.today_view {
+                    TodaySubView::Main => TabId::Today.expanded_size(),
+                    TodaySubView::FocusTimer => metrics::FOCUS_SUBVIEW_SIZE,
+                }
             }
         } else if self.active_tab == TabId::Lyrics {
             match self.config.lyrics_layout {
@@ -3247,6 +3716,9 @@ impl AppState {
             return true;
         }
         if self.expanded
+            || self.pending_agent_approval().is_some()
+            || (self.config.agent_notch_pinned && self.compact_agent_is_active())
+            || self.is_live_event_banner_active()
             || self.is_lyrics_sticky()
             || self.is_battery_banner_active()
             || self.is_dev_msg_banner_active()
@@ -3690,6 +4162,7 @@ impl AppState {
             || self.spring_focus_break_dur_num.is_moving(1.0, 0.004)
             || focus_anim_moving
             || self.is_focus_banner_active()
+            || self.has_live_animation()
             || (self.adjustment_overlay_visible() && self.active_adjustment().is_some_and(|feedback| feedback.animating(Instant::now())))
             || (self.focus_running
                 && self.expanded
@@ -4319,7 +4792,11 @@ impl AppState {
             any_moved = true;
         }
         if self.has_live_animation() {
-            self.live_anim_phase = (self.live_anim_phase + dt * 3.0) % (std::f32::consts::TAU * 2.0);
+            // Keep monotonic (no 4.19s wrap jump on non-integer sine frequencies)
+            self.live_anim_phase += dt * 3.0;
+            if self.live_anim_phase > 100_000.0 {
+                self.live_anim_phase = 0.0;
+            }
             any_moved = true;
         }
 
@@ -6250,6 +6727,7 @@ mod tests {
     ) -> super::LiveActivity {
         let now = Instant::now();
         super::LiveActivity {
+            telemetry: super::AgentTelemetry::default(),
             id: id.into(),
             source,
             state,
@@ -6327,6 +6805,150 @@ mod tests {
         st.begin_expansion(false);
         assert_eq!(st.active_tab, TabId::Today);
         assert!(!st.today_activity_view);
+    }
+
+    #[test]
+    fn agent_notices_temporarily_reveal_auto_hidden_notch_and_pin_keeps_it_visible() {
+        use super::{LiveItemState, LiveSource};
+        use crate::config::VisibilityMode;
+        let mut st = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, ..Default::default() });
+        assert!(st.should_hide());
+        st.upsert_live_activity(make_activity("codex", LiveSource::Codex, LiveItemState::Working, "Codex"));
+        assert!(!st.should_hide());
+        assert_eq!(st.active_live_event().unwrap().state, LiveItemState::Working);
+        st.dismiss_active_live_event();
+        st.upsert_live_activity(make_activity("codex", LiveSource::Codex, LiveItemState::Working, "Codex"));
+        assert!(st.should_hide(), "routine updates must not repeatedly reveal Kaze");
+        st.upsert_live_activity(make_activity("codex", LiveSource::Codex, LiveItemState::Waiting, "Codex"));
+        assert_eq!(st.active_live_event().unwrap().state, LiveItemState::Waiting);
+        assert!(!st.should_hide());
+        st.live.media.active = true;
+        st.focus_running = true;
+        st.toggle_agent_notch_pin();
+        assert!(st.config.agent_notch_pinned);
+        assert_eq!(st.compact_page(), CompactPage::Activity(0));
+        st.dismiss_active_live_event();
+        assert!(!st.should_hide());
+        assert!(st.select_compact_page(CompactPage::Media));
+        assert!(st.should_hide());
+        assert!(st.select_compact_page(CompactPage::Focus));
+        assert!(st.should_hide());
+        assert!(st.select_compact_page(CompactPage::Activity(0)));
+        assert!(!st.should_hide());
+        st.remove_live_activity("codex");
+        st.live.media.active = false;
+        st.focus_running = false;
+        assert!(st.should_hide());
+        let idle_width = st.compact_target_size().0;
+        st.config.agent_notch_pinned = false;
+        assert_eq!(st.compact_target_size().0, idle_width);
+        assert!(st.should_hide());
+    }
+
+    #[test]
+    fn completed_hook_reconciles_only_the_matching_turn_and_blocks_stale_passive_work() {
+        use super::{LiveItemState, LiveSource};
+        use crate::sys::agents::{AgentDiscoverySnapshot, DiscoveredAgentHint, hook_activity_id, now_unix_ms};
+        let mut st = AppState::new(AppConfig::default());
+        let finished = hook_activity_id(LiveSource::Codex, Some("one"));
+        let active = hook_activity_id(LiveSource::Codex, Some("two"));
+        st.upsert_live_activity(make_activity(&finished, LiveSource::Codex, LiveItemState::Working, "Codex"));
+        st.upsert_live_activity(make_activity(&active, LiveSource::Codex, LiveItemState::Working, "Codex"));
+        let completed_ms = now_unix_ms();
+        st.live.agents = std::sync::Arc::new(AgentDiscoverySnapshot {
+            completed_sessions: [(finished.clone(), completed_ms)].into_iter().collect(),
+            hints: vec![DiscoveredAgentHint {
+                id: "codex-passive".into(), source: LiveSource::Codex,
+                state: LiveItemState::Working, title: "Codex".into(),
+                detail: "Old passive hint".into(), surface: "CLI".into(), tokens: 0,
+                target_hwnd: None, hook_id: finished.clone(), observed_ms: completed_ms,
+            }],
+            ..Default::default()
+        });
+        assert!(st.sync_discovered_agents());
+        assert_eq!(st.live_activities.len(), 1);
+        assert_eq!(st.live_activities[0].id, active);
+        st.remove_live_activity(&active);
+        st.sync_discovered_agents();
+        assert!(st.live_activities.is_empty());
+        let mut late = make_activity(&finished, LiveSource::Codex, LiveItemState::Working, "Codex");
+        late.telemetry.hook_event = Some("posttooluse".into());
+        st.upsert_live_activity(late);
+        assert!(st.live_activities.is_empty());
+        let mut next = make_activity(&finished, LiveSource::Codex, LiveItemState::Working, "Codex");
+        next.telemetry.hook_event = Some("userpromptsubmit".into());
+        st.upsert_live_activity(next);
+        assert_eq!(st.live_activities.len(), 1);
+    }
+
+    #[test]
+    fn codex_prompt_without_a_session_does_not_leave_a_working_card() {
+        use super::{LiveItemState, LiveSource};
+        use crate::sys::agents::{AgentDiscoverySnapshot, hook_activity_id};
+        let mut st = AppState::new(AppConfig::default());
+        let id = hook_activity_id(LiveSource::Codex, Some("internal"));
+        st.live.agents = std::sync::Arc::new(AgentDiscoverySnapshot {
+            native_sources: [LiveSource::Codex].into_iter().collect(),
+            ..Default::default()
+        });
+        let mut prompt = make_activity(&id, LiveSource::Codex, LiveItemState::Working, "Codex");
+        prompt.telemetry.hook_event = Some("userpromptsubmit".into());
+        st.upsert_live_activity(prompt.clone());
+        assert!(st.live_activities.is_empty());
+        assert!(st.pending_agent_prompts.contains_key(&id));
+        st.pending_agent_prompts.get_mut(&id).unwrap().started -= Duration::from_secs(16);
+        st.sync_discovered_agents();
+        assert!(st.pending_agent_prompts.is_empty());
+        assert!(st.live_activities.is_empty());
+        st.upsert_live_activity(prompt);
+        let mut tool = make_activity(&id, LiveSource::Codex, LiveItemState::Working, "Codex");
+        tool.telemetry.hook_event = Some("pretooluse".into());
+        st.upsert_live_activity(tool);
+        assert_eq!(st.live_activities.len(), 1);
+        assert!(st.pending_agent_prompts.is_empty());
+    }
+
+    #[test]
+    fn pending_approval_remains_visible_and_resets_live_page_until_resolved() {
+        use super::{LiveAction, LiveItemState, LiveSource};
+        use crate::config::VisibilityMode;
+        let mut st = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, ..Default::default() });
+        st.live.media.active = true;
+        st.agent_session_page = 3;
+        st.selected_agent_activity = Some("old-details".into());
+        let id = "hook:codex:session:approval:1";
+        let mut approval = make_activity(id, LiveSource::Codex, LiveItemState::Waiting, "Codex");
+        approval.actions = vec![
+            LiveAction { id: "allow".into(), label: "Allow".into(), is_primary: true, is_destructive: false },
+            LiveAction { id: "deny".into(), label: "Deny".into(), is_primary: false, is_destructive: true },
+        ];
+        st.upsert_live_activity(approval);
+        assert_eq!(st.agent_session_page, 0);
+        assert!(st.selected_agent_activity.is_none());
+        st.dismiss_active_live_event();
+        assert!(!st.should_hide());
+        assert_eq!(st.compact_target_size().0, super::metrics::COMPACT_APPROVAL_WIDTH);
+        assert_eq!(st.pending_agent_approval().map(|a| a.id.as_str()), Some(id));
+        st.resolve_approval_notice(id, Some("allow"), true);
+        st.remove_live_activity(id);
+        assert!(st.pending_agent_approval().is_none());
+        assert!(st.should_hide());
+        assert!(st.recent_live_events.iter().any(|e| e.detail.as_deref().is_some_and(|detail| detail.starts_with("Allowed"))));
+    }
+
+    #[test]
+    fn completing_a_session_removes_only_its_approval_cards() {
+        use super::{LiveItemState, LiveSource};
+        use crate::sys::agents::hook_activity_id;
+        let mut st = AppState::new(AppConfig::default());
+        let first = hook_activity_id(LiveSource::Codex, Some("first"));
+        let other = hook_activity_id(LiveSource::Codex, Some("other"));
+        for id in [first.clone(), format!("{first}:approval:1"), format!("{first}:approval:2"), format!("{other}:approval:3")] {
+            st.upsert_live_activity(make_activity(&id, LiveSource::Codex, LiveItemState::Waiting, "Codex"));
+        }
+        assert!(st.remove_live_activity(&first));
+        assert_eq!(st.live_activities.len(), 1);
+        assert_eq!(st.live_activities[0].id, format!("{other}:approval:3"));
     }
 
     #[test]

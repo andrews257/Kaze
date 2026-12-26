@@ -2,6 +2,7 @@ use crate::render::GlassRenderer;
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
     D2D1_FILL_MODE_ALTERNATE, D2D_POINT_2F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
@@ -159,14 +160,14 @@ pub fn draw_kaze_logo_scaled(
             let cs = cord.Open()?;
             cs.BeginFigure(
                 point((742.0, 258.0)),
-                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                D2D1_FIGURE_BEGIN_HOLLOW,
             );
             cs.AddBezier(&D2D1_BEZIER_SEGMENT {
                 point1: point((828.0, 326.0)),
                 point2: point((942.0, 382.0)),
                 point3: point((1058.0, 424.0)),
             });
-            cs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            cs.EndFigure(D2D1_FIGURE_END_OPEN);
             cs.Close()?;
             renderer
                 .rt
@@ -218,7 +219,7 @@ pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
                     x: cx - dx,
                     y: y_end,
                 },
-                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                D2D1_FIGURE_BEGIN_HOLLOW,
             );
             sink.AddArc(&D2D1_ARC_SEGMENT {
                 point: D2D_POINT_2F {
@@ -233,7 +234,7 @@ pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                 arcSize: D2D1_ARC_SIZE_SMALL,
             });
-            sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
             sink.Close()?;
             renderer.rt.DrawGeometry(&geom, &brush, stroke, Some(&renderer.round_stroke));
         }
@@ -413,7 +414,7 @@ fn draw_speaker_inner(
                         x: origin_x + r * cos_a,
                         y: cy - r * sin_a,
                     },
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                    D2D1_FIGURE_BEGIN_HOLLOW,
                 );
                 s.AddArc(&D2D1_ARC_SEGMENT {
                     point: D2D_POINT_2F {
@@ -428,7 +429,7 @@ fn draw_speaker_inner(
                     sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                     arcSize: D2D1_ARC_SIZE_SMALL,
                 });
-                s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                s.EndFigure(D2D1_FIGURE_END_OPEN);
                 s.Close()?;
                 renderer
                     .rt
@@ -443,7 +444,7 @@ fn draw_speaker_inner(
                         x: cx + 1.8 + r * 0.45,
                         y: cy - r * 0.78,
                     },
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                    D2D1_FIGURE_BEGIN_HOLLOW,
                 );
                 s.AddArc(&D2D1_ARC_SEGMENT {
                     point: D2D_POINT_2F {
@@ -458,7 +459,7 @@ fn draw_speaker_inner(
                     sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                     arcSize: D2D1_ARC_SIZE_SMALL,
                 });
-                s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                s.EndFigure(D2D1_FIGURE_END_OPEN);
                 s.Close()?;
                 renderer.rt.DrawGeometry(&arc, &brush, 1.4, Some(&renderer.round_stroke));
             }
@@ -564,7 +565,7 @@ pub fn draw_moon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
                 x: cx + 1.5,
                 y: cy - r,
             },
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_BEGIN_HOLLOW,
         );
         sink.AddArc(&D2D1_ARC_SEGMENT {
             point: D2D_POINT_2F {
@@ -592,7 +593,7 @@ pub fn draw_moon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
             sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
             arcSize: D2D1_ARC_SIZE_SMALL,
         });
-        sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
         renderer.rt.DrawGeometry(&geom, &brush, 1.5, None);
     }
@@ -894,7 +895,7 @@ pub fn draw_mic(
                 x: cx - 4.4,
                 y: cy - 0.8,
             },
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_BEGIN_HOLLOW,
         );
         s.AddArc(&D2D1_ARC_SEGMENT {
             point: D2D_POINT_2F {
@@ -909,7 +910,7 @@ pub fn draw_mic(
             sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
             arcSize: D2D1_ARC_SIZE_SMALL,
         });
-        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.EndFigure(D2D1_FIGURE_END_OPEN);
         s.Close()?;
         renderer.rt.DrawGeometry(&arc, &brush, 1.35, Some(&renderer.round_stroke));
 
@@ -980,7 +981,7 @@ pub fn draw_lock(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
                 x: cx - 3.2,
                 y: cy - 0.6,
             },
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_BEGIN_HOLLOW,
         );
         s.AddLine(D2D_POINT_2F {
             x: cx - 3.2,
@@ -1003,7 +1004,7 @@ pub fn draw_lock(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
             x: cx + 3.2,
             y: cy - 0.6,
         });
-        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.EndFigure(D2D1_FIGURE_END_OPEN);
         s.Close()?;
         renderer.rt.DrawGeometry(&arc, &brush, 1.5, Some(&renderer.round_stroke));
     }
@@ -1025,7 +1026,7 @@ pub fn draw_eye(
         let sink = eye.Open()?;
         sink.BeginFigure(
             D2D_POINT_2F { x: cx - 7.0, y: cy },
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_BEGIN_HOLLOW,
         );
         sink.AddArc(&D2D1_ARC_SEGMENT {
             point: D2D_POINT_2F { x: cx + 7.0, y: cy },
@@ -1048,7 +1049,7 @@ pub fn draw_eye(
             arcSize: D2D1_ARC_SIZE_SMALL,
         });
         sink.EndFigure(
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN,
+            D2D1_FIGURE_END_OPEN,
         );
         sink.Close()?;
         renderer
@@ -1096,7 +1097,7 @@ pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLO
                 x: cx + r * 0.72,
                 y: cy - r * 0.68,
             },
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_BEGIN_HOLLOW,
         );
         s.AddArc(&D2D1_ARC_SEGMENT {
             point: D2D_POINT_2F {
@@ -1111,7 +1112,7 @@ pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLO
             sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
             arcSize: D2D1_ARC_SIZE_LARGE,
         });
-        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.EndFigure(D2D1_FIGURE_END_OPEN);
         s.Close()?;
         renderer.rt.DrawGeometry(&arc, &brush, 1.5, Some(&renderer.round_stroke));
 
@@ -1162,7 +1163,7 @@ pub fn draw_power_symbol(
                 x: cx + r * 0.52,
                 y: cy - r * 0.84,
             },
-            windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            D2D1_FIGURE_BEGIN_HOLLOW,
         );
         s.AddArc(&D2D1_ARC_SEGMENT {
             point: D2D_POINT_2F {
@@ -1177,7 +1178,7 @@ pub fn draw_power_symbol(
             sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
             arcSize: D2D1_ARC_SIZE_LARGE,
         });
-        s.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+        s.EndFigure(D2D1_FIGURE_END_OPEN);
         s.Close()?;
         renderer.rt.DrawGeometry(&arc, &brush, 1.55, Some(&renderer.round_stroke));
 
@@ -1819,14 +1820,15 @@ pub fn draw_agent_blob(
     // State-driven bounce & squash-stretch
     let (bob_y, sx, sy, look_x, look_y, tilt) = match item_state {
         LiveItemState::Working => {
-            let b = (phase * 1.6).sin();
+            // Energetic little grind/bounce when working hard!
+            let b = (phase * 2.4).sin();
             (
-                -b.abs() * radius * 0.14,
-                1.0 + b * 0.045,
-                1.0 - b * 0.045,
-                (phase * 0.7).sin() * radius * 0.14,
-                (phase * 0.35).cos() * radius * 0.05,
-                (phase * 0.8).sin() * 0.08,
+                -b.abs() * radius * 0.20,
+                1.0 + b * 0.075,
+                1.0 - b * 0.075,
+                (phase * 1.1).sin() * radius * 0.08,
+                (phase * 0.7).cos() * radius * 0.03,
+                (phase * 1.3).sin() * 0.11,
             )
         }
         LiveItemState::Waiting => {
@@ -1968,6 +1970,82 @@ pub fn draw_agent_blob(
 
         // Per-agent top/side accessories
         match source {
+            LiveSource::Codex => {
+                // Sleek matte-dark headphones with emerald accent rims (high contrast on cool-grey body)
+                let band_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.11,
+                    g: 0.13,
+                    b: 0.18,
+                    a: base_color.a * 0.96,
+                })?;
+                let rim_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.24,
+                    g: 0.85,
+                    b: 0.56,
+                    a: base_color.a * 0.98,
+                })?;
+                let cup_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.10,
+                    g: 0.12,
+                    b: 0.16,
+                    a: base_color.a * 0.98,
+                })?;
+                let band = renderer.d2d_factory.CreatePathGeometry()?;
+                let bs = band.Open()?;
+                let band_w = rx * 0.98;
+                let cup_y = by - ry * 0.04;
+                bs.BeginFigure(
+                    D2D_POINT_2F {
+                        x: bx - band_w,
+                        y: cup_y,
+                    },
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                bs.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: bx - band_w,
+                        y: by - ry * 1.40,
+                    },
+                    point2: D2D_POINT_2F {
+                        x: bx + band_w,
+                        y: by - ry * 1.40,
+                    },
+                    point3: D2D_POINT_2F {
+                        x: bx + band_w,
+                        y: cup_y,
+                    },
+                });
+                bs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                bs.Close()?;
+                renderer.rt.DrawGeometry(
+                    &band,
+                    &band_brush,
+                    (radius * 0.15).max(1.4),
+                    Some(&renderer.round_stroke),
+                );
+                let cup_rx = (radius * 0.19).max(1.4);
+                let cup_ry = (radius * 0.30).max(2.1);
+                for side in [-1.0f32, 1.0] {
+                    let cx = bx + side * band_w;
+                    let cup = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - cup_rx,
+                            top: cup_y - cup_ry,
+                            right: cx + cup_rx,
+                            bottom: cup_y + cup_ry,
+                        },
+                        radiusX: cup_rx,
+                        radiusY: cup_rx,
+                    };
+                    renderer.rt.FillRoundedRectangle(&cup, &cup_brush);
+                    renderer.rt.DrawRoundedRectangle(
+                        &cup,
+                        &rim_brush,
+                        (radius * 0.095).max(1.0),
+                        None,
+                    );
+                }
+            }
             LiveSource::Cursor => {
                 // Crisp tiny pointed ear-tufts
                 let ear_geom = renderer.d2d_factory.CreatePathGeometry()?;
@@ -2112,10 +2190,10 @@ pub fn draw_agent_blob(
                         Some(&renderer.round_stroke),
                     );
                 }
-                LiveItemState::Error => {
-                    // Stressed > < eyes
-                    let ew = radius * 0.13;
-                    let eh = radius * 0.12;
+                LiveItemState::Working => {
+                    // Cute determined > < eyes when working hard!
+                    let ew = radius * 0.135;
+                    let eh = radius * 0.11;
                     let tip = -side * ew;
                     renderer.rt.DrawLine(
                         D2D_POINT_2F { x: ex - tip, y: eye_y - eh },
@@ -2132,6 +2210,24 @@ pub fn draw_agent_blob(
                         Some(&renderer.round_stroke),
                     );
                 }
+                LiveItemState::Error => {
+                    // X X eyes on error (clearly distinct from Working's > <)
+                    let ew = radius * 0.11;
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: ex - ew, y: eye_y - ew },
+                        D2D_POINT_2F { x: ex + ew, y: eye_y + ew },
+                        &eye_brush,
+                        eye_stroke,
+                        Some(&renderer.round_stroke),
+                    );
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: ex - ew, y: eye_y + ew },
+                        D2D_POINT_2F { x: ex + ew, y: eye_y - ew },
+                        &eye_brush,
+                        eye_stroke,
+                        Some(&renderer.round_stroke),
+                    );
+                }
                 LiveItemState::Waiting => {
                     // Curious wide o o eyes
                     renderer.rt.FillEllipse(
@@ -2143,7 +2239,7 @@ pub fn draw_agent_blob(
                         &eye_brush,
                     );
                 }
-                LiveItemState::Working | LiveItemState::Info => {
+                LiveItemState::Info => {
                     if blinking {
                         renderer.rt.DrawLine(
                             D2D_POINT_2F { x: ex - radius * 0.12, y: eye_y },
@@ -2166,73 +2262,32 @@ pub fn draw_agent_blob(
             }
         }
 
-        // Front-layer eye accessories: Codex glasses & Copilot visor
-        match source {
-            LiveSource::Codex => {
-                let g_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.94,
-                    g: 0.96,
-                    b: 1.0,
-                    a: base_color.a * 0.78,
-                })?;
-                let gr = radius * 0.23;
-                for side in [-1.0f32, 1.0] {
-                    renderer.rt.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: bx + side * eye_dx + look_x * 0.65,
-                                y: eye_y,
-                            },
-                            radiusX: gr,
-                            radiusY: gr * 0.92,
-                        },
-                        &g_brush,
-                        (radius * 0.085).max(0.9),
-                        None,
-                    );
-                }
-                // Bridge
-                renderer.rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: bx - eye_dx + look_x * 0.65 + gr,
-                        y: eye_y,
-                    },
-                    D2D_POINT_2F {
-                        x: bx + eye_dx + look_x * 0.65 - gr,
-                        y: eye_y,
-                    },
-                    &g_brush,
-                    (radius * 0.085).max(0.9),
-                    None,
-                );
-            }
-            LiveSource::Copilot => {
-                let visor = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bx - rx * 0.70,
-                        top: eye_y - radius * 0.24,
-                        right: bx + rx * 0.70,
-                        bottom: eye_y + radius * 0.24,
-                    },
-                    radiusX: radius * 0.20,
-                    radiusY: radius * 0.20,
-                };
-                let v_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.06,
-                    g: 0.14,
-                    b: 0.22,
-                    a: base_color.a * 0.34,
-                })?;
-                let v_rim = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.88,
-                    g: 0.97,
-                    b: 1.0,
-                    a: base_color.a * 0.78,
-                })?;
-                renderer.rt.FillRoundedRectangle(&visor, &v_brush);
-                renderer.rt.DrawRoundedRectangle(&visor, &v_rim, (radius * 0.085).max(0.9), None);
-            }
-            _ => {}
+        // Front-layer eye accessory: Copilot visor
+        if source == LiveSource::Copilot {
+            let visor = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bx - rx * 0.70,
+                    top: eye_y - radius * 0.24,
+                    right: bx + rx * 0.70,
+                    bottom: eye_y + radius * 0.24,
+                },
+                radiusX: radius * 0.20,
+                radiusY: radius * 0.20,
+            };
+            let v_brush = renderer.solid_brush(D2D1_COLOR_F {
+                r: 0.06,
+                g: 0.14,
+                b: 0.22,
+                a: base_color.a * 0.34,
+            })?;
+            let v_rim = renderer.solid_brush(D2D1_COLOR_F {
+                r: 0.88,
+                g: 0.97,
+                b: 1.0,
+                a: base_color.a * 0.78,
+            })?;
+            renderer.rt.FillRoundedRectangle(&visor, &v_brush);
+            renderer.rt.DrawRoundedRectangle(&visor, &v_rim, (radius * 0.085).max(0.9), None);
         }
 
         // Tiny corner status dot for Waiting / Done / Error

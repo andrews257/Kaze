@@ -264,6 +264,7 @@ pub struct LiveSnapshot {
     pub picker_scanning: bool,
     pub picker_feedback: Option<PickerFeedback>,
     pub notice: Option<UiNotice>,
+    pub agents: Arc<crate::sys::agents::AgentDiscoverySnapshot>,
     pub city_search: CitySearchResult,
     pub shortcut_volume: LevelResult,
     pub shortcut_brightness: LevelResult,
@@ -393,6 +394,8 @@ impl SystemWorker {
             let mut last_manual_weather_refresh: Option<Instant> = None;
             let mut stats_sort = StatsSort::Ram;
             let mut last_slow_poll = Instant::now() - Duration::from_secs(10);
+            let mut last_agent_poll = Instant::now() - Duration::from_secs(20);
+            let mut last_agents = crate::sys::agents::AgentDiscoverySnapshot::default();
             let mut last_stats_poll = Instant::now() - Duration::from_secs(10);
             let mut last_controls = ControlsSnapshot::default();
             let mut last_power = PowerStatusInfo::default();
@@ -548,6 +551,7 @@ impl SystemWorker {
                 };
 
                 let mut wp_accent_updated = false;
+                let mut agent_updated = false;
                 if do_slow {
                     last_controls = read_controls_snapshot(
                         last_controls.keep_awake_on,
@@ -559,6 +563,11 @@ impl SystemWorker {
                         &mut last_wp_fp,
                         &mut active_wp_accent,
                     );
+                    if last_agent_poll.elapsed() >= Duration::from_secs(5) {
+                        last_agents = crate::sys::agents::discover_agent_snapshot();
+                        last_agent_poll = Instant::now();
+                        agent_updated = true;
+                    }
                     last_slow_poll = Instant::now();
                 }
 
@@ -944,6 +953,9 @@ impl SystemWorker {
                         guard.controls = last_controls.clone();
                         guard.power = last_power.clone();
                         guard.stats = last_stats.clone();
+                        if agent_updated {
+                            guard.agents = Arc::new(last_agents.clone());
+                        }
                         if wp_accent_updated {
                             guard.wallpapers = Arc::new(wp_catalog.items.clone());
                             guard.active_wallpaper_accent = active_wp_accent;

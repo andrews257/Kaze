@@ -23,24 +23,43 @@ pub enum IntegrationMode {
 
 pub fn integration_mode(source: LiveSource) -> IntegrationMode {
     match source {
-        LiveSource::Claude | LiveSource::Codex | LiveSource::Antigravity => {
-            IntegrationMode::AutoHook
-        }
+        LiveSource::Claude
+        | LiveSource::Codex
+        | LiveSource::Antigravity
+        | LiveSource::Cursor
+        | LiveSource::Gemini
+        | LiveSource::Copilot
+        | LiveSource::Windsurf => IntegrationMode::AutoHook,
         _ => IntegrationMode::CopySnippet,
     }
 }
 
 pub fn agent_summary(source: LiveSource) -> &'static str {
     match source {
-        LiveSource::Claude => "1-click installs live tool, step & approval hooks in ~/.claude/settings.json",
-        LiveSource::Codex => "1-click adds Kaze notify hook in ~/.codex/config.toml",
+        LiveSource::Claude => "1-click installs live tool, todo & approval hooks in ~/.claude/settings.json",
+        LiveSource::Codex => "1-click installs live tool, plan & turn hooks in ~/.codex/hooks.json",
         LiveSource::Antigravity => "1-click installs live tool, step & progress hooks in ~/.gemini/config/hooks.json",
-        LiveSource::Cursor => "Copy prompt into Cursor — it sets up live task & step progress updates",
-        LiveSource::Gemini => "Copy prompt into Gemini CLI — it sets up live task & step progress updates",
-        LiveSource::Copilot => "Copy prompt into Copilot — it sets up live task & step progress updates",
-        LiveSource::Windsurf => "Copy prompt into Windsurf — it sets up live task & step progress updates",
+        LiveSource::Cursor => "1-click installs live prompt, edit & shell hooks in ~/.cursor/hooks.json",
+        LiveSource::Gemini => "1-click installs live tool, alert & turn hooks in ~/.gemini/settings.json",
+        LiveSource::Copilot => "1-click installs live prompt, tool & session hooks in ~/.copilot/hooks/kaze.json",
+        LiveSource::Windsurf => "1-click installs live Cascade hooks in ~/.codeium/windsurf/hooks.json",
         LiveSource::Terminal => "Paste once into your PowerShell profile to get `kaze-run <cmd>`",
         _ => "Send live events over \\\\.\\pipe\\kaze-ipc",
+    }
+}
+
+/// Capabilities actually exposed by each integration on Windows (never overstates support).
+pub fn agent_capabilities(source: LiveSource) -> &'static [&'static str] {
+    match source {
+        LiveSource::Antigravity => &["Live tools", "Progress", "Focus"],
+        LiveSource::Claude => &["Live tools", "Progress", "Tokens", "Limits*", "Focus"],
+        LiveSource::Codex => &["Live tools", "Progress", "Tokens", "Limits", "Focus"],
+        LiveSource::Cursor => &["Live tools", "Focus"],
+        LiveSource::Gemini => &["Live tools", "Focus"],
+        LiveSource::Copilot => &["Live tools", "Focus"],
+        LiveSource::Windsurf => &["Live tools", "Focus"],
+        LiveSource::Terminal => &["Command status", "Alerts"],
+        _ => &["IPC events"],
     }
 }
 
@@ -48,6 +67,118 @@ pub fn kaze_exe_path() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "kaze.exe".to_string())
+}
+
+/// Plain-English, accurate step-by-step setup instructions for every supported agent.
+pub fn agent_setup_steps(source: LiveSource) -> &'static str {
+    match source {
+        LiveSource::Antigravity => {
+            "1. Click Connect.\n2. Done — Antigravity loads Kaze hooks right away (no restart or approval needed)."
+        }
+        LiveSource::Codex => {
+            "1. Click Connect.\n2. In ChatGPT / Codex Desktop: Settings → Coding → Hooks → Trust all (or run /hooks in Codex CLI).\n3. Run one task — Kaze switches to Verified automatically.\n\nActive status & 5h/7d limit rings work automatically from local logs even without hooks."
+        }
+        LiveSource::Claude => {
+            "1. Click Connect.\n2. Restart Claude Code or start a new session.\n3. Run a prompt — Kaze switches to Verified and shows Allow / Deny prompts.\n\nToken logs are read automatically from local session files."
+        }
+        LiveSource::Cursor => {
+            "1. Click Connect.\n2. Reload Cursor (Ctrl+Shift+P → Reload Window).\n3. Send a prompt — Kaze switches to Verified automatically."
+        }
+        LiveSource::Gemini => {
+            "1. Click Connect.\n2. Restart Gemini CLI.\n3. Run a prompt — Kaze switches to Verified automatically."
+        }
+        LiveSource::Copilot => {
+            "1. Click Connect.\n2. Start a new Copilot CLI or VS Code session.\n3. Run a prompt — Kaze switches to Verified automatically."
+        }
+        LiveSource::Windsurf => {
+            "1. Click Connect.\n2. Reload Windsurf (Ctrl+Shift+P → Reload Window).\n3. Send a Cascade prompt — Kaze switches to Verified automatically."
+        }
+        LiveSource::Terminal => {
+            "Paste once into your PowerShell $PROFILE:\nfunction kaze-run { param([Parameter(ValueFromRemainingArguments)]$cmd); ... }"
+        }
+        _ => "Send live events over \\\\.\\pipe\\kaze-ipc",
+    }
+}
+
+/// Short, plain-English next-step line shown directly under the agent title.
+pub fn next_step_hint(source: LiveSource, connected: bool, verified: bool, stale_exe: bool) -> &'static str {
+    if stale_exe {
+        return "Kaze moved or rebuilt — click Repair to update hook path.";
+    }
+    if verified {
+        return "Connected and receiving live hook events.";
+    }
+    if !connected {
+        return agent_summary(source);
+    }
+    match source {
+        LiveSource::Antigravity => "Ready — run one prompt to verify.",
+        LiveSource::Codex => "Trust Kaze in Settings → Coding → Hooks → Trust all.",
+        LiveSource::Cursor | LiveSource::Windsurf => "Reload the app window once to finish.",
+        LiveSource::Claude | LiveSource::Gemini | LiveSource::Copilot => {
+            "Start a new session once to finish."
+        }
+        _ => "Configured.",
+    }
+}
+
+/// Returns true if `codex` CLI is reachable on `PATH` (cached once per process so UI stays 60fps).
+pub fn codex_cli_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("where.exe")
+            .arg("codex")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Open an interactive Codex CLI for the user to review hook trust themselves.
+pub fn open_codex_review_terminal() -> Result<(), String> {
+    if !codex_cli_available() {
+        return Err(
+            "Codex CLI not found on PATH — trust Kaze in Codex Desktop: Settings → Coding → Hooks → Trust all."
+                .to_string(),
+        );
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+    std::process::Command::new("cmd.exe")
+        .args(["/k", "codex"])
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open Codex terminal: {e}"))
+}
+
+/// Best-effort installation detection. Configuration files alone are not evidence of installation.
+pub fn agent_install_detected(source: LiveSource) -> bool {
+    if detect_running_agent_apps().contains(&source) { return true; }
+    let names: &[&str] = match source {
+        LiveSource::Claude => &["claude"],
+        LiveSource::Codex => &["codex"],
+        LiveSource::Antigravity => &["antigravity"],
+        LiveSource::Cursor => &["cursor"],
+        LiveSource::Gemini => &["gemini"],
+        LiveSource::Copilot => &["copilot"],
+        LiveSource::Windsurf => &["windsurf"],
+        _ => return false,
+    };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        for app in ["Cursor", "Windsurf", "Antigravity"] {
+            dirs.push(PathBuf::from(&local).join("Programs").join(app));
+        }
+        dirs.push(PathBuf::from(local).join("Programs").join("Microsoft VS Code"));
+    }
+    dirs.iter().any(|dir| names.iter().any(|name| ["exe", "cmd", "bat", "ps1"].iter()
+        .any(|ext| dir.join(format!("{name}.{ext}")).is_file())))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -58,214 +189,523 @@ fn claude_settings_path() -> Option<PathBuf> {
     Some(home_dir()?.join(".claude").join("settings.json"))
 }
 
-fn codex_config_path() -> Option<PathBuf> {
-    Some(home_dir()?.join(".codex").join("config.toml"))
+fn codex_hooks_path() -> Option<PathBuf> {
+    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from)
+        .or_else(|| home_dir().map(|p| p.join(".codex")))?;
+    Some(home.join("hooks.json"))
 }
 
 fn antigravity_hooks_path() -> Option<PathBuf> {
     Some(home_dir()?.join(".gemini").join("config").join("hooks.json"))
 }
 
-pub fn is_connected(source: LiveSource) -> bool {
-    match source {
-        LiveSource::Claude => claude_settings_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.contains("kaze-hook") || s.contains("--source claude")),
-        LiveSource::Codex => codex_config_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.contains("--source codex")),
-        LiveSource::Antigravity => antigravity_hooks_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.contains("kaze-overlay") || s.contains("--source antigravity")),
-        _ => false,
+fn cursor_hooks_path() -> Option<PathBuf> {
+    Some(home_dir()?.join(".cursor").join("hooks.json"))
+}
+
+fn gemini_settings_path() -> Option<PathBuf> {
+    Some(home_dir()?.join(".gemini").join("settings.json"))
+}
+
+fn copilot_hooks_path() -> Option<PathBuf> {
+    Some(home_dir()?.join(".copilot").join("hooks").join("kaze.json"))
+}
+
+fn windsurf_hooks_path() -> Option<PathBuf> {
+    Some(
+        home_dir()?
+            .join(".codeium")
+            .join("windsurf")
+            .join("hooks.json"),
+    )
+}
+
+#[cfg(test)]
+fn is_legacy_kaze_codex_notify_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("notify")
+        && lower.contains("kaze")
+        && lower.contains("--source")
+        && lower.contains("codex")
+}
+
+fn read_json_object(path: &PathBuf) -> Result<Value, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let root: Value = if path.exists() {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {}: {e}. File left unchanged.", path.display()))?
+    } else {
+        json!({})
+    };
+    if !root.is_object() {
+        return Err(format!("Expected a JSON object in {}. File left unchanged.", path.display()));
+    }
+    Ok(root)
+}
+
+fn write_json(path: &PathBuf, root: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let pretty = serde_json::to_string_pretty(root).map_err(|e| e.to_string())?;
+    if path.exists() {
+        // Keep a single rolling backup per config file instead of accumulating unlimited copies.
+        let backup = PathBuf::from(format!("{}.kaze-backup", path.display()));
+        std::fs::copy(path, &backup)
+            .map_err(|e| format!("Could not back up {}: {e}", path.display()))?;
+    }
+    std::fs::write(path, pretty).map_err(|e| e.to_string())
+}
+
+fn is_kaze_hook_item(item: &Value, marker: &str) -> bool {
+    let s = item.to_string();
+    s.contains("kaze-hook") || s.contains(marker)
+}
+
+fn remove_kaze_hooks_from_object(hooks_obj: &mut serde_json::Map<String, Value>, marker: &str) {
+    for (_, val) in hooks_obj.iter_mut() {
+        if let Some(list) = val.as_array_mut() {
+            list.retain(|item| !is_kaze_hook_item(item, marker));
+        }
+    }
+}
+
+fn config_path_for(source: LiveSource) -> Option<PathBuf> {
+    match source {
+        LiveSource::Claude => claude_settings_path(),
+        LiveSource::Codex => codex_hooks_path(),
+        LiveSource::Antigravity => antigravity_hooks_path(),
+        LiveSource::Cursor => cursor_hooks_path(),
+        LiveSource::Gemini => gemini_settings_path(),
+        LiveSource::Copilot => copilot_hooks_path(),
+        LiveSource::Windsurf => windsurf_hooks_path(),
+        _ => None,
+    }
+}
+
+fn json_contains_kaze_hook(root: &Value, marker: &str) -> bool {
+    let Some(obj) = root.as_object() else {
+        return false;
+    };
+    if obj.contains_key("kaze-overlay") && marker == "--source antigravity" {
+        return true;
+    }
+    if let Some(hooks) = obj.get("hooks").and_then(|v| v.as_object()) {
+        for val in hooks.values() {
+            if let Some(list) = val.as_array() {
+                if list.iter().any(|item| is_kaze_hook_item(item, marker)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Extracts quoted executable paths from Kaze hook commands and checks if they exist on disk.
+pub fn has_stale_hook_exe(source: LiveSource) -> bool {
+    let Some(path) = config_path_for(source) else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let cur = kaze_exe_path().to_ascii_lowercase();
+    let mut found_cmd = false;
+    let mut check_str = |s: &str| {
+        if !s.contains("--hook-stdin") {
+            return false;
+        }
+        found_cmd = true;
+        let trimmed = s.trim_start_matches('&').trim();
+        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else if let Some(rest) = trimmed.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        if exe_part.is_empty() {
+            return false;
+        }
+        !PathBuf::from(exe_part).exists()
+            || (!cur.is_empty() && exe_part.to_ascii_lowercase() != cur)
+    };
+    let mut stale = false;
+    fn walk(v: &Value, check: &mut dyn FnMut(&str) -> bool, stale: &mut bool) {
+        match v {
+            Value::String(s) => {
+                if check(s) {
+                    *stale = true;
+                }
+            }
+            Value::Array(arr) => {
+                for x in arr {
+                    walk(x, check, stale);
+                }
+            }
+            Value::Object(map) => {
+                for x in map.values() {
+                    walk(x, check, stale);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&root, &mut check_str, &mut stale);
+    found_cmd && stale
+}
+
+pub fn is_connected(source: LiveSource) -> bool {
+    let marker = match source {
+        LiveSource::Claude => "--source claude",
+        LiveSource::Codex => "--source codex",
+        LiveSource::Antigravity => "--source antigravity",
+        LiveSource::Cursor => "--source cursor",
+        LiveSource::Gemini => "--source gemini",
+        LiveSource::Copilot => "--source copilot",
+        LiveSource::Windsurf => "--source windsurf",
+        _ => return false,
+    };
+    let Some(path) = config_path_for(source) else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    json_contains_kaze_hook(&root, marker)
+}
+
+/// Lightweight snapshot of which supported agent desktop/CLI apps are currently running.
+/// Uses Win32 ToolHelp (already linked by Kaze) — takes ~0.3ms on Windows.
+pub fn detect_running_agent_apps() -> Vec<LiveSource> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+
+    let mut found = Vec::new();
+    let push_once = |vec: &mut Vec<LiveSource>, src: LiveSource| {
+        if !vec.contains(&src) {
+            vec.push(src);
+        }
+    };
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return found;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                if name.contains("antigravity") {
+                    push_once(&mut found, LiveSource::Antigravity);
+                } else if name.contains("claude") {
+                    push_once(&mut found, LiveSource::Claude);
+                } else if name.contains("codex") {
+                    push_once(&mut found, LiveSource::Codex);
+                } else if name.contains("cursor") {
+                    push_once(&mut found, LiveSource::Cursor);
+                } else if name.contains("windsurf") {
+                    push_once(&mut found, LiveSource::Windsurf);
+                } else if name.contains("gemini") {
+                    push_once(&mut found, LiveSource::Gemini);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    found
 }
 
 /// Returns a ready-to-paste self-setup prompt for agents without auto-hooks,
 /// or a hook/helper snippet for Claude, Codex, and Terminal.
 pub fn snippet_for(source: LiveSource) -> String {
     let exe = kaze_exe_path();
-    let id = match source {
-        LiveSource::Claude => "claude",
-        LiveSource::Codex => "codex",
-        LiveSource::Antigravity => "antigravity",
-        LiveSource::Cursor => "cursor",
-        LiveSource::Gemini => "gemini",
-        LiveSource::Copilot => "copilot",
-        LiveSource::Windsurf => "windsurf",
-        LiveSource::Terminal => "terminal",
-        _ => "custom",
-    };
-    let name = source.label();
-    match source {
-        LiveSource::Terminal => format!(
-            "function kaze-run {{ param([Parameter(ValueFromRemainingArguments)]$cmd); & \"{exe}\" --activity --id cli --source terminal --state working --title \"Terminal\" --detail ($cmd -join ' '); & $cmd[0] $cmd[1..($cmd.Length-1)]; $ok = $?; & \"{exe}\" --clear cli; & \"{exe}\" --event --source terminal --state $(if($ok){{'done'}}else{{'error'}}) --title \"Terminal\" --detail $(if($ok){{'Command finished'}}else{{'Command failed'}}) }}"
-        ),
-        LiveSource::Antigravity
-        | LiveSource::Cursor
-        | LiveSource::Windsurf
-        | LiveSource::Gemini
-        | LiveSource::Copilot => format!(
-            "Please set up a persistent global rule/instruction (or hook, if you support one) so that from now on you send live tool, step & progress updates to my Kaze overlay:\n\
-- On each step change (planned steps & progress bar):\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state working --title \"{name}\" --detail \"Step X/Y: <current step>\" --progress <0.0..1.0>\n\
-- Before running a tool/edit/command, send a short detail:\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state working --title \"{name}\" --detail \"Editing <file> / Running <cmd>\"\n\
-- If you need my input or approval:\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state waiting --title \"{name}\" --detail \"Needs your input\"\n\
-- When finished:\n  & \"{exe}\" --clear {id}-1; & \"{exe}\" --event --source {id} --state done --title \"{name}\" --detail \"Task complete\""
-        ),
-        _ => format!(
-            "& \"{exe}\" --event --source {id} --state done --title \"{name}\" --detail \"Finished task\""
-        ),
+    if source == LiveSource::Terminal {
+        return format!(
+            "function kaze-run {{ param([Parameter(ValueFromRemainingArguments)]$cmd); if (!$cmd.Count) {{ return }}; $id = [guid]::NewGuid().ToString(); & \"{exe}\" --activity --id $id --source terminal --state working --title \"Terminal\" --detail ($cmd -join ' '); try {{ & $cmd[0] @($cmd | Select-Object -Skip 1); $ok = $? }} finally {{ & \"{exe}\" --clear $id }}; & \"{exe}\" --event --source terminal --state $(if($ok){{'done'}}else{{'error'}}) --title \"Terminal\" --detail \"Command finished\" }}"
+        );
     }
+    let events = match source {
+        LiveSource::Claude => "UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification, Stop, SessionEnd",
+        LiveSource::Codex => "UserPromptSubmit, PreToolUse, PostToolUse, PermissionRequest, Stop, Interrupt, SessionEnd",
+        LiveSource::Antigravity => "PreInvocation, PreToolUse, Stop",
+        LiveSource::Cursor => "beforeSubmitPrompt, beforeShellExecution, beforeReadFile, afterFileEdit, preToolUse, stop",
+        LiveSource::Gemini => "BeforeAgent, BeforeTool, Notification, AfterAgent, SessionEnd",
+        LiveSource::Copilot => "userPromptSubmitted, preToolUse, agentStop, sessionEnd",
+        LiveSource::Windsurf => "pre_user_prompt, pre_read_code, pre_write_code, pre_run_command, pre_mcp_tool_use, post_cascade_response",
+        _ => "supported lifecycle events",
+    };
+    let id = match source {
+        LiveSource::Claude => "claude", LiveSource::Codex => "codex",
+        LiveSource::Antigravity => "antigravity", LiveSource::Cursor => "cursor",
+        LiveSource::Gemini => "gemini", LiveSource::Copilot => "copilot",
+        LiveSource::Windsurf => "windsurf", _ => "custom",
+    };
+    format!("Set up Kaze integration for {} on Windows. Check your installed version's official hook schema first. Back up existing configuration and merge only Kaze entries, preserving other hooks. For each supported event ({events}), invoke \"{exe}\" --hook-stdin --source {id} --hook-event EVENT with the original JSON on stdin. Replace EVENT with the actual event name. Preserve the hook's JSON stdout and do not change permission policies. Tell me which hooks were installed and how to review them for trust. Do not claim verification until Kaze receives an event.", source.label())
+
 }
 
-/// Installs Kaze hooks for Claude Code (`~/.claude/settings.json`) or Codex (`~/.codex/config.toml`).
+/// Installs Kaze live hooks for supported agents without touching unrelated settings.
 pub fn connect_agent(source: LiveSource) -> Result<String, String> {
+    if !agent_install_detected(source) {
+        return Err(format!("Could not detect {}. Install it or use the setup prompt if it is installed elsewhere.", source.label()));
+    }
     let exe = kaze_exe_path();
+    let hook_cmd = |src: &str, event: &str| {
+        format!("\"{exe}\" --hook-stdin --source {src} --hook-event {event}")
+    };
     match source {
         LiveSource::Claude => {
             let path = claude_settings_path().ok_or("USERPROFILE not found")?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut root: Value = if path.exists() {
-                let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
-            if !root.is_object() {
-                root = json!({});
-            }
+            let mut root = read_json_object(&path)?;
             let hooks = root
                 .as_object_mut()
                 .unwrap()
                 .entry("hooks")
                 .or_insert_with(|| json!({}));
             if !hooks.is_object() {
-                *hooks = json!({});
+                return Err("Invalid hooks object. File left unchanged.".to_string());
             }
             let hooks_obj = hooks.as_object_mut().unwrap();
-            let make_entry = |cmd: String| {
-                json!({
+            for event_name in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Notification", "Stop", "SessionEnd"] {
+                let timeout = if event_name == "PermissionRequest" { crate::sys::ipc::PERMISSION_HOOK_TIMEOUT_SECS } else { 5 };
+                let entry = json!({
                     "matcher": "",
                     "hooks": [{
                         "type": "command",
-                        "command": cmd,
+                        "command": hook_cmd("claude", event_name),
+                        "timeout": timeout,
                         "_kaze": "kaze-hook"
                     }]
-                })
-            };
-            let specs = [
-                (
-                    "UserPromptSubmit",
-                    format!(
-                        "\"{exe}\" --hook-stdin --source claude --hook-event UserPromptSubmit"
-                    ),
-                ),
-                (
-                    "PreToolUse",
-                    format!(
-                        "\"{exe}\" --hook-stdin --source claude --hook-event PreToolUse"
-                    ),
-                ),
-                (
-                    "Notification",
-                    format!(
-                        "\"{exe}\" --hook-stdin --source claude --hook-event Notification"
-                    ),
-                ),
-                (
-                    "Stop",
-                    format!(
-                        "\"{exe}\" --hook-stdin --source claude --hook-event Stop"
-                    ),
-                ),
-            ];
-            for (event_name, cmd) in specs {
-                let arr = hooks_obj
-                    .entry(event_name)
-                    .or_insert_with(|| json!([]));
+                });
+                let arr = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
                 if let Some(list) = arr.as_array_mut() {
-                    list.retain(|item| !item.to_string().contains("kaze-hook") && !item.to_string().contains("--source claude"));
-                    list.push(make_entry(cmd));
+                    list.retain(|item| !is_kaze_hook_item(item, "--source claude"));
+                    list.push(entry);
                 }
             }
-            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
-            Ok("Connected Claude Code live hooks!".to_string())
+            write_json(&path, &root)?;
+            Ok("Configured Claude Code hooks.".to_string())
+        }
+        LiveSource::Codex => {
+            let path = codex_hooks_path().ok_or("USERPROFILE not found")?;
+            let mut root = read_json_object(&path)?;
+            let hooks = root
+                .as_object_mut()
+                .unwrap()
+                .entry("hooks")
+                .or_insert_with(|| json!({}));
+            if !hooks.is_object() {
+                return Err("Invalid hooks object. File left unchanged.".to_string());
+            }
+            let hooks_obj = hooks.as_object_mut().unwrap();
+            for event_name in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "Interrupt", "SessionEnd"] {
+                let timeout = match event_name { "PermissionRequest" => crate::sys::ipc::PERMISSION_HOOK_TIMEOUT_SECS, "Interrupt" | "SessionEnd" => 3, _ => 5 };
+                let entry = json!({
+                    "matcher": "",
+                    "hooks": [{
+                        "type": "command",
+                        "command": hook_cmd("codex", event_name),
+                        "commandWindows": format!("& '{}' --hook-stdin --source codex --hook-event {event_name}", exe.replace('\'', "''")),
+                        "timeout": timeout,
+                        "_kaze": "kaze-hook"
+                    }]
+                });
+                let arr = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    list.retain(|item| !is_kaze_hook_item(item, "--source codex"));
+                    list.push(entry);
+                }
+            }
+            write_json(&path, &root)?;
+            Ok("Configured Codex hooks. In Codex Desktop: Settings → Coding → Hooks → Trust all.".to_string())
         }
         LiveSource::Antigravity => {
             let path = antigravity_hooks_path().ok_or("USERPROFILE not found")?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut root: Value = if path.exists() {
-                let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
-            if !root.is_object() {
-                root = json!({});
-            }
+            let mut root = read_json_object(&path)?;
             let entry = json!({
                 "PreInvocation": [{
                     "type": "command",
-                    "command": format!("\"{exe}\" --hook-stdin --source antigravity --hook-event PreInvocation"),
+                    "command": hook_cmd("antigravity", "PreInvocation"),
                     "timeout": 5
                 }],
                 "PreToolUse": [{
                     "matcher": "*",
                     "hooks": [{
                         "type": "command",
-                        "command": format!("\"{exe}\" --hook-stdin --source antigravity --hook-event PreToolUse"),
+                        "command": hook_cmd("antigravity", "PreToolUse"),
                         "timeout": 5
                     }]
                 }],
                 "Stop": [{
                     "type": "command",
-                    "command": format!("\"{exe}\" --hook-stdin --source antigravity --hook-event Stop"),
+                    "command": hook_cmd("antigravity", "Stop"),
                     "timeout": 5
                 }]
             });
             root.as_object_mut()
                 .unwrap()
                 .insert("kaze-overlay".to_string(), entry);
-            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
-            Ok("Connected Antigravity live hooks!".to_string())
+            write_json(&path, &root)?;
+            Ok("Configured Antigravity hooks.".to_string())
         }
-        LiveSource::Codex => {
-            let path = codex_config_path().ok_or("USERPROFILE not found")?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        LiveSource::Cursor => {
+            let path = cursor_hooks_path().ok_or("USERPROFILE not found")?;
+            let mut root = read_json_object(&path)?;
+            let obj = root.as_object_mut().unwrap();
+            obj.entry("version").or_insert_with(|| json!(1));
+            let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+            if !hooks.is_object() {
+                return Err("Invalid hooks object. File left unchanged.".to_string());
             }
-            let mut content = if path.exists() {
-                std::fs::read_to_string(&path).unwrap_or_default()
-            } else {
-                String::new()
+            let hooks_obj = hooks.as_object_mut().unwrap();
+            for event_name in [
+                "beforeSubmitPrompt",
+                "beforeShellExecution",
+                "beforeReadFile",
+                "afterFileEdit",
+                "preToolUse",
+                "stop",
+            ] {
+                let entry = json!({
+                    "command": hook_cmd("cursor", event_name),
+                    "timeout": 5,
+                    "_kaze": "kaze-hook"
+                });
+                let arr = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    list.retain(|item| !is_kaze_hook_item(item, "--source cursor"));
+                    list.push(entry);
+                }
+            }
+            write_json(&path, &root)?;
+            Ok("Configured Cursor hooks.".to_string())
+        }
+        LiveSource::Gemini => {
+            let path = gemini_settings_path().ok_or("USERPROFILE not found")?;
+            let mut root = read_json_object(&path)?;
+            let hooks = root
+                .as_object_mut()
+                .unwrap()
+                .entry("hooks")
+                .or_insert_with(|| json!({}));
+            if !hooks.is_object() {
+                return Err("Invalid hooks object. File left unchanged.".to_string());
+            }
+            let hooks_obj = hooks.as_object_mut().unwrap();
+            let specs = [
+                ("BeforeAgent", ""),
+                ("BeforeTool", "*"),
+                ("Notification", "*"),
+                ("AfterAgent", ""),
+                ("SessionEnd", ""),
+            ];
+            for (event_name, matcher) in specs {
+                let entry = json!({
+                    "matcher": matcher,
+                    "hooks": [{
+                        "name": "kaze-hook",
+                        "type": "command",
+                        "command": hook_cmd("gemini", event_name),
+                        "timeout": 5000
+                    }]
+                });
+                let arr = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    list.retain(|item| !is_kaze_hook_item(item, "--source gemini"));
+                    list.push(entry);
+                }
+            }
+            write_json(&path, &root)?;
+            Ok("Configured Gemini CLI hooks.".to_string())
+        }
+        LiveSource::Copilot => {
+            let path = copilot_hooks_path().ok_or("USERPROFILE not found")?;
+            let make_entry = |event: &str| {
+                let bash = hook_cmd("copilot", event);
+                let powershell = format!("& {bash}");
+                json!({
+                    "type": "command",
+                    "powershell": powershell,
+                    "bash": bash,
+                    "timeoutSec": 5
+                })
             };
-            content.retain(|c| c != '\r');
-            let filtered: Vec<&str> = content
-                .lines()
-                .filter(|line| !line.contains("--source codex"))
-                .collect();
-            let mut next = filtered.join("\n");
-            if !next.is_empty() && !next.ends_with('\n') {
-                next.push('\n');
+            let mut root = read_json_object(&path)?;
+            let obj = root.as_object_mut().unwrap();
+            obj.entry("version").or_insert_with(|| json!(1));
+            let hooks = obj.entry("hooks").or_insert_with(|| json!({})).as_object_mut()
+                .ok_or("Invalid Copilot hooks object. File left unchanged.")?;
+            for event in ["userPromptSubmitted", "preToolUse", "agentStop", "sessionEnd"] {
+                let list = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut()
+                    .ok_or("Invalid Copilot hook list. File left unchanged.")?;
+                list.retain(|item| !is_kaze_hook_item(item, "--source copilot"));
+                list.push(make_entry(event));
             }
-            let escaped = exe.replace('\\', "\\\\");
-            next.push_str(&format!(
-                "notify = [\"{escaped}\", \"--event\", \"--source\", \"codex\", \"--state\", \"done\", \"--title\", \"Codex\", \"--detail\", \"Turn finished\"]\n"
-            ));
-            std::fs::write(&path, next).map_err(|e| e.to_string())?;
-            Ok("Connected Codex notify hook!".to_string())
+            write_json(&path, &root)?;
+            Ok("Configured Copilot hooks.".to_string())
+        }
+        LiveSource::Windsurf => {
+            let path = windsurf_hooks_path().ok_or("USERPROFILE not found")?;
+            let mut root = read_json_object(&path)?;
+            let hooks = root
+                .as_object_mut()
+                .unwrap()
+                .entry("hooks")
+                .or_insert_with(|| json!({}));
+            if !hooks.is_object() {
+                return Err("Invalid hooks object. File left unchanged.".to_string());
+            }
+            let hooks_obj = hooks.as_object_mut().unwrap();
+            for event_name in [
+                "pre_user_prompt",
+                "pre_read_code",
+                "pre_write_code",
+                "pre_run_command",
+                "pre_mcp_tool_use",
+                "post_cascade_response",
+            ] {
+                let entry = json!({
+                    "command": hook_cmd("windsurf", event_name),
+                    "show_output": false,
+                    "_kaze": "kaze-hook"
+                });
+                let arr = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    list.retain(|item| !is_kaze_hook_item(item, "--source windsurf"));
+                    list.push(entry);
+                }
+            }
+            write_json(&path, &root)?;
+            Ok("Configured Windsurf hooks.".to_string())
         }
         _ => Err("Copy the snippet for this agent to connect it.".to_string()),
     }
 }
 
-/// Removes Kaze's hook entries from Claude Code or Codex config files without touching other settings.
+/// Removes Kaze's hook entries from an agent's config file without touching other settings.
 pub fn disconnect_agent(source: LiveSource) -> Result<String, String> {
     match source {
         LiveSource::Claude => {
@@ -273,52 +713,83 @@ pub fn disconnect_agent(source: LiveSource) -> Result<String, String> {
             if !path.exists() {
                 return Ok("Already disconnected".to_string());
             }
-            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut root: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let mut root = read_json_object(&path)?;
             if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
-                for (_, val) in hooks_obj.iter_mut() {
-                    if let Some(list) = val.as_array_mut() {
-                        list.retain(|item| {
-                            !item.to_string().contains("kaze-hook")
-                                && !item.to_string().contains("--source claude")
-                        });
-                    }
-                }
+                remove_kaze_hooks_from_object(hooks_obj, "--source claude");
             }
-            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
+            write_json(&path, &root)?;
             Ok("Disconnected Claude Code".to_string())
+        }
+        LiveSource::Codex => {
+            let path = codex_hooks_path().ok_or("USERPROFILE not found")?;
+            if !path.exists() {
+                return Ok("Disconnected Codex".to_string());
+            }
+            let mut root = read_json_object(&path)?;
+            if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+                remove_kaze_hooks_from_object(hooks_obj, "--source codex");
+            }
+            write_json(&path, &root)?;
+            Ok("Disconnected Codex".to_string())
         }
         LiveSource::Antigravity => {
             let path = antigravity_hooks_path().ok_or("USERPROFILE not found")?;
             if !path.exists() {
                 return Ok("Already disconnected".to_string());
             }
-            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut root: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let mut root = read_json_object(&path)?;
             if let Some(obj) = root.as_object_mut() {
                 obj.remove("kaze-overlay");
             }
-            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
+            write_json(&path, &root)?;
             Ok("Disconnected Antigravity".to_string())
         }
-        LiveSource::Codex => {
-            let path = codex_config_path().ok_or("USERPROFILE not found")?;
+        LiveSource::Cursor => {
+            let path = cursor_hooks_path().ok_or("USERPROFILE not found")?;
             if !path.exists() {
                 return Ok("Already disconnected".to_string());
             }
-            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let filtered: Vec<&str> = raw
-                .lines()
-                .filter(|line| !line.contains("--source codex"))
-                .collect();
-            let mut out = filtered.join("\n");
-            if !out.is_empty() {
-                out.push('\n');
+            let mut root = read_json_object(&path)?;
+            if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+                remove_kaze_hooks_from_object(hooks_obj, "--source cursor");
             }
-            std::fs::write(&path, out).map_err(|e| e.to_string())?;
-            Ok("Disconnected Codex".to_string())
+            write_json(&path, &root)?;
+            Ok("Disconnected Cursor".to_string())
+        }
+        LiveSource::Gemini => {
+            let path = gemini_settings_path().ok_or("USERPROFILE not found")?;
+            if !path.exists() {
+                return Ok("Already disconnected".to_string());
+            }
+            let mut root = read_json_object(&path)?;
+            if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+                remove_kaze_hooks_from_object(hooks_obj, "--source gemini");
+            }
+            write_json(&path, &root)?;
+            Ok("Disconnected Gemini CLI".to_string())
+        }
+        LiveSource::Copilot => {
+            let path = copilot_hooks_path().ok_or("USERPROFILE not found")?;
+            if path.exists() {
+                let mut root = read_json_object(&path)?;
+                if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+                    remove_kaze_hooks_from_object(hooks, "--source copilot");
+                }
+                write_json(&path, &root)?;
+            }
+            Ok("Disconnected GitHub Copilot".to_string())
+        }
+        LiveSource::Windsurf => {
+            let path = windsurf_hooks_path().ok_or("USERPROFILE not found")?;
+            if !path.exists() {
+                return Ok("Already disconnected".to_string());
+            }
+            let mut root = read_json_object(&path)?;
+            if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+                remove_kaze_hooks_from_object(hooks_obj, "--source windsurf");
+            }
+            write_json(&path, &root)?;
+            Ok("Disconnected Windsurf".to_string())
         }
         _ => Ok("Already disconnected".to_string()),
     }
@@ -362,6 +833,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_configuration_is_rejected_and_backups_preserve_original() {
+        let dir = std::env::temp_dir().join(format!("kaze-config-test-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks.json");
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(read_json_object(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        write_json(&path, &json!({"hooks": {}})).unwrap();
+        let backup = std::fs::read_dir(&dir).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().ends_with("kaze-backup")).unwrap();
+        assert_eq!(std::fs::read_to_string(backup.path()).unwrap(), "{broken");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn json_connected_check_rejects_broken_or_empty_hooks() {
+        assert!(!json_contains_kaze_hook(&json!({"hooks": {"PreToolUse": []}}), "--source claude"));
+        assert!(json_contains_kaze_hook(
+            &json!({"hooks": {"PreToolUse": [{"_kaze": "kaze-hook"}]}}),
+            "--source claude"
+        ));
+        assert!(json_contains_kaze_hook(&json!({"kaze-overlay": {}}), "--source antigravity"));
+    }
+
+    #[test]
+    fn setup_guides_mention_codex_desktop_trust_all() {
+        let guide = agent_setup_steps(LiveSource::Codex);
+        assert!(guide.contains("Trust all"));
+        assert!(guide.contains("Hooks"));
+        assert!(next_step_hint(LiveSource::Codex, true, false, false).contains("Trust all"));
+        assert!(next_step_hint(LiveSource::Antigravity, true, true, false).contains("live hook"));
+    }
+
+    #[test]
     fn snippets_include_expected_agent_source() {
         let ag = snippet_for(LiveSource::Antigravity);
         assert!(ag.contains("--source antigravity"));
@@ -375,6 +881,20 @@ mod tests {
         assert_eq!(integration_mode(LiveSource::Claude), IntegrationMode::AutoHook);
         assert_eq!(integration_mode(LiveSource::Codex), IntegrationMode::AutoHook);
         assert_eq!(integration_mode(LiveSource::Antigravity), IntegrationMode::AutoHook);
-        assert_eq!(integration_mode(LiveSource::Cursor), IntegrationMode::CopySnippet);
+        assert_eq!(integration_mode(LiveSource::Cursor), IntegrationMode::AutoHook);
+        assert_eq!(integration_mode(LiveSource::Gemini), IntegrationMode::AutoHook);
+        assert_eq!(integration_mode(LiveSource::Copilot), IntegrationMode::AutoHook);
+        assert_eq!(integration_mode(LiveSource::Windsurf), IntegrationMode::AutoHook);
+        assert_eq!(integration_mode(LiveSource::Terminal), IntegrationMode::CopySnippet);
+    }
+
+    #[test]
+    fn legacy_codex_notify_matcher_only_drops_kaze_lines() {
+        let kaze_toml_array = r#"notify = ["D:\\My creations\\Athena\\target\\release\\kaze.exe", "--event", "--source", "codex", "--state", "done"]"#;
+        let kaze_legacy = r#"notify = "kaze.exe --source codex""#;
+        let openai_builtin = r#"notify = [ "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\codex-computer-use.exe", "turn-ended" ]"#;
+        assert!(is_legacy_kaze_codex_notify_line(kaze_toml_array));
+        assert!(is_legacy_kaze_codex_notify_line(kaze_legacy));
+        assert!(!is_legacy_kaze_codex_notify_line(openai_builtin));
     }
 }

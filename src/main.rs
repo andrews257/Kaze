@@ -519,6 +519,11 @@ unsafe extern "system" fn wnd_proc(
                                 if let Some(tx) = reply_tx {
                                     rt.ipc.register_reply(event.id.clone(), tx);
                                 }
+                                if event.state == crate::state::LiveItemState::Done {
+                                    if let Some(id) = event.id.strip_suffix(":done").filter(|id| id.starts_with("hook:")) {
+                                        rt.ipc.clear_hook_replies(id);
+                                    }
+                                }
                                 rt.state.push_live_event(event);
                                 changed = true;
                             }
@@ -529,11 +534,32 @@ unsafe extern "system" fn wnd_proc(
                                 rt.state.upsert_live_activity(activity);
                                 changed = true;
                             }
-                            IpcCommand::Clear { id } => {
+                            IpcCommand::ReplyFinished { id, action, delivered } => {
                                 rt.ipc.clear_reply(&id);
+                                if id.contains(":approval:") {
+                                    rt.state.resolve_approval_notice(&id, action.as_deref(), delivered);
+                                }
+                                let removed = rt.state.remove_live_activity(&id);
+                                if let Some(action) = action {
+                                    let message = if delivered {
+                                        if action == "allow" { "Approval sent to agent" } else { "Denial sent to agent" }
+                                    } else { "Agent did not receive the decision. Use its permission prompt." };
+                                    rt.state.show_toast(message, !delivered);
+                                } else if removed && id.contains(":approval:") {
+                                    rt.state.show_toast("Agent approval expired or was cancelled", true);
+                                }
+                                changed = true;
+                            }
+                            IpcCommand::Clear { id } => {
+                                if id.starts_with("hook:") && crate::sys::agents::hook_session_id(&id) == id {
+                                    rt.ipc.clear_hook_replies(&id);
+                                } else {
+                                    rt.ipc.clear_reply(&id);
+                                }
                                 if id == "all" {
                                     rt.state.live_events.clear();
                                     rt.state.live_activities.clear();
+                                    rt.state.pending_agent_prompts.clear();
                                     rt.state.compact_activity_id = None;
                                     rt.state.sync_compact_pages();
                                     rt.state.dirty = true;
@@ -633,12 +659,17 @@ unsafe extern "system" fn wnd_proc(
                     }
                     rt.state.live = next;
                 }
+                let agents_changed = rt.state.sync_discovered_agents();
                 rt.state.sync_compact_pages();
                 let power_banner_triggered = {
                     let info = rt.state.live.power.clone();
                     rt.state.sync_power_events(&info)
                 };
                 let fp_event_triggered = rt.state.sync_first_party_live_events();
+                if agents_changed {
+                    rt.ipc.clear_orphan_hook_replies(&rt.state.live_activities);
+                    rt.state.dirty = true;
+                }
                 if !rt.state.wallpaper_accent_seeded
                     && rt.state.live.active_wallpaper_accent.is_some()
                 {
@@ -684,6 +715,7 @@ unsafe extern "system" fn wnd_proc(
                     || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
                     || power_banner_triggered
                     || fp_event_triggered
+                    || agents_changed
                     || rt.state.is_battery_banner_active()
                     || rt.state.live.media.playing
                     || rt.state.is_animating()
@@ -2106,6 +2138,9 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     // 1b. Expire temporary lyrics-loading hold, battery event banner, or toast; refresh clock & power
     if rt.last_downloads_check.elapsed() >= Duration::from_secs(3) {
         rt.last_downloads_check = Instant::now();
+        if rt.state.expanded && rt.state.active_tab == TabId::Today && rt.state.today_activity_view {
+            rt.state.running_agent_apps = crate::sys::integrations::detect_running_agent_apps();
+        }
         if let Some(dir) = crate::sys::downloads::downloads_dir() {
             let found = crate::sys::downloads::scan_active_downloads(&dir, std::time::SystemTime::now());
             if rt.state.sync_active_downloads(found) {
@@ -2828,19 +2863,63 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
 unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip_y: f32) {
     match action {
         HitAction::ExpandPill => expand_panel(rt, false),
+        HitAction::ToggleAgentNotchPin => {
+            rt.state.toggle_agent_notch_pin();
+            rt.state.config.save();
+            sync_window_visibility(rt);
+            ensure_anim_timer(rt);
+        }
         HitAction::DismissLiveEvent => {
             if rt.state.dismiss_active_live_event() {
                 ensure_anim_timer(rt);
             }
         }
         HitAction::ToggleTodayActivityView => {
+            rt.state.selected_agent_activity = None;
             rt.state.today_activity_view = !rt.state.today_activity_view;
+            if rt.state.today_activity_view {
+                rt.state.refresh_integration_status();
+                rt.state.running_agent_apps = crate::sys::integrations::detect_running_agent_apps();
+            }
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::OpenAgentDetails(idx) => {
+            rt.state.selected_agent_activity = rt.state.live_activities.get(idx).map(|a| a.id.clone());
+            rt.state.agent_timeline = false;
+            rt.state.agent_timeline_page = 0;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::CloseAgentDetails => {
+            rt.state.selected_agent_activity = None;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleAgentTimeline => {
+            rt.state.agent_timeline = !rt.state.agent_timeline;
+            rt.state.agent_timeline_page = 0;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::AgentSessionPage(step) => {
+            let last = rt.state.live_activities.iter().filter(|a| matches!(a.state, crate::state::LiveItemState::Working | crate::state::LiveItemState::Waiting | crate::state::LiveItemState::Error)).count().saturating_sub(1) / 2;
+            rt.state.agent_session_page = rt.state.agent_session_page.saturating_add_signed(step as isize).min(last);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::AgentTimelinePage(step) => {
+            rt.state.agent_timeline_page = rt.state.agent_timeline_page.saturating_add_signed(step as isize);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
         HitAction::DismissLiveActivity(idx) => {
             if let Some(id) = rt.state.live_activities.get(idx).map(|a| a.id.clone()) {
-                rt.ipc.clear_reply(&id);
+                if id.starts_with("hook:") && crate::sys::agents::hook_session_id(&id) == id {
+                    rt.ipc.clear_hook_replies(&id);
+                } else {
+                    rt.ipc.clear_reply(&id);
+                }
                 if rt.state.remove_live_activity(&id) {
                     ensure_anim_timer(rt);
                 }
@@ -2848,23 +2927,51 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::OpenLiveActivityTarget(idx) => {
             if let Some(act) = rt.state.live_activities.get(idx) {
-                ipc::focus_window_or_open_url(act.target_hwnd, act.target_url.as_deref());
+                crate::sys::agents::focus_agent_window(
+                    act.source,
+                    act.target_hwnd,
+                    act.target_url.as_deref(),
+                );
             }
         }
-        HitAction::TriggerLiveActivityAction(act_idx, action_idx) => {
-            if let Some((act_id, action_id)) = rt
-                .state
-                .live_activities
-                .get(act_idx)
-                .and_then(|a| a.actions.get(action_idx).map(|ac| (a.id.clone(), ac.id.clone())))
-            {
-                rt.ipc.send_reply(&act_id, &action_id);
-                let _ = rt.state.remove_live_activity(&act_id);
+        HitAction::TriggerLiveActivityAction(key) => {
+            let mut matches = rt.state.live_activities.iter().flat_map(|activity| {
+                activity.actions.iter().filter_map(move |action| {
+                    (crate::state::live_activity_action_key(&activity.id, &action.id) == key).then(|| (activity.id.clone(), action.id.clone()))
+                })
+            });
+            if let Some((act_id, action_id)) = matches.next().filter(|_| matches.next().is_none()) {
+                if rt.ipc.send_reply(&act_id, &action_id) {
+                    if let Some(activity) = rt.state.live_activities.iter_mut().find(|a| a.id == act_id) {
+                        activity.actions.clear();
+                        activity.detail = Some("Sending decision…".into());
+                    }
+                    rt.state.dirty = true;
+                } else {
+                    rt.state.remove_live_activity(&act_id);
+                    rt.state.show_toast("Approval is no longer pending. Use the agent's permission prompt.", true);
+                }
                 ensure_anim_timer(rt);
             }
         }
         HitAction::ClearRecentLiveEvents => {
             rt.state.recent_live_events.clear();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::FocusAgentSource(agent) => {
+            let fallback = rt
+                .state
+                .live_activities
+                .iter()
+                .find(|a| a.source == agent)
+                .and_then(|a| a.target_hwnd);
+            crate::sys::agents::focus_agent_window(agent, fallback, None);
+        }
+        HitAction::OpenIntegrationsSettings => {
+            rt.state.settings_open = true;
+            rt.state.settings_section = SettingsSection::Integrations;
+            rt.state.refresh_integration_status();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2884,7 +2991,10 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::DisconnectIntegration(agent) => {
             match crate::sys::integrations::disconnect_agent(agent) {
-                Ok(msg) => rt.state.show_toast(msg, false),
+                Ok(msg) => {
+                    rt.state.last_agent_hook.remove(&agent);
+                    rt.state.show_toast(msg, false);
+                }
                 Err(err) => rt.state.show_toast(err, true),
             }
             rt.state.refresh_integration_status();
@@ -2922,6 +3032,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_visible(rt);
             sync_window_visibility(rt);
             ensure_anim_timer(rt);
+        }
+        HitAction::OpenCodexHookReview => {
+            if let Err(err) = crate::sys::integrations::open_codex_review_terminal() {
+                rt.state.show_toast(err, true);
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::Collapse => collapse_panel(rt),
         HitAction::SelectTab(tab) => {
