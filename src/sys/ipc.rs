@@ -411,6 +411,34 @@ pub fn try_handle_cli_args() -> bool {
     if args.is_empty() {
         return false;
     }
+    if args.first().map(String::as_str) == Some("--hook-stdin") {
+        let mut source: Option<String> = None;
+        let mut event_hint: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--source" if i + 1 < args.len() => {
+                    i += 1;
+                    source = Some(args[i].clone());
+                }
+                "--hook-event" if i + 1 < args.len() => {
+                    i += 1;
+                    event_hint = Some(args[i].clone());
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut raw = String::new();
+        let _ = std::io::stdin().read_to_string(&mut raw);
+        let msgs = parse_hook_stdin_messages(source.as_deref(), event_hint.as_deref(), &raw);
+        for msg in msgs {
+            let _ = send_to_pipe(&msg, false);
+        }
+        // Always output valid empty JSON object so Antigravity/Claude hook parsers succeed cleanly.
+        println!("{{}}");
+        return true;
+    }
     let Some(msg) = parse_cli_message(&args) else {
         return false;
     };
@@ -602,6 +630,220 @@ pub fn focus_window_or_open_url(hwnd: Option<isize>, url: Option<&str>) {
     }
 }
 
+fn short_file_label(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else if let Some(last) = parts.last() {
+        (*last).to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+fn truncate_detail(s: &str, max_chars: usize) -> String {
+    let clean = s.replace(['\r', '\n'], " ");
+    let trimmed = clean.trim();
+    if trimmed.chars().count() > max_chars {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Converts a hook JSON payload (from Antigravity camelCase or Claude Code snake_case stdin)
+/// into one or more rich `IpcMessage` updates with real tool/file details and `update_steps` progress.
+pub fn parse_hook_stdin_messages(
+    source_opt: Option<&str>,
+    event_hint: Option<&str>,
+    raw_json: &str,
+) -> Vec<IpcMessage> {
+    let source = parse_source(source_opt);
+    let src_id = match source {
+        LiveSource::Antigravity => "antigravity",
+        LiveSource::Claude => "claude",
+        LiveSource::Codex => "codex",
+        LiveSource::Cursor => "cursor",
+        LiveSource::Gemini => "gemini",
+        LiveSource::Copilot => "copilot",
+        LiveSource::Windsurf => "windsurf",
+        LiveSource::Terminal => "terminal",
+        LiveSource::System => "system",
+        LiveSource::Custom => "custom",
+    };
+    let act_id = format!("{src_id}-1");
+    let title = source.label().to_string();
+
+    let parsed: serde_json::Value = serde_json::from_str(raw_json.trim()).unwrap_or(serde_json::Value::Null);
+    let event_name = event_hint
+        .map(str::to_string)
+        .or_else(|| {
+            parsed
+                .get("hook_event_name")
+                .or_else(|| parsed.get("hookEventName"))
+                .or_else(|| parsed.get("event"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    // Stop / finish -> clear active card & pop done banner
+    if event_name == "stop" || event_name == "sessionend" {
+        return vec![
+            IpcMessage::Clear { id: act_id },
+            IpcMessage::Event {
+                id: Some(format!("{src_id}-done")),
+                source: Some(src_id.to_string()),
+                state: Some("done".to_string()),
+                title,
+                detail: Some("Task complete".to_string()),
+                progress: None,
+                priority: Some(5),
+                ttl_ms: Some(4500),
+                sticky: false,
+                actions: Vec::new(),
+                hwnd: None,
+                url: None,
+                wait_reply: false,
+            },
+        ];
+    }
+
+    // Notification / waiting for user input
+    if event_name == "notification" || event_name == "ask" {
+        let msg = parsed
+            .get("message")
+            .or_else(|| parsed.get("detail"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate_detail(s, 48))
+            .unwrap_or_else(|| "Needs your input".to_string());
+        return vec![IpcMessage::Activity {
+            id: act_id,
+            source: Some(src_id.to_string()),
+            state: Some("waiting".to_string()),
+            title,
+            detail: Some(msg),
+            progress: None,
+            actions: Vec::new(),
+            hwnd: None,
+            url: None,
+            wait_reply: false,
+        }];
+    }
+
+    // Extract tool call details (supports both Antigravity camelCase & Claude snake_case)
+    let tool_name = parsed
+        .get("toolName")
+        .or_else(|| parsed.get("tool_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let tool_input = parsed
+        .get("toolInput")
+        .or_else(|| parsed.get("tool_input"))
+        .unwrap_or(&serde_json::Value::Null);
+
+    let mut progress: Option<f32> = None;
+    let mut state_str = "working";
+    let detail = if tool_name == "update_steps" {
+        if let Some(steps) = tool_input.get("steps").and_then(|v| v.as_array()) {
+            let total = steps.len().max(1);
+            let done = steps
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.get("status").and_then(|x| x.as_str()),
+                        Some("done" | "skipped")
+                    )
+                })
+                .count();
+            progress = Some((done as f32 / total as f32).clamp(0.0, 1.0));
+            let active = steps
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.get("status").and_then(|x| x.as_str()) == Some("in_progress"));
+            if let Some((idx, s)) = active {
+                let st = s.get("title").and_then(|x| x.as_str()).unwrap_or("Working");
+                truncate_detail(&format!("Step {}/{total}: {st}", idx + 1), 48)
+            } else if done == total {
+                progress = Some(1.0);
+                "All steps complete".to_string()
+            } else {
+                format!("{done}/{total} steps done")
+            }
+        } else {
+            "Updating plan…".to_string()
+        }
+    } else if !tool_name.is_empty() {
+        let tn = tool_name.to_ascii_lowercase();
+        let path = tool_input
+            .get("Path")
+            .or_else(|| tool_input.get("file_path"))
+            .or_else(|| tool_input.get("path"))
+            .and_then(|v| v.as_str());
+        let summary = tool_input
+            .get("toolSummary")
+            .or_else(|| tool_input.get("description"))
+            .and_then(|v| v.as_str());
+        let cmd = tool_input
+            .get("CommandLine")
+            .or_else(|| tool_input.get("command"))
+            .and_then(|v| v.as_str());
+        let query = tool_input
+            .get("query")
+            .and_then(|v| v.as_str());
+
+        if tn.contains("read_file") || tn == "read" || tn == "view_file" {
+            path.map(|p| format!("Reading {}", short_file_label(p)))
+                .unwrap_or_else(|| "Reading file…".to_string())
+        } else if tn.contains("edit_file") || tn == "edit" || tn.contains("multiedit") {
+            path.map(|p| format!("Editing {}", short_file_label(p)))
+                .unwrap_or_else(|| "Editing file…".to_string())
+        } else if tn.contains("write_file") || tn == "write" {
+            path.map(|p| format!("Writing {}", short_file_label(p)))
+                .unwrap_or_else(|| "Writing file…".to_string())
+        } else if tn.contains("run_command") || tn == "bash" {
+            if let Some(s) = summary {
+                truncate_detail(&format!("Running: {s}"), 48)
+            } else if let Some(c) = cmd {
+                truncate_detail(&format!("Running {c}"), 48)
+            } else {
+                "Running command…".to_string()
+            }
+        } else if tn.contains("search_web") || tn.contains("websearch") {
+            query
+                .map(|q| truncate_detail(&format!("Searching: {q}"), 48))
+                .unwrap_or_else(|| "Searching the web…".to_string())
+        } else if tn.contains("ask_question") {
+            state_str = "waiting";
+            "Waiting for your answer".to_string()
+        } else {
+            truncate_detail(&format!("Using {tool_name}"), 48)
+        }
+    } else if event_name == "preinvocation" || event_name == "userpromptsubmit" {
+        "Thinking…".to_string()
+    } else {
+        "Working on task".to_string()
+    };
+
+    vec![IpcMessage::Activity {
+        id: act_id,
+        source: Some(src_id.to_string()),
+        state: Some(state_str.to_string()),
+        title,
+        detail: Some(detail),
+        progress,
+        actions: Vec::new(),
+        hwnd: None,
+        url: None,
+        wait_reply: false,
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,5 +905,45 @@ mod tests {
             parse_cli_message(&clear_args),
             Some(IpcMessage::Clear { ref id }) if id == "ag-1"
         ));
+    }
+
+    #[test]
+    fn parses_antigravity_and_claude_hook_stdin_details_and_steps() {
+        let edit_json = r#"{"hookEventName":"PreToolUse","toolName":"edit_file","toolInput":{"Path":"D:\\repo\\src\\render\\today.rs"}}"#;
+        let msgs = parse_hook_stdin_messages(Some("antigravity"), Some("PreToolUse"), edit_json);
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            IpcMessage::Activity { title, detail, state, .. } => {
+                assert_eq!(title, "Antigravity");
+                assert_eq!(detail.as_deref(), Some("Editing render/today.rs"));
+                assert_eq!(state.as_deref(), Some("working"));
+            }
+            _ => panic!("expected activity"),
+        }
+
+        let steps_json = r#"{"toolName":"update_steps","toolInput":{"steps":[{"title":"Inspect","status":"done"},{"title":"Fix UI","status":"in_progress"},{"title":"Test","status":"pending"},{"title":"Ship","status":"pending"}]}}"#;
+        let msgs = parse_hook_stdin_messages(Some("antigravity"), Some("PreToolUse"), steps_json);
+        match &msgs[0] {
+            IpcMessage::Activity { detail, progress, .. } => {
+                assert_eq!(detail.as_deref(), Some("Step 2/4: Fix UI"));
+                assert_eq!(*progress, Some(0.25));
+            }
+            _ => panic!("expected activity"),
+        }
+
+        let claude_bash = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cargo test --release"}}"#;
+        let msgs = parse_hook_stdin_messages(Some("claude"), None, claude_bash);
+        match &msgs[0] {
+            IpcMessage::Activity { title, detail, .. } => {
+                assert_eq!(title, "Claude");
+                assert_eq!(detail.as_deref(), Some("Running cargo test --release"));
+            }
+            _ => panic!("expected activity"),
+        }
+
+        let stop = parse_hook_stdin_messages(Some("antigravity"), Some("Stop"), "{}");
+        assert_eq!(stop.len(), 2);
+        assert!(matches!(&stop[0], IpcMessage::Clear { id } if id == "antigravity-1"));
+        assert!(matches!(&stop[1], IpcMessage::Event { state: Some(s), .. } if s == "done"));
     }
 }

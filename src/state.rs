@@ -1348,6 +1348,7 @@ pub struct AppState {
     pub selected_integration_agent: LiveSource,
     pub integrations_claude_connected: bool,
     pub integrations_codex_connected: bool,
+    pub integrations_antigravity_connected: bool,
     pub live_fp_seeded: bool,
     pub live_prev_output_device: Option<String>,
     pub live_prev_input_device: Option<String>,
@@ -1698,6 +1699,7 @@ impl AppState {
             selected_integration_agent: LiveSource::Claude,
             integrations_claude_connected: false,
             integrations_codex_connected: false,
+            integrations_antigravity_connected: false,
             live_fp_seeded: false,
             live_prev_output_device: None,
             live_prev_input_device: None,
@@ -2510,12 +2512,14 @@ impl AppState {
     pub fn refresh_integration_status(&mut self) {
         self.integrations_claude_connected = crate::sys::integrations::is_connected(LiveSource::Claude);
         self.integrations_codex_connected = crate::sys::integrations::is_connected(LiveSource::Codex);
+        self.integrations_antigravity_connected = crate::sys::integrations::is_connected(LiveSource::Antigravity);
     }
 
     pub fn is_integration_connected(&self, source: LiveSource) -> bool {
         match source {
             LiveSource::Claude => self.integrations_claude_connected,
             LiveSource::Codex => self.integrations_codex_connected,
+            LiveSource::Antigravity => self.integrations_antigravity_connected,
             _ => false,
         }
     }

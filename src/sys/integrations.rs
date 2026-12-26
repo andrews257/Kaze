@@ -23,21 +23,23 @@ pub enum IntegrationMode {
 
 pub fn integration_mode(source: LiveSource) -> IntegrationMode {
     match source {
-        LiveSource::Claude | LiveSource::Codex => IntegrationMode::AutoHook,
+        LiveSource::Claude | LiveSource::Codex | LiveSource::Antigravity => {
+            IntegrationMode::AutoHook
+        }
         _ => IntegrationMode::CopySnippet,
     }
 }
 
 pub fn agent_summary(source: LiveSource) -> &'static str {
     match source {
-        LiveSource::Claude => "Auto-installs UserPromptSubmit, Notification & Stop hooks in ~/.claude/settings.json",
-        LiveSource::Codex => "Auto-adds Kaze notify hook in ~/.codex/config.toml",
-        LiveSource::Antigravity => "Copy the prompt and paste it into Antigravity — it sets up the rule for you",
-        LiveSource::Cursor => "Copy the prompt and paste it into Cursor — it sets up the rule for you",
-        LiveSource::Gemini => "Copy the prompt and paste it into Gemini CLI — it sets itself up for you",
-        LiveSource::Copilot => "Copy the prompt and paste it into Copilot — it sets itself up for you",
-        LiveSource::Windsurf => "Copy the prompt and paste it into Windsurf — it sets up the rule for you",
-        LiveSource::Terminal => "Copy & paste once into your PowerShell profile to get `kaze-run <cmd>`",
+        LiveSource::Claude => "1-click installs live tool, step & approval hooks in ~/.claude/settings.json",
+        LiveSource::Codex => "1-click adds Kaze notify hook in ~/.codex/config.toml",
+        LiveSource::Antigravity => "1-click installs live tool, step & progress hooks in ~/.gemini/config/hooks.json",
+        LiveSource::Cursor => "Copy prompt into Cursor — it sets up live task & step progress updates",
+        LiveSource::Gemini => "Copy prompt into Gemini CLI — it sets up live task & step progress updates",
+        LiveSource::Copilot => "Copy prompt into Copilot — it sets up live task & step progress updates",
+        LiveSource::Windsurf => "Copy prompt into Windsurf — it sets up live task & step progress updates",
+        LiveSource::Terminal => "Paste once into your PowerShell profile to get `kaze-run <cmd>`",
         _ => "Send live events over \\\\.\\pipe\\kaze-ipc",
     }
 }
@@ -60,6 +62,10 @@ fn codex_config_path() -> Option<PathBuf> {
     Some(home_dir()?.join(".codex").join("config.toml"))
 }
 
+fn antigravity_hooks_path() -> Option<PathBuf> {
+    Some(home_dir()?.join(".gemini").join("config").join("hooks.json"))
+}
+
 pub fn is_connected(source: LiveSource) -> bool {
     match source {
         LiveSource::Claude => claude_settings_path()
@@ -68,6 +74,9 @@ pub fn is_connected(source: LiveSource) -> bool {
         LiveSource::Codex => codex_config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .is_some_and(|s| s.contains("--source codex")),
+        LiveSource::Antigravity => antigravity_hooks_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| s.contains("kaze-overlay") || s.contains("--source antigravity")),
         _ => false,
     }
 }
@@ -97,10 +106,11 @@ pub fn snippet_for(source: LiveSource) -> String {
         | LiveSource::Windsurf
         | LiveSource::Gemini
         | LiveSource::Copilot => format!(
-            "Please set up a persistent global rule/instruction (or hook, if you support one) so that from now on you notify my Kaze overlay automatically:\n\
-- When starting a task, run:\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state working --title \"{name}\" --detail \"Working on task\"\n\
-- If you need my input or approval, run:\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state waiting --title \"{name}\" --detail \"Needs your input\"\n\
-- When finished, run:\n  & \"{exe}\" --clear {id}-1; & \"{exe}\" --event --source {id} --state done --title \"{name}\" --detail \"Task complete\""
+            "Please set up a persistent global rule/instruction (or hook, if you support one) so that from now on you send live tool, step & progress updates to my Kaze overlay:\n\
+- On each step change (planned steps & progress bar):\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state working --title \"{name}\" --detail \"Step X/Y: <current step>\" --progress <0.0..1.0>\n\
+- Before running a tool/edit/command, send a short detail:\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state working --title \"{name}\" --detail \"Editing <file> / Running <cmd>\"\n\
+- If you need my input or approval:\n  & \"{exe}\" --activity --id {id}-1 --source {id} --state waiting --title \"{name}\" --detail \"Needs your input\"\n\
+- When finished:\n  & \"{exe}\" --clear {id}-1; & \"{exe}\" --event --source {id} --state done --title \"{name}\" --detail \"Task complete\""
         ),
         _ => format!(
             "& \"{exe}\" --event --source {id} --state done --title \"{name}\" --detail \"Finished task\""
@@ -149,19 +159,25 @@ pub fn connect_agent(source: LiveSource) -> Result<String, String> {
                 (
                     "UserPromptSubmit",
                     format!(
-                        "\"{exe}\" --activity --id claude-1 --source claude --state working --title \"Claude Code\" --detail \"Thinking...\""
+                        "\"{exe}\" --hook-stdin --source claude --hook-event UserPromptSubmit"
+                    ),
+                ),
+                (
+                    "PreToolUse",
+                    format!(
+                        "\"{exe}\" --hook-stdin --source claude --hook-event PreToolUse"
                     ),
                 ),
                 (
                     "Notification",
                     format!(
-                        "\"{exe}\" --activity --id claude-1 --source claude --state waiting --title \"Claude Code\" --detail \"Needs input\""
+                        "\"{exe}\" --hook-stdin --source claude --hook-event Notification"
                     ),
                 ),
                 (
                     "Stop",
                     format!(
-                        "\"{exe}\" --clear claude-1"
+                        "\"{exe}\" --hook-stdin --source claude --hook-event Stop"
                     ),
                 ),
             ];
@@ -176,7 +192,48 @@ pub fn connect_agent(source: LiveSource) -> Result<String, String> {
             }
             let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
             std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
-            Ok("Connected Claude Code hooks!".to_string())
+            Ok("Connected Claude Code live hooks!".to_string())
+        }
+        LiveSource::Antigravity => {
+            let path = antigravity_hooks_path().ok_or("USERPROFILE not found")?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut root: Value = if path.exists() {
+                let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            if !root.is_object() {
+                root = json!({});
+            }
+            let entry = json!({
+                "PreInvocation": [{
+                    "type": "command",
+                    "command": format!("\"{exe}\" --hook-stdin --source antigravity --hook-event PreInvocation"),
+                    "timeout": 5
+                }],
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("\"{exe}\" --hook-stdin --source antigravity --hook-event PreToolUse"),
+                        "timeout": 5
+                    }]
+                }],
+                "Stop": [{
+                    "type": "command",
+                    "command": format!("\"{exe}\" --hook-stdin --source antigravity --hook-event Stop"),
+                    "timeout": 5
+                }]
+            });
+            root.as_object_mut()
+                .unwrap()
+                .insert("kaze-overlay".to_string(), entry);
+            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+            std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
+            Ok("Connected Antigravity live hooks!".to_string())
         }
         LiveSource::Codex => {
             let path = codex_config_path().ok_or("USERPROFILE not found")?;
@@ -231,6 +288,20 @@ pub fn disconnect_agent(source: LiveSource) -> Result<String, String> {
             let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
             std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
             Ok("Disconnected Claude Code".to_string())
+        }
+        LiveSource::Antigravity => {
+            let path = antigravity_hooks_path().ok_or("USERPROFILE not found")?;
+            if !path.exists() {
+                return Ok("Already disconnected".to_string());
+            }
+            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let mut root: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if let Some(obj) = root.as_object_mut() {
+                obj.remove("kaze-overlay");
+            }
+            let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+            std::fs::write(&path, pretty).map_err(|e| e.to_string())?;
+            Ok("Disconnected Antigravity".to_string())
         }
         LiveSource::Codex => {
             let path = codex_config_path().ok_or("USERPROFILE not found")?;
@@ -303,6 +374,7 @@ mod tests {
     fn auto_hook_modes_match_supported_agents() {
         assert_eq!(integration_mode(LiveSource::Claude), IntegrationMode::AutoHook);
         assert_eq!(integration_mode(LiveSource::Codex), IntegrationMode::AutoHook);
-        assert_eq!(integration_mode(LiveSource::Antigravity), IntegrationMode::CopySnippet);
+        assert_eq!(integration_mode(LiveSource::Antigravity), IntegrationMode::AutoHook);
+        assert_eq!(integration_mode(LiveSource::Cursor), IntegrationMode::CopySnippet);
     }
 }

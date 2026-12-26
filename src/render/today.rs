@@ -306,7 +306,11 @@ fn draw_today_live_activity_view(
         let tx = card.x + 62.0;
         let tw = (bx - tx - 10.0).max(80.0);
         let top_y = if has_progress { card.y + 12.0 } else { card.y + 14.0 };
-        let title_str = format!("{}  ·  {}", act.title, act.source.label());
+        let title_str = if act.title.eq_ignore_ascii_case(act.source.label()) {
+            act.title.clone()
+        } else {
+            format!("{}  ·  {}", act.title, act.source.label())
+        };
         renderer.draw_text(
             &title_str,
             &renderer.font_small,
