@@ -1854,6 +1854,7 @@ unsafe fn handle_compact_wheel(rt: &mut Runtime, screen_pos: LPARAM, delta: f32)
     if !rt.window_visible
         || rt.state.expand_progress > 0.0
         || !rt.state.has_compact_pages()
+        || rt.state.is_live_event_banner_active()
         || rt.state.is_focus_banner_active()
         || rt.state.is_battery_banner_active()
         || rt.state.is_dev_msg_banner_active()
@@ -1881,8 +1882,7 @@ unsafe fn handle_compact_wheel(rt: &mut Runtime, screen_pos: LPARAM, delta: f32)
     }
 
     if let Some(direction) = rt.compact_wheel_gate.feed(delta, Instant::now()) {
-        let page = if direction > 0 { CompactPage::Focus } else { CompactPage::Media };
-        if rt.state.select_compact_page(page) {
+        if rt.state.cycle_compact_page(direction as i32) {
             ensure_anim_timer(rt);
         }
     }
@@ -2752,6 +2752,11 @@ unsafe fn handle_drag_move(rt: &mut Runtime, drag: ActiveDrag, dip_x: f32, dip_y
 unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip_y: f32) {
     match action {
         HitAction::ExpandPill => expand_panel(rt, false),
+        HitAction::DismissLiveEvent => {
+            if rt.state.dismiss_active_live_event() {
+                ensure_anim_timer(rt);
+            }
+        }
         HitAction::Collapse => collapse_panel(rt),
         HitAction::SelectTab(tab) => {
             rt.state.select_tab(tab);

@@ -1730,3 +1730,483 @@ pub fn draw_clipboard_icon(
     }
     Ok(())
 }
+
+/// Draws the animated "Living Fluid Kaze-Blob" agent mascot in Direct2D.
+/// Uses an organic 8-point rippling cubic Bézier loop, state-driven bounce/squash,
+/// a subtle liquid-glass highlight crescent, parallax expressive eyes, and a minimal
+/// per-agent accessory so every agent feels distinct yet cohesive.
+pub fn draw_agent_blob(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    source: crate::state::LiveSource,
+    item_state: crate::state::LiveItemState,
+    phase: f32,
+    fallback_accent: D2D1_COLOR_F,
+) -> Result<()> {
+    use crate::state::{LiveItemState, LiveSource};
+    use std::f32::consts::TAU;
+    use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+
+    let base_color = source.mascot_color(fallback_accent);
+
+    // State-driven bounce & squash-stretch
+    let (bob_y, sx, sy, look_x, look_y, tilt) = match item_state {
+        LiveItemState::Working => {
+            let b = (phase * 1.6).sin();
+            (
+                -b.abs() * radius * 0.14,
+                1.0 + b * 0.045,
+                1.0 - b * 0.045,
+                (phase * 0.7).sin() * radius * 0.14,
+                (phase * 0.35).cos() * radius * 0.05,
+                (phase * 0.8).sin() * 0.08,
+            )
+        }
+        LiveItemState::Waiting => {
+            let b = (phase * 2.2).sin();
+            (
+                -b.abs() * radius * 0.16,
+                1.0 - b * 0.05,
+                1.0 + b * 0.05,
+                0.0,
+                -radius * 0.06,
+                (phase * 1.4).sin() * 0.12,
+            )
+        }
+        LiveItemState::Done => {
+            let b = (phase * 1.8).sin().max(0.0);
+            (
+                -b * radius * 0.12,
+                1.0 + b * 0.04,
+                1.0 - b * 0.04,
+                0.0,
+                -radius * 0.02,
+                0.0,
+            )
+        }
+        LiveItemState::Error => {
+            let shake = (phase * 8.0).sin() * radius * 0.04;
+            (0.0, 1.04, 0.96, shake, 0.0, 0.0)
+        }
+        LiveItemState::Info => (
+            -(phase * 1.1).sin() * radius * 0.06,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        ),
+    };
+
+    let bx = cx;
+    let by = cy + bob_y;
+    let rx = radius * sx;
+    let ry = radius * sy;
+
+    // Periodic gentle organic ripple around 8 evenly spaced angles
+    const N: usize = 8;
+    let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; N];
+    for i in 0..N {
+        let a = (i as f32 / N as f32) * TAU + tilt * 0.35;
+        let ripple = 1.0
+            + 0.085 * (a * 2.0 + phase * 1.5).sin()
+            + 0.055 * (a * 3.0 - phase * 1.1).cos();
+        // Claude gets subtle rippling tentacle nubs along the bottom arc
+        let claude_nub = if source == LiveSource::Claude && a.sin() > 0.35 {
+            0.14 * (a * 4.0 + phase * 2.2).sin().abs()
+        } else {
+            0.0
+        };
+        // Slight wider lower silhouette gives a wind-droplet feel
+        let drop_widen = 1.0 + a.sin().max(0.0) * 0.10 - (-a.sin()).max(0.0) * 0.04;
+        let rr = ripple + claude_nub;
+        pts[i] = D2D_POINT_2F {
+            x: bx + a.cos() * rx * rr * drop_widen,
+            y: by + a.sin() * ry * rr,
+        };
+    }
+
+    // Back-layer accessory: Antigravity orbital halo behind upper edge
+    if source == LiveSource::Antigravity {
+        unsafe {
+            let halo_color = D2D1_COLOR_F {
+                r: (base_color.r + 0.35).min(1.0),
+                g: (base_color.g + 0.35).min(1.0),
+                b: 1.0,
+                a: base_color.a * 0.85,
+            };
+            let brush = renderer.solid_brush(halo_color)?;
+            let halo = D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: bx,
+                    y: by - ry * 0.88,
+                },
+                radiusX: rx * 0.82,
+                radiusY: ry * 0.24,
+            };
+            renderer.rt.DrawEllipse(&halo, &brush, (radius * 0.11).max(1.1), None);
+        }
+    }
+
+    // Build smooth closed cubic Bézier curve via Catmull-Rom tangents
+    let tangent = |idx: usize| -> (f32, f32) {
+        let prev = pts[(idx + N - 1) % N];
+        let next = pts[(idx + 1) % N];
+        ((next.x - prev.x) / 6.0, (next.y - prev.y) / 6.0)
+    };
+
+    unsafe {
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        for i in 0..N {
+            let j = (i + 1) % N;
+            let (tx1, ty1) = tangent(i);
+            let (tx2, ty2) = tangent(j);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: pts[i].x + tx1,
+                    y: pts[i].y + ty1,
+                },
+                point2: D2D_POINT_2F {
+                    x: pts[j].x - tx2,
+                    y: pts[j].y - ty2,
+                },
+                point3: pts[j],
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+
+        let body_brush = renderer.solid_brush(base_color)?;
+        renderer.rt.FillGeometry(&geom, &body_brush, None);
+
+        // Soft top-left liquid-glass glossy crescent highlight
+        let highlight = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: base_color.a * 0.34,
+        };
+        let hl_brush = renderer.solid_brush(highlight)?;
+        let hl = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: bx - rx * 0.30,
+                y: by - ry * 0.36,
+            },
+            radiusX: rx * 0.34,
+            radiusY: ry * 0.17,
+        };
+        renderer.rt.FillEllipse(&hl, &hl_brush);
+
+        // Per-agent top/side accessories
+        match source {
+            LiveSource::Cursor => {
+                // Crisp tiny pointed ear-tufts
+                let ear_geom = renderer.d2d_factory.CreatePathGeometry()?;
+                let es = ear_geom.Open()?;
+                for side in [-1.0f32, 1.0] {
+                    es.BeginFigure(
+                        D2D_POINT_2F {
+                            x: bx + side * rx * 0.28,
+                            y: by - ry * 0.72,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    es.AddLine(D2D_POINT_2F {
+                        x: bx + side * rx * 0.72,
+                        y: by - ry * 1.18,
+                    });
+                    es.AddLine(D2D_POINT_2F {
+                        x: bx + side * rx * 0.68,
+                        y: by - ry * 0.56,
+                    });
+                    es.EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
+                es.Close()?;
+                renderer.rt.FillGeometry(&ear_geom, &body_brush, None);
+            }
+            LiveSource::Windsurf => {
+                // Sweeping little wave-curl crest on top
+                let crest = renderer.solid_brush(D2D1_COLOR_F {
+                    r: (base_color.r + 0.28).min(1.0),
+                    g: 1.0,
+                    b: (base_color.b + 0.22).min(1.0),
+                    a: base_color.a * 0.9,
+                })?;
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: bx - rx * 0.18,
+                        y: by - ry * 0.85,
+                    },
+                    D2D_POINT_2F {
+                        x: bx + rx * 0.42,
+                        y: by - ry * 1.14,
+                    },
+                    &crest,
+                    (radius * 0.18).max(1.5),
+                    Some(&renderer.round_stroke),
+                );
+            }
+            LiveSource::Gemini => {
+                // Floating 4-point sparkle beside upper-right edge
+                let spx = bx + rx * 0.92;
+                let spy = by - ry * 0.78 + (phase * 2.5).sin() * radius * 0.08;
+                let sr = radius * (0.28 + 0.05 * (phase * 3.0).sin());
+                let sparkle_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.94,
+                    g: 0.96,
+                    b: 1.0,
+                    a: base_color.a * 0.95,
+                })?;
+                let sp = renderer.d2d_factory.CreatePathGeometry()?;
+                let s = sp.Open()?;
+                let ir = sr * 0.30;
+                s.BeginFigure(D2D_POINT_2F { x: spx, y: spy - sr }, D2D1_FIGURE_BEGIN_FILLED);
+                s.AddLine(D2D_POINT_2F { x: spx + ir, y: spy - ir });
+                s.AddLine(D2D_POINT_2F { x: spx + sr, y: spy });
+                s.AddLine(D2D_POINT_2F { x: spx + ir, y: spy + ir });
+                s.AddLine(D2D_POINT_2F { x: spx, y: spy + sr });
+                s.AddLine(D2D_POINT_2F { x: spx - ir, y: spy + ir });
+                s.AddLine(D2D_POINT_2F { x: spx - sr, y: spy });
+                s.AddLine(D2D_POINT_2F { x: spx - ir, y: spy - ir });
+                s.EndFigure(D2D1_FIGURE_END_CLOSED);
+                s.Close()?;
+                renderer.rt.FillGeometry(&sp, &sparkle_brush, None);
+            }
+            LiveSource::Terminal => {
+                // Tiny glowing mini antenna
+                let stem_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: base_color.r,
+                    g: base_color.g,
+                    b: base_color.b,
+                    a: base_color.a * 0.92,
+                })?;
+                let tip_y = by - ry * 1.24;
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F { x: bx, y: by - ry * 0.85 },
+                    D2D_POINT_2F { x: bx, y: tip_y },
+                    &stem_brush,
+                    (radius * 0.11).max(1.1),
+                    Some(&renderer.round_stroke),
+                );
+                renderer.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: bx, y: tip_y },
+                        radiusX: (radius * 0.14).max(1.2),
+                        radiusY: (radius * 0.14).max(1.2),
+                    },
+                    &renderer.solid_brush(D2D1_COLOR_F {
+                        r: 0.92,
+                        g: 1.0,
+                        b: 0.95,
+                        a: base_color.a,
+                    })?,
+                );
+            }
+            _ => {}
+        }
+
+        // Expressive parallax eyes
+        let eye_dx = radius * 0.30;
+        let eye_y = by - radius * 0.02 + look_y;
+        let eye_color = D2D1_COLOR_F {
+            r: 0.05,
+            g: 0.06,
+            b: 0.09,
+            a: base_color.a * 0.92,
+        };
+        let eye_brush = renderer.solid_brush(eye_color)?;
+        let eye_stroke = (radius * 0.14).max(1.25);
+
+        // Natural blink during working/info
+        let blinking = matches!(item_state, LiveItemState::Working | LiveItemState::Info)
+            && (phase % (TAU * 2.0)) > (TAU * 2.0 - 0.24);
+
+        for side in [-1.0f32, 1.0] {
+            let ex = bx + side * eye_dx + look_x;
+            match item_state {
+                LiveItemState::Done => {
+                    // Happy ^ ^ eyes
+                    let ew = radius * 0.14;
+                    let eh = radius * 0.10;
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: ex - ew, y: eye_y + eh * 0.4 },
+                        D2D_POINT_2F { x: ex, y: eye_y - eh * 0.8 },
+                        &eye_brush,
+                        eye_stroke,
+                        Some(&renderer.round_stroke),
+                    );
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: ex, y: eye_y - eh * 0.8 },
+                        D2D_POINT_2F { x: ex + ew, y: eye_y + eh * 0.4 },
+                        &eye_brush,
+                        eye_stroke,
+                        Some(&renderer.round_stroke),
+                    );
+                }
+                LiveItemState::Error => {
+                    // Stressed > < eyes
+                    let ew = radius * 0.13;
+                    let eh = radius * 0.12;
+                    let tip = -side * ew;
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: ex - tip, y: eye_y - eh },
+                        D2D_POINT_2F { x: ex + tip, y: eye_y },
+                        &eye_brush,
+                        eye_stroke,
+                        Some(&renderer.round_stroke),
+                    );
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: ex + tip, y: eye_y },
+                        D2D_POINT_2F { x: ex - tip, y: eye_y + eh },
+                        &eye_brush,
+                        eye_stroke,
+                        Some(&renderer.round_stroke),
+                    );
+                }
+                LiveItemState::Waiting => {
+                    // Curious wide o o eyes
+                    renderer.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: ex, y: eye_y },
+                            radiusX: (radius * 0.14).max(1.2),
+                            radiusY: (radius * 0.18).max(1.5),
+                        },
+                        &eye_brush,
+                    );
+                }
+                LiveItemState::Working | LiveItemState::Info => {
+                    if blinking {
+                        renderer.rt.DrawLine(
+                            D2D_POINT_2F { x: ex - radius * 0.12, y: eye_y },
+                            D2D_POINT_2F { x: ex + radius * 0.12, y: eye_y },
+                            &eye_brush,
+                            eye_stroke,
+                            Some(&renderer.round_stroke),
+                        );
+                    } else {
+                        renderer.rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: ex, y: eye_y },
+                                radiusX: (radius * 0.11).max(1.0),
+                                radiusY: (radius * 0.17).max(1.4),
+                            },
+                            &eye_brush,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Front-layer eye accessories: Codex glasses & Copilot visor
+        match source {
+            LiveSource::Codex => {
+                let g_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.94,
+                    g: 0.96,
+                    b: 1.0,
+                    a: base_color.a * 0.78,
+                })?;
+                let gr = radius * 0.23;
+                for side in [-1.0f32, 1.0] {
+                    renderer.rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: bx + side * eye_dx + look_x * 0.65,
+                                y: eye_y,
+                            },
+                            radiusX: gr,
+                            radiusY: gr * 0.92,
+                        },
+                        &g_brush,
+                        (radius * 0.085).max(0.9),
+                        None,
+                    );
+                }
+                // Bridge
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: bx - eye_dx + look_x * 0.65 + gr,
+                        y: eye_y,
+                    },
+                    D2D_POINT_2F {
+                        x: bx + eye_dx + look_x * 0.65 - gr,
+                        y: eye_y,
+                    },
+                    &g_brush,
+                    (radius * 0.085).max(0.9),
+                    None,
+                );
+            }
+            LiveSource::Copilot => {
+                let visor = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bx - rx * 0.70,
+                        top: eye_y - radius * 0.24,
+                        right: bx + rx * 0.70,
+                        bottom: eye_y + radius * 0.24,
+                    },
+                    radiusX: radius * 0.20,
+                    radiusY: radius * 0.20,
+                };
+                let v_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.06,
+                    g: 0.14,
+                    b: 0.22,
+                    a: base_color.a * 0.34,
+                })?;
+                let v_rim = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.88,
+                    g: 0.97,
+                    b: 1.0,
+                    a: base_color.a * 0.78,
+                })?;
+                renderer.rt.FillRoundedRectangle(&visor, &v_brush);
+                renderer.rt.DrawRoundedRectangle(&visor, &v_rim, (radius * 0.085).max(0.9), None);
+            }
+            _ => {}
+        }
+
+        // Tiny corner status dot for Waiting / Done / Error
+        let badge = match item_state {
+            LiveItemState::Waiting => Some(D2D1_COLOR_F { r: 1.0, g: 0.72, b: 0.22, a: base_color.a }),
+            LiveItemState::Done => Some(D2D1_COLOR_F { r: 0.26, g: 0.86, b: 0.54, a: base_color.a }),
+            LiveItemState::Error => Some(D2D1_COLOR_F { r: 0.96, g: 0.36, b: 0.36, a: base_color.a }),
+            _ => None,
+        };
+        if let Some(bc) = badge {
+            let br = (radius * 0.28).max(2.4);
+            let bd_x = bx + rx * 0.78;
+            let bd_y = by + ry * 0.72;
+            renderer.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: bd_x, y: bd_y },
+                    radiusX: br,
+                    radiusY: br,
+                },
+                &renderer.solid_brush(bc)?,
+            );
+            renderer.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: bd_x, y: bd_y },
+                    radiusX: br,
+                    radiusY: br,
+                },
+                &renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.04,
+                    g: 0.05,
+                    b: 0.08,
+                    a: base_color.a * 0.85,
+                })?,
+                1.0,
+                None,
+            );
+        }
+    }
+
+    Ok(())
+}

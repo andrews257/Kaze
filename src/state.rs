@@ -625,6 +625,9 @@ pub enum HitAction {
     ConfirmPower,
     CancelPower,
 
+    // Live Events & Activities
+    DismissLiveEvent,
+
     // Section 4: Stats
     SetStatsSort(StatsSort),
     ToggleSpeedTest,
@@ -710,6 +713,134 @@ pub enum CompactPage {
     Idle,
     Media,
     Focus,
+    Activity(usize),
+}
+
+pub const MAX_LIVE_ACTIVITIES: usize = 5;
+pub const MAX_RECENT_LIVE_EVENTS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveSource {
+    Antigravity,
+    Claude,
+    Codex,
+    Cursor,
+    Gemini,
+    Copilot,
+    Windsurf,
+    Terminal,
+    System,
+    Custom,
+}
+
+impl LiveSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Cursor => "Cursor",
+            Self::Gemini => "Gemini",
+            Self::Copilot => "Copilot",
+            Self::Windsurf => "Windsurf",
+            Self::Terminal => "Terminal",
+            Self::System => "System",
+            Self::Custom => "Activity",
+        }
+    }
+
+    pub fn mascot_color(
+        self,
+        fallback_accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    ) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+        use crate::theme::rgba;
+        match self {
+            Self::Antigravity => rgba(77, 166, 255, 0.98), // Sky blue
+            Self::Claude => rgba(232, 122, 74, 0.98),      // Orange
+            Self::Codex => rgba(154, 163, 178, 0.98),      // Cool grey
+            Self::Cursor => rgba(167, 139, 250, 0.98),     // Purple
+            Self::Gemini => rgba(123, 140, 255, 0.98),     // Blue-violet
+            Self::Copilot => rgba(56, 189, 248, 0.98),     // Cyan
+            Self::Windsurf => rgba(45, 212, 191, 0.98),    // Teal
+            Self::Terminal => rgba(110, 231, 183, 0.98),   // Mint-slate
+            Self::System | Self::Custom => fallback_accent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveItemState {
+    Info,
+    Working,
+    Waiting,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAction {
+    pub id: String,
+    pub label: String,
+    pub is_primary: bool,
+    pub is_destructive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveEvent {
+    pub id: String,
+    pub source: LiveSource,
+    pub state: LiveItemState,
+    pub title: String,
+    pub detail: Option<String>,
+    pub progress: Option<f32>,
+    pub priority: u8,
+    pub started: Instant,
+    pub until: Option<Instant>,
+    pub sticky: bool,
+    pub paused_remaining: Option<Duration>,
+    pub actions: Vec<LiveAction>,
+    pub target_hwnd: Option<isize>,
+    pub target_url: Option<String>,
+}
+
+impl LiveEvent {
+    pub fn is_expired(&self, now: Instant) -> bool {
+        if self.sticky || self.paused_remaining.is_some() {
+            return false;
+        }
+        self.until.is_some_and(|u| now >= u)
+    }
+
+    pub fn remaining_frac(&self, now: Instant) -> Option<f32> {
+        if self.sticky {
+            return None;
+        }
+        let until = self.until?;
+        let total = until.saturating_duration_since(self.started).as_secs_f32();
+        if total <= 0.001 {
+            return Some(0.0);
+        }
+        let rem = self
+            .paused_remaining
+            .unwrap_or_else(|| until.saturating_duration_since(now))
+            .as_secs_f32();
+        Some((rem / total).clamp(0.0, 1.0))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveActivity {
+    pub id: String,
+    pub source: LiveSource,
+    pub state: LiveItemState,
+    pub title: String,
+    pub detail: Option<String>,
+    pub progress: Option<f32>,
+    pub started: Instant,
+    pub updated: Instant,
+    pub actions: Vec<LiveAction>,
+    pub target_hwnd: Option<isize>,
+    pub target_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1181,6 +1312,12 @@ pub struct AppState {
     pub focus_banner_started: Option<Instant>,
     pub focus_banner_until: Option<Instant>,
     pub focus_banner_phase: f32,
+    pub live_events: Vec<LiveEvent>,
+    pub live_activities: Vec<LiveActivity>,
+    pub recent_live_events: Vec<LiveEvent>,
+    pub live_anim_phase: f32,
+    pub compact_activity_id: Option<String>,
+    pub today_activity_view: bool,
     pub todo_input_active: bool,
     pub weather_info_open: bool,
     pub weather_spin_angle: f32,
@@ -1514,6 +1651,12 @@ impl AppState {
             focus_banner_started: None,
             focus_banner_until: None,
             focus_banner_phase: 0.0,
+            live_events: Vec::new(),
+            live_activities: Vec::new(),
+            recent_live_events: Vec::new(),
+            live_anim_phase: 0.0,
+            compact_activity_id: None,
+            today_activity_view: false,
             todo_input_active: false,
             weather_info_open: false,
             weather_spin_angle: 0.0,
@@ -2096,33 +2239,219 @@ impl AppState {
             )
     }
 
+    pub fn compact_pages(&self) -> Vec<CompactPage> {
+        let mut pages = Vec::new();
+        if self.live.media.active {
+            pages.push(CompactPage::Media);
+        }
+        if self.focus_running {
+            pages.push(CompactPage::Focus);
+        }
+        let count = self.live_activities.len().min(MAX_LIVE_ACTIVITIES);
+        for i in 0..count {
+            pages.push(CompactPage::Activity(i));
+        }
+        pages
+    }
+
     pub fn has_compact_pages(&self) -> bool {
-        self.live.media.active && self.focus_running
+        self.compact_pages().len() > 1
     }
 
     pub fn compact_page(&self) -> CompactPage {
-        if self.focus_running && (!self.live.media.active || self.compact_focus_selected) {
-            CompactPage::Focus
-        } else if self.live.media.active {
-            CompactPage::Media
-        } else {
-            CompactPage::Idle
+        let pages = self.compact_pages();
+        if pages.is_empty() {
+            return CompactPage::Idle;
         }
+        if let Some(ref id) = self.compact_activity_id {
+            if let Some(idx) = self.live_activities.iter().take(MAX_LIVE_ACTIVITIES).position(|a| &a.id == id) {
+                return CompactPage::Activity(idx);
+            }
+        }
+        if self.compact_focus_selected && pages.contains(&CompactPage::Focus) {
+            return CompactPage::Focus;
+        }
+        pages[0]
     }
 
     pub fn select_compact_page(&mut self, page: CompactPage) -> bool {
-        if !self.has_compact_pages() || page == CompactPage::Idle || self.compact_page() == page {
+        let pages = self.compact_pages();
+        if pages.len() <= 1 || !pages.contains(&page) || self.compact_page() == page {
             return false;
         }
-        self.compact_focus_selected = page == CompactPage::Focus;
+        match page {
+            CompactPage::Media | CompactPage::Idle => {
+                self.compact_focus_selected = false;
+                self.compact_activity_id = None;
+            }
+            CompactPage::Focus => {
+                self.compact_focus_selected = true;
+                self.compact_activity_id = None;
+            }
+            CompactPage::Activity(idx) => {
+                self.compact_focus_selected = false;
+                self.compact_activity_id = self.live_activities.get(idx).map(|a| a.id.clone());
+            }
+        }
         self.dirty = true;
         true
     }
 
+    pub fn cycle_compact_page(&mut self, direction: i32) -> bool {
+        let pages = self.compact_pages();
+        if pages.len() <= 1 {
+            return false;
+        }
+        let cur = self.compact_page();
+        let cur_idx = pages.iter().position(|&p| p == cur).unwrap_or(0);
+        let len = pages.len() as isize;
+        let step = if direction > 0 { 1 } else { -1 };
+        let next_idx = ((cur_idx as isize + step).rem_euclid(len)) as usize;
+        self.select_compact_page(pages[next_idx])
+    }
+
     pub fn sync_compact_pages(&mut self) {
-        if !self.has_compact_pages() {
+        if let Some(ref id) = self.compact_activity_id {
+            let exists = self
+                .live_activities
+                .iter()
+                .take(MAX_LIVE_ACTIVITIES)
+                .any(|a| &a.id == id);
+            if !exists {
+                self.compact_activity_id = None;
+            }
+        }
+        if !self.focus_running {
             self.compact_focus_selected = false;
         }
+        if !self.has_compact_pages() {
+            self.compact_focus_selected = false;
+            self.compact_activity_id = None;
+        }
+    }
+
+    pub fn active_live_event(&self) -> Option<&LiveEvent> {
+        let now = Instant::now();
+        self.live_events
+            .iter()
+            .filter(|e| !e.is_expired(now))
+            .max_by_key(|e| (e.priority, e.started))
+    }
+
+    pub fn is_live_event_banner_active(&self) -> bool {
+        self.active_live_event().is_some()
+    }
+
+    pub fn push_live_event(&mut self, event: LiveEvent) {
+        // Record in recent history ring buffer (dedup by id if same event updated)
+        if let Some(pos) = self.recent_live_events.iter().position(|e| e.id == event.id) {
+            self.recent_live_events.remove(pos);
+        }
+        self.recent_live_events.insert(0, event.clone());
+        self.recent_live_events.truncate(MAX_RECENT_LIVE_EVENTS);
+
+        if let Some(pos) = self.live_events.iter().position(|e| e.id == event.id) {
+            self.live_events[pos] = event;
+        } else {
+            self.live_events.push(event);
+        }
+        self.dirty = true;
+    }
+
+    pub fn dismiss_active_live_event(&mut self) -> bool {
+        let Some(id) = self.active_live_event().map(|e| e.id.clone()) else {
+            return false;
+        };
+        let prev_len = self.live_events.len();
+        self.live_events.retain(|e| e.id != id);
+        if self.live_events.len() != prev_len {
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn refresh_live_events(&mut self) -> bool {
+        let hovered = !self.expanded && self.is_compact_hovered();
+        self.set_active_live_event_hovered(hovered);
+        let now = Instant::now();
+        let prev_len = self.live_events.len();
+        self.live_events.retain(|e| !e.is_expired(now));
+        if self.live_events.len() != prev_len {
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_active_live_event_hovered(&mut self, hovered: bool) {
+        let now = Instant::now();
+        let Some(active_id) = self.active_live_event().map(|e| e.id.clone()) else {
+            return;
+        };
+        if let Some(ev) = self.live_events.iter_mut().find(|e| e.id == active_id) {
+            if ev.sticky {
+                return;
+            }
+            if hovered && ev.paused_remaining.is_none() {
+                if let Some(until) = ev.until {
+                    ev.paused_remaining = Some(until.saturating_duration_since(now));
+                }
+            } else if !hovered {
+                if let Some(rem) = ev.paused_remaining.take() {
+                    ev.until = Some(now + rem);
+                    let total = ev
+                        .until
+                        .unwrap()
+                        .saturating_duration_since(ev.started)
+                        .max(rem);
+                    ev.started = (now + rem)
+                        .checked_sub(total)
+                        .unwrap_or(now);
+                }
+            }
+        }
+    }
+
+    pub fn upsert_live_activity(&mut self, activity: LiveActivity) {
+        if let Some(pos) = self.live_activities.iter().position(|a| a.id == activity.id) {
+            self.live_activities[pos] = activity;
+        } else {
+            self.live_activities.push(activity);
+            // Keep list bounded; drop oldest non-waiting item if over cap
+            while self.live_activities.len() > MAX_LIVE_ACTIVITIES {
+                if let Some(drop_idx) = self
+                    .live_activities
+                    .iter()
+                    .position(|a| a.state != LiveItemState::Waiting)
+                {
+                    self.live_activities.remove(drop_idx);
+                } else {
+                    self.live_activities.remove(0);
+                }
+            }
+        }
+        self.sync_compact_pages();
+        self.dirty = true;
+    }
+
+    pub fn remove_live_activity(&mut self, id: &str) -> bool {
+        let prev_len = self.live_activities.len();
+        self.live_activities.retain(|a| a.id != id);
+        if self.live_activities.len() != prev_len {
+            if self.compact_activity_id.as_deref() == Some(id) {
+                self.compact_activity_id = None;
+            }
+            self.sync_compact_pages();
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn has_live_animation(&self) -> bool {
+        self.is_live_event_banner_active()
+            || matches!(self.compact_page(), CompactPage::Activity(_))
     }
 
     fn compact_media_width(&self) -> f32 {
@@ -2139,6 +2468,12 @@ impl AppState {
         if self.active_adjustment().is_some() {
             return (metrics::COMPACT_ADJUSTMENT_WIDTH, metrics::COMPACT_ADJUSTMENT_HEIGHT);
         }
+        if self.is_live_event_banner_active() {
+            return (
+                metrics::COMPACT_EVENT_BANNER_WIDTH,
+                metrics::COMPACT_EVENT_BANNER_HEIGHT,
+            );
+        }
         if self.is_focus_banner_active() {
             return (
                 metrics::COMPACT_FOCUS_BANNER_WIDTH,
@@ -2151,20 +2486,22 @@ impl AppState {
                 metrics::COMPACT_BATTERY_BANNER_HEIGHT,
             );
         }
+        let indicator_width = if self.has_compact_pages() {
+            metrics::COMPACT_PAGE_INDICATOR_WIDTH
+        } else {
+            0.0
+        };
         let (base_w, base_h) = match self.compact_page() {
             CompactPage::Idle => (
                 if self.live.power.has_battery { metrics::COMPACT_WIDTH } else { metrics::COMPACT_DESKTOP_WIDTH },
                 metrics::COMPACT_HEIGHT,
             ),
-            CompactPage::Media => {
-                let indicator_width = if self.has_compact_pages() {
-                    metrics::COMPACT_PAGE_INDICATOR_WIDTH
-                } else {
-                    0.0
-                };
-                (self.compact_media_width() + indicator_width, metrics::COMPACT_MEDIA_HEIGHT)
-            }
+            CompactPage::Media => (self.compact_media_width() + indicator_width, metrics::COMPACT_MEDIA_HEIGHT),
             CompactPage::Focus => (metrics::COMPACT_TIMER_WIDTH, metrics::COMPACT_TIMER_HEIGHT),
+            CompactPage::Activity(_) => (
+                metrics::COMPACT_ACTIVITY_WIDTH + indicator_width,
+                metrics::COMPACT_ACTIVITY_HEIGHT,
+            ),
         };
         let scale = if self.is_compact_hovered() { metrics::COMPACT_MEDIA_HOVER_SCALE } else { 1.0 };
         (base_w * scale, base_h * scale)
@@ -2258,7 +2595,19 @@ impl AppState {
         if settings {
             self.update_prompt_active = false;
         }
+        let smart_live_activity = !settings
+            && !self.expanded
+            && !self.shelf_drag_hover
+            && (self.is_live_event_banner_active()
+                || matches!(self.compact_page(), CompactPage::Activity(_)));
+        let smart_focus = !settings
+            && !self.expanded
+            && !self.shelf_drag_hover
+            && !smart_live_activity
+            && self.compact_page() == CompactPage::Focus;
         let auto_lyrics = !settings
+            && !smart_live_activity
+            && !smart_focus
             && !self.shelf_drag_hover
             && self.config.lyrics_enabled
             && self.lyrics_mode
@@ -2271,7 +2620,19 @@ impl AppState {
         }
         self.expanded = true;
         self.settings_open = settings;
-        if auto_lyrics {
+        if smart_live_activity {
+            self.active_tab = TabId::Today;
+            self.today_activity_view = true;
+            self.previous_view = None;
+            self.spring_tab.set(1.0);
+            self.tab_pill_init = false;
+        } else if smart_focus {
+            self.active_tab = TabId::Today;
+            self.today_activity_view = false;
+            self.previous_view = None;
+            self.spring_tab.set(1.0);
+            self.tab_pill_init = false;
+        } else if auto_lyrics {
             self.active_tab = TabId::Lyrics;
             self.previous_view = None;
             self.spring_tab.set(1.0);
@@ -3630,13 +3991,23 @@ impl AppState {
         let focus_banner_expired = self.refresh_focus_banner();
         let dev_banner_expired = self.refresh_dev_msg_banner();
         let adjustment_expired = self.refresh_adjustment();
-        let mut any_moved = hold_expired || banner_expired || focus_banner_expired || dev_banner_expired || adjustment_expired;
+        let live_event_expired = self.refresh_live_events();
+        let mut any_moved = hold_expired
+            || banner_expired
+            || focus_banner_expired
+            || dev_banner_expired
+            || adjustment_expired
+            || live_event_expired;
         if self.is_battery_banner_active() {
             self.battery_anim_phase = (self.battery_anim_phase + dt * 4.2) % std::f32::consts::TAU;
             any_moved = true;
         }
         if self.is_focus_banner_active() || (self.focus_is_on_break() && self.focus_running) {
             self.focus_banner_phase = (self.focus_banner_phase + dt * 4.0) % std::f32::consts::TAU;
+            any_moved = true;
+        }
+        if !self.expanded && self.has_live_animation() {
+            self.live_anim_phase = (self.live_anim_phase + dt * 3.0) % (std::f32::consts::TAU * 2.0);
             any_moved = true;
         }
 
@@ -5557,6 +5928,156 @@ mod tests {
         st.scroll_wallpaper_by(-2.0, true);
         assert!((st.wp_scroll_target - (-3.0)).abs() < 1e-4);
         assert_eq!(st.wp_selected_id, Some(1));
+    }
+
+    fn make_activity(
+        id: &str,
+        source: super::LiveSource,
+        state: super::LiveItemState,
+        title: &str,
+    ) -> super::LiveActivity {
+        let now = Instant::now();
+        super::LiveActivity {
+            id: id.into(),
+            source,
+            state,
+            title: title.into(),
+            detail: Some("Running".into()),
+            progress: Some(0.5),
+            started: now,
+            updated: now,
+            actions: Vec::new(),
+            target_hwnd: None,
+            target_url: None,
+        }
+    }
+
+    #[test]
+    fn compact_pages_cycle_across_media_focus_and_multiple_activities() {
+        use super::{LiveItemState, LiveSource};
+        let mut st = AppState::new(AppConfig::default());
+        assert_eq!(st.compact_page(), CompactPage::Idle);
+        assert!(!st.has_compact_pages());
+
+        st.live.media.active = true;
+        st.focus_running = true;
+        st.upsert_live_activity(make_activity("claude-1", LiveSource::Claude, LiveItemState::Working, "Claude"));
+        st.upsert_live_activity(make_activity("ag-1", LiveSource::Antigravity, LiveItemState::Waiting, "Antigravity"));
+
+        assert_eq!(
+            st.compact_pages(),
+            vec![
+                CompactPage::Media,
+                CompactPage::Focus,
+                CompactPage::Activity(0),
+                CompactPage::Activity(1),
+            ]
+        );
+        assert_eq!(st.compact_page(), CompactPage::Media);
+        assert!(st.cycle_compact_page(1));
+        assert_eq!(st.compact_page(), CompactPage::Focus);
+        assert!(st.cycle_compact_page(1));
+        assert_eq!(st.compact_page(), CompactPage::Activity(0));
+        assert!(st.cycle_compact_page(1));
+        assert_eq!(st.compact_page(), CompactPage::Activity(1));
+        assert!(st.cycle_compact_page(1));
+        assert_eq!(st.compact_page(), CompactPage::Media);
+
+        // Removing the selected activity cleanly falls back.
+        assert!(st.select_compact_page(CompactPage::Activity(1)));
+        assert!(st.remove_live_activity("ag-1"));
+        assert_eq!(st.compact_page(), CompactPage::Media);
+    }
+
+    #[test]
+    fn live_activity_upsert_updates_in_place_and_smart_expand_routes_to_today() {
+        use super::{LiveItemState, LiveSource};
+        let mut st = AppState::new(AppConfig::default());
+        st.upsert_live_activity(make_activity("ag-1", LiveSource::Antigravity, LiveItemState::Working, "Antigravity"));
+        assert_eq!(st.live_activities.len(), 1);
+        assert_eq!(st.compact_page(), CompactPage::Activity(0));
+
+        let mut updated = make_activity("ag-1", LiveSource::Antigravity, LiveItemState::Waiting, "Antigravity");
+        updated.detail = Some("Needs approval".into());
+        st.upsert_live_activity(updated);
+        assert_eq!(st.live_activities.len(), 1);
+        assert_eq!(st.live_activities[0].state, LiveItemState::Waiting);
+
+        st.begin_expansion(false);
+        assert_eq!(st.active_tab, TabId::Today);
+        assert!(st.today_activity_view);
+
+        // Focus compact page expands to Today (not activity sub-view).
+        st.begin_collapse();
+        st.remove_live_activity("ag-1");
+        st.focus_running = true;
+        st.active_tab = TabId::Controls;
+        st.begin_expansion(false);
+        assert_eq!(st.active_tab, TabId::Today);
+        assert!(!st.today_activity_view);
+    }
+
+    #[test]
+    fn live_events_respect_priority_sticky_dismiss_and_recent_cap() {
+        use super::{LiveEvent, LiveItemState, LiveSource, MAX_RECENT_LIVE_EVENTS};
+        let mut st = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        st.push_live_event(LiveEvent {
+            id: "low".into(),
+            source: LiveSource::Terminal,
+            state: LiveItemState::Done,
+            title: "Build done".into(),
+            detail: None,
+            progress: None,
+            priority: 1,
+            started: now,
+            until: Some(now + Duration::from_secs(10)),
+            sticky: false,
+            paused_remaining: None,
+            actions: Vec::new(),
+            target_hwnd: None,
+            target_url: None,
+        });
+        st.push_live_event(LiveEvent {
+            id: "urgent".into(),
+            source: LiveSource::Claude,
+            state: LiveItemState::Waiting,
+            title: "Claude".into(),
+            detail: Some("Approve command".into()),
+            progress: None,
+            priority: 10,
+            started: now,
+            until: None,
+            sticky: true,
+            paused_remaining: None,
+            actions: Vec::new(),
+            target_hwnd: None,
+            target_url: None,
+        });
+
+        assert_eq!(st.active_live_event().map(|e| e.id.as_str()), Some("urgent"));
+        assert!(st.dismiss_active_live_event());
+        assert_eq!(st.active_live_event().map(|e| e.id.as_str()), Some("low"));
+
+        for i in 0..12 {
+            st.push_live_event(LiveEvent {
+                id: format!("ev-{i}"),
+                source: LiveSource::System,
+                state: LiveItemState::Info,
+                title: format!("Event {i}"),
+                detail: None,
+                progress: None,
+                priority: 1,
+                started: now,
+                until: Some(now + Duration::from_secs(5)),
+                sticky: false,
+                paused_remaining: None,
+                actions: Vec::new(),
+                target_hwnd: None,
+                target_url: None,
+            });
+        }
+        assert_eq!(st.recent_live_events.len(), MAX_RECENT_LIVE_EVENTS);
     }
 }
 

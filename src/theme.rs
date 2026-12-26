@@ -375,6 +375,12 @@ pub mod metrics {
     pub const COMPACT_MEDIA_HEIGHT: f32 = 38.0;
     pub const COMPACT_TIMER_WIDTH: f32 = 208.0;
     pub const COMPACT_TIMER_HEIGHT: f32 = COMPACT_MEDIA_HEIGHT;
+    /// Compact live activity page dimensions (matches Focus/Media rhythm).
+    pub const COMPACT_ACTIVITY_WIDTH: f32 = 286.0;
+    pub const COMPACT_ACTIVITY_HEIGHT: f32 = 42.0;
+    /// Compact transient live event banner dimensions.
+    pub const COMPACT_EVENT_BANNER_WIDTH: f32 = 312.0;
+    pub const COMPACT_EVENT_BANNER_HEIGHT: f32 = 44.0;
     pub const COMPACT_PAGE_INDICATOR_WIDTH: f32 = 18.0;
     pub const COMPACT_ADJUSTMENT_WIDTH: f32 = 218.0;
     pub const COMPACT_ADJUSTMENT_HEIGHT: f32 = 38.0;

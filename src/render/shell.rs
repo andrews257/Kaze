@@ -3,7 +3,8 @@ use crate::render::{
     settings, shelf, stats, today, wallpaper, GlassRenderer, TextAlign,
 };
 use crate::state::{
-    AdjustmentFeedback, AppState, BatteryBannerKind, CompactPage, FocusPhase, HitAction, HitRegion, PanelView, RectF, TabId,
+    AdjustmentFeedback, AppState, BatteryBannerKind, CompactPage, FocusPhase, HitAction, HitRegion,
+    LiveActivity, LiveEvent, LiveItemState, PanelView, RectF, TabId,
 };
 use crate::sys::adjustment::AdjustmentKind;
 use crate::sys::updater::UpdateStatus;
@@ -32,6 +33,10 @@ pub fn draw_compact_notch(
         return renderer.fade(body, alpha, || draw_adjustment_meter(renderer, tokens, row, feedback));
     }
 
+    if let Some(event) = state.active_live_event().cloned() {
+        return draw_compact_live_event_banner(renderer, state, tokens, body, &event);
+    }
+
     if state.is_dev_msg_banner_active() {
         return draw_compact_dev_message_banner(renderer, state, tokens, body);
     }
@@ -54,7 +59,8 @@ pub fn draw_compact_notch(
         return renderer.fade(body, alpha, || draw_compact_idle_notch(renderer, state, tokens, body));
     }
 
-    let paged = state.has_compact_pages();
+    let pages = state.compact_pages();
+    let paged = pages.len() > 1;
     let (row, s) = compact_page_row(body, paged);
     let unscaled_body = RectF::new(body.x, body.y, body.w / s, body.h / s);
     let media_mix = crate::render::smooth(0.0, 0.8, state.spring_media.value);
@@ -69,21 +75,42 @@ pub fn draw_compact_notch(
     };
 
     let res = renderer.with_clip(unscaled_body, || {
-        if state.focus_running {
-            renderer.fade(row, focus_alpha, || draw_compact_focus_timer(renderer, state, tokens, row))?;
-        }
-        if state.live.media.active {
-            renderer.fade(row, media_alpha, || {
-                draw_compact_media_inner(renderer, state, tokens, row, shared_art)
-            })?;
+        match page {
+            CompactPage::Activity(idx) => {
+                if let Some(activity) = state.live_activities.get(idx).cloned() {
+                    let act_alpha = ((row.w - 120.0) / 72.0).clamp(0.0, 1.0);
+                    renderer.fade(row, act_alpha, || {
+                        draw_compact_live_activity(renderer, state, tokens, row, &activity)
+                    })?;
+                }
+            }
+            _ => {
+                if state.focus_running {
+                    renderer.fade(row, focus_alpha, || draw_compact_focus_timer(renderer, state, tokens, row))?;
+                }
+                if state.live.media.active {
+                    renderer.fade(row, media_alpha, || {
+                        draw_compact_media_inner(renderer, state, tokens, row, shared_art)
+                    })?;
+                }
+            }
         }
         if paged {
             let cx = unscaled_body.x + unscaled_body.w - metrics::COMPACT_PAGE_INDICATOR_WIDTH * 0.5;
             let cy = row.y + row.h * 0.5;
-            for (y, active) in [(cy - 4.5, media_mix), (cy + 4.5, 1.0 - media_mix)] {
+            let count = pages.len();
+            let spacing = if count <= 3 { 7.5 } else { 5.8 };
+            let start_y = cy - (count.saturating_sub(1) as f32) * spacing * 0.5;
+            for (i, &p) in pages.iter().enumerate() {
+                let y = start_y + i as f32 * spacing;
+                let active = if p == page { 1.0 } else { 0.0 };
                 let mut ink = tokens.text_primary;
-                ink.a *= 0.34 + active * 0.58;
-                let radius = 1.6 + 0.35 * active;
+                ink.a *= 0.30 + active * 0.62;
+                let radius = if count <= 3 {
+                    1.55 + 0.35 * active
+                } else {
+                    1.25 + 0.35 * active
+                };
                 renderer.draw_rounded_card(
                     RectF::new(cx - radius, y - radius, radius * 2.0, radius * 2.0),
                     radius,
@@ -572,6 +599,226 @@ fn draw_compact_focus_banner(
     }
 
     renderer.pop_clip();
+    Ok(())
+}
+
+fn format_elapsed_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn draw_compact_live_event_banner(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    event: &LiveEvent,
+) -> Result<()> {
+    let now = Instant::now();
+    let elapsed = now.saturating_duration_since(event.started).as_secs_f32();
+    let enter = (elapsed / 0.22).clamp(0.0, 1.0);
+    let alpha = enter * ((body.w - 140.0) / 80.0).clamp(0.0, 1.0);
+    let bt = tokens.with_alpha(alpha);
+    let accent = event.source.mascot_color(bt.accent);
+    let semantic = match event.state {
+        LiveItemState::Waiting => rgba(255, 184, 56, alpha),
+        LiveItemState::Done => rgba(68, 219, 138, alpha),
+        LiveItemState::Error => rgba(245, 92, 92, alpha),
+        LiveItemState::Working | LiveItemState::Info => accent,
+    };
+
+    renderer.push_clip(body);
+
+    // Subtle soft glow behind the mascot
+    let cx = body.x + 24.0;
+    let cy = body.y + body.h * 0.5;
+    let mut glow_in = accent;
+    glow_in.a = alpha * 0.24;
+    let mut glow_out = accent;
+    glow_out.a = 0.0;
+    renderer.draw_radial_glow(cx, cy, 42.0, 24.0, glow_in, glow_out)?;
+
+    icons::draw_agent_blob(
+        renderer,
+        cx,
+        cy,
+        9.5,
+        event.source,
+        event.state,
+        state.live_anim_phase,
+        bt.accent,
+    )?;
+
+    let show_close = state.is_compact_hovered() || event.sticky;
+    let right_pad = if show_close { 34.0 } else { 14.0 };
+    let text_x = cx + 18.0;
+    let text_w = (body.x + body.w - right_pad - text_x).max(80.0);
+
+    if let Some(detail) = &event.detail {
+        renderer.draw_text(
+            &event.title,
+            &renderer.font_small,
+            RectF::new(text_x, body.y + 5.0, text_w, 16.0),
+            bt.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text(
+            detail,
+            &renderer.font_micro,
+            RectF::new(text_x, body.y + 21.0, text_w, 15.0),
+            semantic,
+            TextAlign::LeftCenter,
+        )?;
+    } else {
+        renderer.draw_text(
+            &event.title,
+            &renderer.font_small,
+            RectF::new(text_x, body.y + (body.h - 18.0) * 0.5, text_w, 18.0),
+            bt.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+    }
+
+    if show_close {
+        let close_rect = RectF::new(body.x + body.w - 28.0, cy - 10.0, 20.0, 20.0);
+        let hovered = state
+            .mouse_pos
+            .is_some_and(|(hx, hy)| close_rect.contains(hx, hy));
+        if hovered {
+            renderer.draw_rounded_card(
+                close_rect,
+                10.0,
+                rgba(255, 255, 255, 0.14 * alpha),
+                None,
+            )?;
+        }
+        icons::draw_close_x(
+            renderer,
+            close_rect.x + close_rect.w * 0.5,
+            close_rect.y + close_rect.h * 0.5,
+            3.8,
+            if hovered { bt.text_primary } else { bt.text_muted },
+        )?;
+        state.hit_regions.push(HitRegion {
+            rect: close_rect,
+            action: HitAction::DismissLiveEvent,
+        });
+    }
+
+    // Bottom hairline progress / auto-dismiss bar
+    if let Some(frac) = event.progress.or_else(|| event.remaining_frac(now)) {
+        let bar_w = (body.w - 36.0) * frac.clamp(0.0, 1.0);
+        if bar_w > 2.0 {
+            let mut bar_col = semantic;
+            bar_col.a = alpha * 0.70;
+            renderer.draw_rounded_card(
+                RectF::new(body.x + 18.0, body.y + body.h - 3.5, bar_w, 2.0),
+                1.0,
+                bar_col,
+                None,
+            )?;
+        }
+    }
+
+    renderer.pop_clip();
+    Ok(())
+}
+
+fn draw_compact_live_activity(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    row: RectF,
+    activity: &LiveActivity,
+) -> Result<()> {
+    let accent = activity.source.mascot_color(tokens.accent);
+    let semantic = match activity.state {
+        LiveItemState::Waiting => rgba(255, 184, 56, 0.96),
+        LiveItemState::Done => rgba(68, 219, 138, 0.96),
+        LiveItemState::Error => rgba(245, 92, 92, 0.96),
+        LiveItemState::Working | LiveItemState::Info => accent,
+    };
+
+    let cx = row.x + 22.0;
+    let cy = row.y + row.h * 0.5;
+    let mut glow_in = accent;
+    glow_in.a = 0.22;
+    let mut glow_out = accent;
+    glow_out.a = 0.0;
+    renderer.draw_radial_glow(cx, cy, 38.0, 22.0, glow_in, glow_out)?;
+
+    icons::draw_agent_blob(
+        renderer,
+        cx,
+        cy,
+        9.0,
+        activity.source,
+        activity.state,
+        state.live_anim_phase,
+        tokens.accent,
+    )?;
+
+    let elapsed = format_elapsed_short(Instant::now().saturating_duration_since(activity.started).as_secs());
+    let right_w = 46.0;
+    let text_x = cx + 17.0;
+    let text_w = (row.x + row.w - right_w - 6.0 - text_x).max(60.0);
+
+    let subtitle = activity.detail.as_deref().unwrap_or(match activity.state {
+        LiveItemState::Working => "Working…",
+        LiveItemState::Waiting => "Needs input",
+        LiveItemState::Done => "Done",
+        LiveItemState::Error => "Error",
+        LiveItemState::Info => "Active",
+    });
+
+    renderer.draw_text(
+        &activity.title,
+        &renderer.font_small,
+        RectF::new(text_x, row.y + 4.5, text_w, 16.0),
+        tokens.text_primary,
+        TextAlign::LeftCenter,
+    )?;
+    renderer.draw_text(
+        subtitle,
+        &renderer.font_micro,
+        RectF::new(text_x, row.y + 20.0, text_w, 15.0),
+        semantic,
+        TextAlign::LeftCenter,
+    )?;
+
+    renderer.draw_text(
+        &elapsed,
+        &renderer.font_mono,
+        RectF::new(row.x + row.w - right_w - 6.0, row.y, right_w, row.h),
+        tokens.text_muted,
+        TextAlign::RightCenter,
+    )?;
+
+    if let Some(progress) = activity.progress {
+        let track_w = (row.w - 32.0).max(20.0);
+        let bar_w = track_w * progress.clamp(0.0, 1.0);
+        let bar_y = row.y + row.h - 3.5;
+        renderer.draw_rounded_card(
+            RectF::new(row.x + 16.0, bar_y, track_w, 2.0),
+            1.0,
+            rgba(255, 255, 255, 0.12),
+            None,
+        )?;
+        if bar_w > 2.0 {
+            renderer.draw_rounded_card(
+                RectF::new(row.x + 16.0, bar_y, bar_w, 2.0),
+                1.0,
+                semantic,
+                None,
+            )?;
+        }
+    }
+
     Ok(())
 }
 
