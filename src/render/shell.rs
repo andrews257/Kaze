@@ -4,7 +4,7 @@ use crate::render::{
 };
 use crate::state::{
     AdjustmentFeedback, AppState, BatteryBannerKind, CompactPage, FocusPhase, HitAction, HitRegion,
-    LiveActivity, LiveEvent, LiveItemState, PanelView, RectF, TabId,
+    LiveActivity, LiveEvent, LiveItemState, PanelView, RectF, SystemAlertIcon, TabId,
 };
 use crate::sys::adjustment::AdjustmentKind;
 use crate::sys::updater::UpdateStatus;
@@ -612,6 +612,22 @@ fn format_elapsed_short(secs: u64) -> String {
     }
 }
 
+fn draw_system_alert_icon(
+    renderer: &GlassRenderer,
+    icon: SystemAlertIcon,
+    cx: f32,
+    cy: f32,
+    color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+) -> Result<()> {
+    match icon {
+        SystemAlertIcon::AudioOut => icons::draw_speaker_level(renderer, cx, cy, false, 0.75, color),
+        SystemAlertIcon::AudioIn => icons::draw_mic(renderer, cx, cy, false, color),
+        SystemAlertIcon::Wifi => icons::draw_wifi(renderer, cx, cy, color),
+        SystemAlertIcon::Bluetooth => icons::draw_bluetooth(renderer, cx, cy, color),
+        SystemAlertIcon::Download => icons::draw_check(renderer, cx, cy, 5.5, color),
+    }
+}
+
 fn draw_compact_live_event_banner(
     renderer: &GlassRenderer,
     state: &mut AppState,
@@ -624,7 +640,11 @@ fn draw_compact_live_event_banner(
     let enter = (elapsed / 0.22).clamp(0.0, 1.0);
     let alpha = enter * ((body.w - 140.0) / 80.0).clamp(0.0, 1.0);
     let bt = tokens.with_alpha(alpha);
-    let accent = event.source.mascot_color(bt.accent);
+    let accent = if event.system_icon.is_some() {
+        bt.accent
+    } else {
+        event.source.mascot_color(bt.accent)
+    };
     let semantic = match event.state {
         LiveItemState::Waiting => rgba(255, 184, 56, alpha),
         LiveItemState::Done => rgba(68, 219, 138, alpha),
@@ -634,25 +654,33 @@ fn draw_compact_live_event_banner(
 
     renderer.push_clip(body);
 
-    // Subtle soft glow behind the mascot
     let cx = body.x + 24.0;
     let cy = body.y + body.h * 0.5;
-    let mut glow_in = accent;
-    glow_in.a = alpha * 0.24;
-    let mut glow_out = accent;
+    let pulse = 0.5 + 0.5 * (state.live_anim_phase * 1.6).sin();
+    let mut glow_in = semantic;
+    glow_in.a = alpha * if event.state == LiveItemState::Waiting {
+        0.24 + pulse * 0.18
+    } else {
+        0.20
+    };
+    let mut glow_out = semantic;
     glow_out.a = 0.0;
-    renderer.draw_radial_glow(cx, cy, 42.0, 24.0, glow_in, glow_out)?;
+    renderer.draw_radial_glow(cx, cy, 44.0, 24.0, glow_in, glow_out)?;
 
-    icons::draw_agent_blob(
-        renderer,
-        cx,
-        cy,
-        9.5,
-        event.source,
-        event.state,
-        state.live_anim_phase,
-        bt.accent,
-    )?;
+    if let Some(sys_icon) = event.system_icon {
+        draw_system_alert_icon(renderer, sys_icon, cx, cy, semantic)?;
+    } else {
+        icons::draw_agent_blob(
+            renderer,
+            cx,
+            cy,
+            9.5,
+            event.source,
+            event.state,
+            state.live_anim_phase,
+            bt.accent,
+        )?;
+    }
 
     let show_close = state.is_compact_hovered() || event.sticky;
     let right_pad = if show_close { 34.0 } else { 14.0 };
@@ -746,11 +774,16 @@ fn draw_compact_live_activity(
 
     let cx = row.x + 22.0;
     let cy = row.y + row.h * 0.5;
-    let mut glow_in = accent;
-    glow_in.a = 0.22;
-    let mut glow_out = accent;
+    let pulse = 0.5 + 0.5 * (state.live_anim_phase * 1.6).sin();
+    let mut glow_in = semantic;
+    glow_in.a = if activity.state == LiveItemState::Waiting {
+        0.24 + pulse * 0.16
+    } else {
+        0.20
+    };
+    let mut glow_out = semantic;
     glow_out.a = 0.0;
-    renderer.draw_radial_glow(cx, cy, 38.0, 22.0, glow_in, glow_out)?;
+    renderer.draw_radial_glow(cx, cy, 42.0, 24.0, glow_in, glow_out)?;
 
     icons::draw_agent_blob(
         renderer,
@@ -1757,12 +1790,26 @@ fn draw_toast_overlay(
     tokens: &ThemeTokens,
     body: RectF,
 ) -> Result<()> {
-    let Some(toast) = state.active_toast() else {
+    let (message, is_error, sys_icon, event_source, event_state) = if let Some(toast) = state.active_toast() {
+        (toast.message.clone(), toast.is_error, None, None, None)
+    } else if let Some(ev) = state.active_live_event() {
+        let msg = match &ev.detail {
+            Some(d) => format!("{}  ·  {}", ev.title, d),
+            None => ev.title.clone(),
+        };
+        (
+            msg,
+            ev.state == LiveItemState::Error,
+            ev.system_icon,
+            Some(ev.source),
+            Some(ev.state),
+        )
+    } else {
         return Ok(());
     };
-    let text_w = renderer.measure_text_width(&toast.message, &renderer.font_small);
+    let text_w = renderer.measure_text_width(&message, &renderer.font_small);
     let max_w = (body.w - 48.0).max(160.0);
-    let pill_w = (text_w + 38.0).clamp(140.0, max_w);
+    let pill_w = (text_w + 46.0).clamp(148.0, max_w);
     let pill_h = 28.0;
     let pill = RectF::new(
         body.x + (body.w - pill_w) * 0.5,
@@ -1771,7 +1818,7 @@ fn draw_toast_overlay(
         pill_h,
     );
     let glass = (1.0 - tokens.oled_t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let mut rim = if toast.is_error {
+    let mut rim = if is_error {
         tokens.danger
     } else {
         tokens.accent_stroke
@@ -1788,24 +1835,60 @@ fn draw_toast_overlay(
         rgba(12, 15, 22, 0.96)
     };
     renderer.draw_glass_card(pill, 14.0, bg_top, bg_bot, rim, tokens.card_rim_bottom)?;
-    let dot_color = if toast.is_error {
-        tokens.danger
+    let leading_cx = pill.x + 16.0;
+    let leading_cy = pill.y + pill.h * 0.5;
+    if let Some(icon) = sys_icon {
+        let icon_color = match event_state {
+            Some(LiveItemState::Done) => rgba(68, 219, 138, 0.96),
+            Some(LiveItemState::Error) => tokens.danger,
+            _ => tokens.accent,
+        };
+        draw_system_alert_icon(renderer, icon, leading_cx, leading_cy, icon_color)?;
+        renderer.draw_text(
+            &message,
+            &renderer.font_small,
+            RectF::new(pill.x + 30.0, pill.y, pill.w - 40.0, pill.h),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )
+    } else if let (Some(src), Some(st)) = (event_source, event_state) {
+        icons::draw_agent_blob(
+            renderer,
+            leading_cx,
+            leading_cy,
+            6.5,
+            src,
+            st,
+            state.live_anim_phase,
+            tokens.accent,
+        )?;
+        renderer.draw_text(
+            &message,
+            &renderer.font_small,
+            RectF::new(pill.x + 30.0, pill.y, pill.w - 40.0, pill.h),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )
     } else {
-        tokens.accent
-    };
-    renderer.draw_rounded_card(
-        RectF::new(pill.x + 12.0, pill.y + (pill.h - 6.0) * 0.5, 6.0, 6.0),
-        3.0,
-        dot_color,
-        None,
-    )?;
-    renderer.draw_text(
-        &toast.message,
-        &renderer.font_small,
-        RectF::new(pill.x + 24.0, pill.y, pill.w - 34.0, pill.h),
-        tokens.text_primary,
-        TextAlign::LeftCenter,
-    )
+        let dot_color = if is_error {
+            tokens.danger
+        } else {
+            tokens.accent
+        };
+        renderer.draw_rounded_card(
+            RectF::new(pill.x + 12.0, pill.y + (pill.h - 6.0) * 0.5, 6.0, 6.0),
+            3.0,
+            dot_color,
+            None,
+        )?;
+        renderer.draw_text(
+            &message,
+            &renderer.font_small,
+            RectF::new(pill.x + 24.0, pill.y, pill.w - 34.0, pill.h),
+            tokens.text_primary,
+            TextAlign::LeftCenter,
+        )
+    }
 }
 
 pub(super) fn content_rect(body: RectF) -> RectF {

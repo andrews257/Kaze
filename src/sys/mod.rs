@@ -6,6 +6,7 @@ pub mod controls;
 pub mod downloads;
 pub mod feedback;
 pub mod fullscreen;
+pub mod integrations;
 pub mod ipc;
 pub mod lyrics;
 pub mod media;

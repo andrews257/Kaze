@@ -331,6 +331,7 @@ fn ipc_message_to_command(
                 actions: actions.into_iter().map(Into::into).collect(),
                 target_hwnd: hwnd,
                 target_url: url,
+                system_icon: None,
             };
             (wait_reply, IpcCommand::Event { event, reply_tx }, reply_rx)
         }

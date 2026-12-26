@@ -196,6 +196,8 @@ pub fn draw_kaze_logo_scaled(
     Ok(())
 }
 
+
+
 pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -250,6 +252,8 @@ pub fn draw_wifi(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
     Ok(())
 }
 
+
+
 pub fn draw_bluetooth(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -281,6 +285,8 @@ pub fn draw_bluetooth(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_CO
     }
     Ok(())
 }
+
+
 
 pub fn draw_speaker(
     renderer: &GlassRenderer,
@@ -461,6 +467,8 @@ fn draw_speaker_inner(
     Ok(())
 }
 
+
+
 pub fn draw_sun(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -494,6 +502,8 @@ pub fn draw_sun(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F)
     }
     Ok(())
 }
+
+
 
 /// Sun icon whose ray length and gentle rotation track a normalized brightness level (0.0..=1.0).
 pub fn draw_sun_level(
@@ -541,6 +551,8 @@ pub fn draw_sun_level(
     Ok(())
 }
 
+
+
 pub fn draw_moon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -587,6 +599,8 @@ pub fn draw_moon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
     Ok(())
 }
 
+
+
 pub fn draw_contrast(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -620,6 +634,8 @@ pub fn draw_contrast(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COL
     }
     Ok(())
 }
+
+
 
 pub fn draw_bolt(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
@@ -660,6 +676,8 @@ pub fn draw_bolt(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
     Ok(())
 }
 
+
+
 pub fn draw_play(renderer: &GlassRenderer, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -687,6 +705,8 @@ pub fn draw_play(renderer: &GlassRenderer, cx: f32, cy: f32, r: f32, color: D2D1
     Ok(())
 }
 
+
+
 pub fn draw_pause(renderer: &GlassRenderer, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -713,6 +733,8 @@ pub fn draw_pause(renderer: &GlassRenderer, cx: f32, cy: f32, r: f32, color: D2D
     }
     Ok(())
 }
+
+
 
 pub fn draw_skip(
     renderer: &GlassRenderer,
@@ -763,6 +785,8 @@ pub fn draw_skip(
     Ok(())
 }
 
+
+
 pub fn draw_music_note(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -807,6 +831,8 @@ pub fn draw_music_note(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_C
     Ok(())
 }
 
+
+
 pub fn draw_chevron_h(
     renderer: &GlassRenderer,
     cx: f32,
@@ -835,6 +861,8 @@ pub fn draw_chevron_h(
     }
     Ok(())
 }
+
+
 
 pub fn draw_mic(
     renderer: &GlassRenderer,
@@ -926,6 +954,8 @@ pub fn draw_mic(
     Ok(())
 }
 
+
+
 pub fn draw_lock(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -979,6 +1009,8 @@ pub fn draw_lock(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
     }
     Ok(())
 }
+
+
 
 pub fn draw_eye(
     renderer: &GlassRenderer,
@@ -1051,6 +1083,8 @@ pub fn draw_eye(
     Ok(())
 }
 
+
+
 pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -1110,6 +1144,8 @@ pub fn draw_restart(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLO
     Ok(())
 }
 
+
+
 pub fn draw_power_symbol(
     renderer: &GlassRenderer,
     cx: f32,
@@ -1156,6 +1192,8 @@ pub fn draw_power_symbol(
     Ok(())
 }
 
+
+
 pub fn draw_search(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -1189,6 +1227,8 @@ pub fn draw_search(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR
     Ok(())
 }
 
+
+
 pub fn draw_link(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -1218,6 +1258,8 @@ pub fn draw_link(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F
     Ok(())
 }
 
+
+
 pub fn draw_doc_text(
     renderer: &GlassRenderer,
     cx: f32,
@@ -1244,6 +1286,8 @@ pub fn draw_doc_text(
     }
     Ok(())
 }
+
+
 
 pub fn draw_pin(
     renderer: &GlassRenderer,
@@ -1274,6 +1318,8 @@ pub fn draw_pin(
     }
     Ok(())
 }
+
+
 
 pub fn draw_close_x(
     renderer: &GlassRenderer,
@@ -1313,6 +1359,8 @@ pub fn draw_close_x(
     }
     Ok(())
 }
+
+
 
 pub fn draw_weather(
     renderer: &GlassRenderer,
@@ -1390,6 +1438,8 @@ pub fn draw_weather(
     Ok(())
 }
 
+
+
 pub fn draw_lyrics(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -1411,6 +1461,8 @@ pub fn draw_lyrics(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR
     }
     Ok(())
 }
+
+
 
 /// Draws a geometrically centered `-` or `+` symbol around `(cx, cy)`.
 pub fn draw_plus_minus(
@@ -1442,6 +1494,8 @@ pub fn draw_plus_minus(
     }
     Ok(())
 }
+
+
 
 /// Draws a layout mode icon for the Lyrics view:
 /// - when `is_split` is false (Stacked active), shows the Split preview (left square + right lines);
@@ -1528,6 +1582,8 @@ pub fn draw_lyrics_layout(
     Ok(())
 }
 
+
+
 pub fn draw_image_icon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -1596,6 +1652,8 @@ pub fn draw_image_icon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_C
     Ok(())
 }
 
+
+
 pub fn draw_trash(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let brush = renderer.solid_brush(color)?;
@@ -1643,6 +1701,8 @@ pub fn draw_trash(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_
     Ok(())
 }
 
+
+
 pub fn draw_check(
     renderer: &GlassRenderer,
     cx: f32,
@@ -1681,6 +1741,8 @@ pub fn draw_check(
     }
     Ok(())
 }
+
+
 
 pub fn draw_clipboard_icon(
     renderer: &GlassRenderer,
@@ -1730,6 +1792,8 @@ pub fn draw_clipboard_icon(
     }
     Ok(())
 }
+
+
 
 /// Draws the animated "Living Fluid Kaze-Blob" agent mascot in Direct2D.
 /// Uses an organic 8-point rippling cubic Bézier loop, state-driven bounce/squash,
@@ -2208,5 +2272,129 @@ pub fn draw_agent_blob(
         }
     }
 
+    Ok(())
+}
+
+/// Draws Kaze's original Fluid Blob gently sleeping with closed curved eyes and
+/// rising fading `z` / `Z` characters — used on the Today -> Live card when idle.
+pub fn draw_sleeping_blob(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    phase: f32,
+    accent: D2D1_COLOR_F,
+) -> Result<()> {
+    use std::f32::consts::TAU;
+
+    let breath = (phase * 0.85).sin();
+    let rx = radius * (1.0 + breath * 0.055);
+    let ry = radius * (0.94 - breath * 0.045);
+    let bx = cx;
+    let by = cy + breath * radius * 0.04;
+
+    const N: usize = 8;
+    let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; N];
+    for i in 0..N {
+        let a = (i as f32 / N as f32) * TAU;
+        let ripple = 1.0 + 0.045 * (a * 2.0 + phase * 0.7).sin();
+        let drop_widen = 1.0 + a.sin().max(0.0) * 0.14 - (-a.sin()).max(0.0) * 0.06;
+        pts[i] = D2D_POINT_2F {
+            x: bx + a.cos() * rx * ripple * drop_widen,
+            y: by + a.sin() * ry * ripple,
+        };
+    }
+
+    let tangent = |idx: usize| -> (f32, f32) {
+        let prev = pts[(idx + N - 1) % N];
+        let next = pts[(idx + 1) % N];
+        ((next.x - prev.x) / 6.0, (next.y - prev.y) / 6.0)
+    };
+
+    unsafe {
+        let geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        for i in 0..N {
+            let j = (i + 1) % N;
+            let (tx1, ty1) = tangent(i);
+            let (tx2, ty2) = tangent(j);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: pts[i].x + tx1, y: pts[i].y + ty1 },
+                point2: D2D_POINT_2F { x: pts[j].x - tx2, y: pts[j].y - ty2 },
+                point3: pts[j],
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+
+        // Soft calm translucent sleep tint
+        let body = D2D1_COLOR_F {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: accent.a * 0.78,
+        };
+        renderer.rt.FillGeometry(&geom, &renderer.solid_brush(body)?, None);
+
+        // Soft glossy highlight
+        let hl = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: bx - rx * 0.28, y: by - ry * 0.34 },
+            radiusX: rx * 0.32,
+            radiusY: ry * 0.15,
+        };
+        renderer.rt.FillEllipse(
+            &hl,
+            &renderer.solid_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: accent.a * 0.26 })?,
+        );
+
+        // Closed sleepy curved eyes (gentle downward arcs drawn with 2 segments)
+        let eye_brush = renderer.solid_brush(D2D1_COLOR_F { r: 0.05, g: 0.06, b: 0.09, a: accent.a * 0.88 })?;
+        let stroke = (radius * 0.12).max(1.1);
+        let eye_dx = radius * 0.30;
+        let eye_y = by + radius * 0.06;
+        let ew = radius * 0.14;
+        for side in [-1.0f32, 1.0] {
+            let ex = bx + side * eye_dx;
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: ex - ew, y: eye_y - ew * 0.28 },
+                D2D_POINT_2F { x: ex, y: eye_y + ew * 0.28 },
+                &eye_brush,
+                stroke,
+                Some(&renderer.round_stroke),
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: ex, y: eye_y + ew * 0.28 },
+                D2D_POINT_2F { x: ex + ew, y: eye_y - ew * 0.28 },
+                &eye_brush,
+                stroke,
+                Some(&renderer.round_stroke),
+            );
+        }
+
+        // Floating animated `z` / `Z` glyphs rising gently from upper-right
+        for i in 0..3 {
+            let t = ((phase * 0.28 + i as f32 * 0.33) % 1.0).clamp(0.0, 1.0);
+            let fade = (t * std::f32::consts::PI).sin().max(0.0) * 0.85;
+            let z_size = radius * (0.20 + 0.14 * t);
+            let zx = bx + rx * 0.68 + t * radius * 0.68 + (t * 5.0).sin() * radius * 0.08;
+            let zy = by - ry * 0.48 - t * radius * 1.15;
+            let zb = renderer.solid_brush(D2D1_COLOR_F {
+                r: 0.92,
+                g: 0.94,
+                b: 1.0,
+                a: accent.a * fade,
+            })?;
+            let zs = (z_size * 0.28).max(0.95);
+            // Crisp vector Z (top bar, diagonal, bottom bar)
+            let p_tl = D2D_POINT_2F { x: zx - z_size * 0.5, y: zy - z_size * 0.5 };
+            let p_tr = D2D_POINT_2F { x: zx + z_size * 0.5, y: zy - z_size * 0.5 };
+            let p_bl = D2D_POINT_2F { x: zx - z_size * 0.5, y: zy + z_size * 0.5 };
+            let p_br = D2D_POINT_2F { x: zx + z_size * 0.5, y: zy + z_size * 0.5 };
+            renderer.rt.DrawLine(p_tl, p_tr, &zb, zs, Some(&renderer.round_stroke));
+            renderer.rt.DrawLine(p_tr, p_bl, &zb, zs, Some(&renderer.round_stroke));
+            renderer.rt.DrawLine(p_bl, p_br, &zb, zs, Some(&renderer.round_stroke));
+        }
+    }
     Ok(())
 }

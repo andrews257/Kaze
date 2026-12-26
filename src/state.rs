@@ -393,15 +393,17 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Behavior,
+    Integrations,
     Privacy,
     Updates,
     Feedback,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Behavior,
+        Self::Integrations,
         Self::Privacy,
         Self::Updates,
         Self::Feedback,
@@ -411,6 +413,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "Appearance",
             Self::Behavior => "Behavior",
+            Self::Integrations => "Integrations",
             Self::Privacy => "Privacy",
             Self::Updates => "Updates",
             Self::Feedback => "Feedback",
@@ -633,6 +636,13 @@ pub enum HitAction {
     TriggerLiveActivityAction(usize, usize),
     ClearRecentLiveEvents,
 
+    // Settings -> Integrations
+    SelectIntegrationAgent(LiveSource),
+    ConnectIntegration(LiveSource),
+    DisconnectIntegration(LiveSource),
+    CopyIntegrationSnippet(LiveSource),
+    TestIntegrationPing(LiveSource),
+
     // Section 4: Stats
     SetStatsSort(StatsSort),
     ToggleSpeedTest,
@@ -724,7 +734,7 @@ pub enum CompactPage {
 pub const MAX_LIVE_ACTIVITIES: usize = 5;
 pub const MAX_RECENT_LIVE_EVENTS: usize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LiveSource {
     Antigravity,
     Claude,
@@ -790,7 +800,17 @@ pub struct LiveAction {
     pub is_destructive: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemAlertIcon {
+    AudioOut,
+    AudioIn,
+    Wifi,
+    Bluetooth,
+    Download,
+}
+
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct LiveEvent {
     pub id: String,
     pub source: LiveSource,
@@ -806,6 +826,7 @@ pub struct LiveEvent {
     pub actions: Vec<LiveAction>,
     pub target_hwnd: Option<isize>,
     pub target_url: Option<String>,
+    pub system_icon: Option<SystemAlertIcon>,
 }
 
 impl LiveEvent {
@@ -834,6 +855,7 @@ impl LiveEvent {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct LiveActivity {
     pub id: String,
     pub source: LiveSource,
@@ -1323,12 +1345,16 @@ pub struct AppState {
     pub live_anim_phase: f32,
     pub compact_activity_id: Option<String>,
     pub today_activity_view: bool,
+    pub selected_integration_agent: LiveSource,
+    pub integrations_claude_connected: bool,
+    pub integrations_codex_connected: bool,
     pub live_fp_seeded: bool,
-    pub live_prev_output_device: String,
-    pub live_prev_input_device: String,
+    pub live_prev_output_device: Option<String>,
+    pub live_prev_input_device: Option<String>,
     pub live_prev_wifi_on: Option<bool>,
     pub live_prev_wifi_ssid: Option<String>,
     pub live_prev_bt_connected: Vec<(u64, String)>,
+    pub live_bt_seeded: bool,
     pub live_prev_download_name: Option<String>,
     pub todo_input_active: bool,
     pub weather_info_open: bool,
@@ -1669,12 +1695,16 @@ impl AppState {
             live_anim_phase: 0.0,
             compact_activity_id: None,
             today_activity_view: false,
+            selected_integration_agent: LiveSource::Claude,
+            integrations_claude_connected: false,
+            integrations_codex_connected: false,
             live_fp_seeded: false,
-            live_prev_output_device: String::new(),
-            live_prev_input_device: String::new(),
+            live_prev_output_device: None,
+            live_prev_input_device: None,
             live_prev_wifi_on: None,
             live_prev_wifi_ssid: None,
             live_prev_bt_connected: Vec::new(),
+            live_bt_seeded: false,
             live_prev_download_name: None,
             todo_input_active: false,
             weather_info_open: false,
@@ -2362,12 +2392,14 @@ impl AppState {
     }
 
     pub fn push_live_event(&mut self, event: LiveEvent) {
-        // Record in recent history ring buffer (dedup by id if same event updated)
-        if let Some(pos) = self.recent_live_events.iter().position(|e| e.id == event.id) {
-            self.recent_live_events.remove(pos);
+        // Only non-system events (agents, IPC, CLI) belong in Today -> Live recent history.
+        if event.system_icon.is_none() {
+            if let Some(pos) = self.recent_live_events.iter().position(|e| e.id == event.id) {
+                self.recent_live_events.remove(pos);
+            }
+            self.recent_live_events.insert(0, event.clone());
+            self.recent_live_events.truncate(MAX_RECENT_LIVE_EVENTS);
         }
-        self.recent_live_events.insert(0, event.clone());
-        self.recent_live_events.truncate(MAX_RECENT_LIVE_EVENTS);
 
         if let Some(pos) = self.live_events.iter().position(|e| e.id == event.id) {
             self.live_events[pos] = event;
@@ -2471,15 +2503,33 @@ impl AppState {
     pub fn has_live_animation(&self) -> bool {
         self.is_live_event_banner_active()
             || (!self.expanded && matches!(self.compact_page(), CompactPage::Activity(_)))
-            || (self.expanded && self.active_tab == TabId::Today && self.today_activity_view)
+            || (self.expanded && self.active_tab == TabId::Today)
+            || (self.expanded && self.settings_open && self.settings_section == SettingsSection::Integrations)
     }
 
-    /// Compares the latest `LiveSnapshot` against the previously seen state and emits
-    /// clean first-party `LiveEvent` banners for:
+    pub fn refresh_integration_status(&mut self) {
+        self.integrations_claude_connected = crate::sys::integrations::is_connected(LiveSource::Claude);
+        self.integrations_codex_connected = crate::sys::integrations::is_connected(LiveSource::Codex);
+    }
+
+    pub fn is_integration_connected(&self, source: LiveSource) -> bool {
+        match source {
+            LiveSource::Claude => self.integrations_claude_connected,
+            LiveSource::Codex => self.integrations_codex_connected,
+            _ => false,
+        }
+    }
+
+    fn is_real_audio_name(name: &str, placeholder: &str) -> bool {
+        !name.is_empty() && !name.eq_ignore_ascii_case(placeholder)
+    }
+
+    /// Compares the latest `LiveSnapshot` against previously seen **real** values and emits
+    /// icon-only system alert banners (not shown in Today -> Live):
     /// - Audio output / input device switches
     /// - Wi-Fi disconnect / reconnect
     /// - Bluetooth device connect / disconnect
-    /// Silently seeds on the first snapshot so startup never spams banners.
+    /// Silently ignores defaults/placeholders and seeds on the first real reading so startup never spams.
     pub fn sync_first_party_live_events(&mut self) -> bool {
         let cur_out = self.live.audio.device_name.trim().to_string();
         let cur_in = self.live.audio.mic_device_name.trim().to_string();
@@ -2498,103 +2548,109 @@ impl AppState {
             .map(|d| (d.address, d.name.clone()))
             .collect();
 
-        if !self.live_fp_seeded {
-            self.live_fp_seeded = true;
-            self.live_prev_output_device = cur_out;
-            self.live_prev_input_device = cur_in;
-            self.live_prev_wifi_on = cur_wifi_on;
-            self.live_prev_wifi_ssid = cur_ssid;
-            self.live_prev_bt_connected = cur_bt;
-            return false;
-        }
-
         let now = Instant::now();
         let mut emitted = false;
 
-        // Audio output switch
-        if !cur_out.is_empty()
-            && !self.live_prev_output_device.is_empty()
-            && cur_out != self.live_prev_output_device
-        {
-            self.push_live_event(LiveEvent {
-                id: "fp-audio-out".into(),
-                source: LiveSource::System,
-                state: LiveItemState::Info,
-                title: "Audio Output".into(),
-                detail: Some(cur_out.clone()),
-                progress: None,
-                priority: 4,
-                started: now,
-                until: Some(now + Duration::from_millis(3200)),
-                sticky: false,
-                paused_remaining: None,
-                actions: Vec::new(),
-                target_hwnd: None,
-                target_url: None,
-            });
-            emitted = true;
-        }
-        self.live_prev_output_device = cur_out;
-
-        // Audio input switch
-        if !cur_in.is_empty()
-            && !self.live_prev_input_device.is_empty()
-            && cur_in != self.live_prev_input_device
-        {
-            self.push_live_event(LiveEvent {
-                id: "fp-audio-in".into(),
-                source: LiveSource::System,
-                state: LiveItemState::Info,
-                title: "Microphone".into(),
-                detail: Some(cur_in.clone()),
-                progress: None,
-                priority: 4,
-                started: now,
-                until: Some(now + Duration::from_millis(3200)),
-                sticky: false,
-                paused_remaining: None,
-                actions: Vec::new(),
-                target_hwnd: None,
-                target_url: None,
-            });
-            emitted = true;
-        }
-        self.live_prev_input_device = cur_in;
-
-        // Wi-Fi state change
-        if let (Some(prev_on), Some(on)) = (self.live_prev_wifi_on, cur_wifi_on) {
-            if prev_on != on {
-                let (st, detail) = if on {
-                    (
-                        LiveItemState::Done,
-                        cur_ssid.clone().unwrap_or_else(|| "Connected".into()),
-                    )
-                } else {
-                    (LiveItemState::Error, "Disconnected".into())
-                };
-                self.push_live_event(LiveEvent {
-                    id: "fp-wifi".into(),
-                    source: LiveSource::System,
-                    state: st,
-                    title: "Wi-Fi".into(),
-                    detail: Some(detail),
-                    progress: None,
-                    priority: 5,
-                    started: now,
-                    until: Some(now + Duration::from_millis(3800)),
-                    sticky: false,
-                    paused_remaining: None,
-                    actions: Vec::new(),
-                    target_hwnd: None,
-                    target_url: None,
-                });
-                emitted = true;
+        // Audio output: seed on first real device name, notify only on subsequent switches.
+        if Self::is_real_audio_name(&cur_out, "Default Audio") {
+            if let Some(prev) = self.live_prev_output_device.as_ref() {
+                if prev != &cur_out {
+                    self.push_live_event(LiveEvent {
+                        id: "fp-audio-out".into(),
+                        source: LiveSource::System,
+                        state: LiveItemState::Info,
+                        title: "Audio Output".into(),
+                        detail: Some(cur_out.clone()),
+                        progress: None,
+                        priority: 4,
+                        started: now,
+                        until: Some(now + Duration::from_millis(3200)),
+                        sticky: false,
+                        paused_remaining: None,
+                        actions: Vec::new(),
+                        target_hwnd: None,
+                        target_url: None,
+                        system_icon: Some(SystemAlertIcon::AudioOut),
+                    });
+                    emitted = true;
+                }
             }
+            self.live_prev_output_device = Some(cur_out);
         }
-        self.live_prev_wifi_on = cur_wifi_on;
+
+        // Audio input: seed on first real device name, notify only on subsequent switches.
+        if Self::is_real_audio_name(&cur_in, "No Microphone") {
+            if let Some(prev) = self.live_prev_input_device.as_ref() {
+                if prev != &cur_in {
+                    self.push_live_event(LiveEvent {
+                        id: "fp-audio-in".into(),
+                        source: LiveSource::System,
+                        state: LiveItemState::Info,
+                        title: "Microphone".into(),
+                        detail: Some(cur_in.clone()),
+                        progress: None,
+                        priority: 4,
+                        started: now,
+                        until: Some(now + Duration::from_millis(3200)),
+                        sticky: false,
+                        paused_remaining: None,
+                        actions: Vec::new(),
+                        target_hwnd: None,
+                        target_url: None,
+                        system_icon: Some(SystemAlertIcon::AudioIn),
+                    });
+                    emitted = true;
+                }
+            }
+            self.live_prev_input_device = Some(cur_in);
+        }
+
+        // Wi-Fi state change: seed on first known Some(bool).
+        if let Some(on) = cur_wifi_on {
+            if let Some(prev_on) = self.live_prev_wifi_on {
+                if prev_on != on {
+                    let (st, detail) = if on {
+                        (
+                            LiveItemState::Done,
+                            cur_ssid.clone().unwrap_or_else(|| "Connected".into()),
+                        )
+                    } else {
+                        (LiveItemState::Error, "Disconnected".into())
+                    };
+                    self.push_live_event(LiveEvent {
+                        id: "fp-wifi".into(),
+                        source: LiveSource::System,
+                        state: st,
+                        title: "Wi-Fi".into(),
+                        detail: Some(detail),
+                        progress: None,
+                        priority: 5,
+                        started: now,
+                        until: Some(now + Duration::from_millis(3800)),
+                        sticky: false,
+                        paused_remaining: None,
+                        actions: Vec::new(),
+                        target_hwnd: None,
+                        target_url: None,
+                        system_icon: Some(SystemAlertIcon::Wifi),
+                    });
+                    emitted = true;
+                }
+            }
+            self.live_prev_wifi_on = Some(on);
+        }
         self.live_prev_wifi_ssid = cur_ssid;
 
-        // Bluetooth connect / disconnect (only when both lists are non-empty or state transitions)
+        // Bluetooth: seed silently on first non-empty snapshot or after initial poll.
+        if !self.live_bt_seeded {
+            if !self.live.bt_devices.is_empty() || self.live_fp_seeded {
+                self.live_bt_seeded = true;
+                self.live_prev_bt_connected = cur_bt;
+            }
+            self.live_fp_seeded = true;
+            return emitted;
+        }
+
         let prev_bt = std::mem::take(&mut self.live_prev_bt_connected);
         for (addr, name) in &cur_bt {
             if !prev_bt.iter().any(|(a, _)| a == addr) {
@@ -2613,6 +2669,7 @@ impl AppState {
                     actions: Vec::new(),
                     target_hwnd: None,
                     target_url: None,
+                    system_icon: Some(SystemAlertIcon::Bluetooth),
                 });
                 emitted = true;
             }
@@ -2634,6 +2691,7 @@ impl AppState {
                     actions: Vec::new(),
                     target_hwnd: None,
                     target_url: None,
+                    system_icon: Some(SystemAlertIcon::Bluetooth),
                 });
                 emitted = true;
             }
@@ -2695,6 +2753,7 @@ impl AppState {
                         actions: Vec::new(),
                         target_hwnd: None,
                         target_url: None,
+                        system_icon: Some(SystemAlertIcon::Download),
                     });
                     return true;
                 }
@@ -6286,6 +6345,7 @@ mod tests {
             actions: Vec::new(),
             target_hwnd: None,
             target_url: None,
+            system_icon: None,
         });
         st.push_live_event(LiveEvent {
             id: "urgent".into(),
@@ -6302,6 +6362,7 @@ mod tests {
             actions: Vec::new(),
             target_hwnd: None,
             target_url: None,
+            system_icon: None,
         });
 
         assert_eq!(st.active_live_event().map(|e| e.id.as_str()), Some("urgent"));
@@ -6324,6 +6385,7 @@ mod tests {
                 actions: Vec::new(),
                 target_hwnd: None,
                 target_url: None,
+                system_icon: None,
             });
         }
         assert_eq!(st.recent_live_events.len(), MAX_RECENT_LIVE_EVENTS);
@@ -6331,29 +6393,37 @@ mod tests {
 
     #[test]
     fn first_party_events_seed_silently_and_emit_on_transitions() {
-        use super::LiveItemState;
+        use super::{LiveItemState, SystemAlertIcon};
         let mut st = AppState::new(AppConfig::default());
-        st.live.audio.device_name = "Speakers".into();
-        st.live.controls.wifi_on = Some(true);
 
-        // First call seeds silently without spamming banners
+        // Placeholder defaults should never trigger alerts
+        st.live.audio.device_name = "Default Audio".into();
+        st.live.audio.mic_device_name = "No Microphone".into();
         assert!(!st.sync_first_party_live_events());
         assert!(st.active_live_event().is_none());
 
-        // Switching output device emits an event
+        // First real device name seeds silently without spamming banners
+        st.live.audio.device_name = "Speakers".into();
+        st.live.audio.mic_device_name = "Built-in Mic".into();
+        st.live.controls.wifi_on = Some(true);
+        assert!(!st.sync_first_party_live_events());
+        assert!(st.active_live_event().is_none());
+
+        // Switching output device emits an icon-only system alert NOT recorded in recent_live_events
         st.live.audio.device_name = "WH-1000XM5".into();
         assert!(st.sync_first_party_live_events());
-        assert_eq!(st.active_live_event().map(|e| e.title.as_str()), Some("Audio Output"));
-        assert_eq!(
-            st.active_live_event().and_then(|e| e.detail.as_deref()),
-            Some("WH-1000XM5")
-        );
+        let ev = st.active_live_event().expect("should emit audio switch");
+        assert_eq!(ev.title, "Audio Output");
+        assert_eq!(ev.detail.as_deref(), Some("WH-1000XM5"));
+        assert_eq!(ev.system_icon, Some(SystemAlertIcon::AudioOut));
+        assert!(st.recent_live_events.is_empty());
 
         // Wi-Fi disconnect emits an error event with higher priority
         st.live.controls.wifi_on = Some(false);
         assert!(st.sync_first_party_live_events());
         assert_eq!(st.active_live_event().map(|e| e.title.as_str()), Some("Wi-Fi"));
         assert_eq!(st.active_live_event().map(|e| e.state), Some(LiveItemState::Error));
+        assert!(st.recent_live_events.is_empty());
     }
 
     #[test]

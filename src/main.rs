@@ -2868,6 +2868,61 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::SelectIntegrationAgent(agent) => {
+            rt.state.selected_integration_agent = agent;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ConnectIntegration(agent) => {
+            match crate::sys::integrations::connect_agent(agent) {
+                Ok(msg) => rt.state.show_toast(msg, false),
+                Err(err) => rt.state.show_toast(err, true),
+            }
+            rt.state.refresh_integration_status();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::DisconnectIntegration(agent) => {
+            match crate::sys::integrations::disconnect_agent(agent) {
+                Ok(msg) => rt.state.show_toast(msg, false),
+                Err(err) => rt.state.show_toast(err, true),
+            }
+            rt.state.refresh_integration_status();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::CopyIntegrationSnippet(agent) => {
+            let snippet = crate::sys::integrations::snippet_for(agent);
+            if crate::sys::integrations::copy_text_to_clipboard(&snippet) {
+                rt.state.show_toast(format!("Copied {} snippet", agent.label()), false);
+            } else {
+                rt.state.show_toast("Failed to copy snippet", true);
+            }
+            ensure_anim_timer(rt);
+        }
+        HitAction::TestIntegrationPing(agent) => {
+            let now = Instant::now();
+            rt.state.push_live_event(crate::state::LiveEvent {
+                id: format!("preview-ping-{}", agent.label().to_ascii_lowercase()),
+                source: agent,
+                state: crate::state::LiveItemState::Info,
+                title: agent.label().to_string(),
+                detail: Some("Sample preview notification".into()),
+                progress: None,
+                priority: 6,
+                started: now,
+                until: Some(now + Duration::from_millis(4000)),
+                sticky: false,
+                paused_remaining: None,
+                actions: Vec::new(),
+                target_hwnd: None,
+                target_url: None,
+                system_icon: None,
+            });
+            ensure_visible(rt);
+            sync_window_visibility(rt);
+            ensure_anim_timer(rt);
+        }
         HitAction::Collapse => collapse_panel(rt),
         HitAction::SelectTab(tab) => {
             rt.state.select_tab(tab);
@@ -2904,6 +2959,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.feedback_scroll_target = 0.0;
                 rt.state.feedback_scroll_anim = 0.0;
                 maybe_check_feedback_replies(rt, true);
+            } else if section == SettingsSection::Integrations {
+                rt.state.refresh_integration_status();
             }
             set_no_activate(rt.hwnd, true);
             ensure_anim_timer(rt);
