@@ -1,40 +1,89 @@
+#[cfg(not(feature = "store"))]
 use crate::sys::today::{https_get_bytes, HttpGetBytesOutcome};
 use semver::Version;
+#[cfg(not(feature = "store"))]
 use serde_json::Value;
+#[cfg(not(feature = "store"))]
 use std::fs::{self, OpenOptions};
+#[cfg(not(feature = "store"))]
 use std::io::Write;
+#[cfg(not(feature = "store"))]
 use std::path::PathBuf;
+#[cfg(not(feature = "store"))]
 use std::process::{Command, Stdio};
+#[cfg(not(feature = "store"))]
 use std::sync::{mpsc, Arc, Mutex};
+#[cfg(not(feature = "store"))]
 use std::thread;
+#[cfg(not(feature = "store"))]
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
+#[cfg(not(feature = "store"))]
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+#[cfg(not(feature = "store"))]
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
     BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+#[cfg(not(feature = "store"))]
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 pub const WM_UPDATE_STATE: u32 = WM_APP + 5;
 
+#[cfg(not(feature = "store"))]
 const RELEASES_URL: &str = "https://api.github.com/repos/andrews257/Kaze/releases";
+#[cfg(not(feature = "store"))]
 const ASSET_URL_PREFIX: &str = "https://github.com/andrews257/Kaze/releases/download/";
+#[cfg(not(feature = "store"))]
 const RELEASE_PAGE_SIZE: usize = 100;
+#[cfg(not(feature = "store"))]
 const MAX_RELEASES_BODY: usize = 8 * 1024 * 1024;
+#[cfg(not(feature = "store"))]
 const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
+#[cfg(not(feature = "store"))]
 const MAX_INSTALLER_BYTES: usize = 100 * 1024 * 1024;
+#[cfg(not(feature = "store"))]
 const UPDATE_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+#[cfg(not(feature = "store"))]
 const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_millis(800);
+#[cfg(not(feature = "store"))]
 const GITHUB_HEADERS: &str =
     "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+#[cfg(not(feature = "store"))]
 const ASSET_HEADERS: &str = "Accept: application/octet-stream\r\n";
+
+#[cfg(feature = "store")]
+pub struct UpdateService;
+
+#[cfg(feature = "store")]
+impl UpdateService {
+    pub fn start(_hwnd: HWND, _auto_checks_enabled: bool) -> Self {
+        Self
+    }
+
+    pub fn set_auto_checks(&self, _enabled: bool) {}
+
+    pub fn request_check(&self) {}
+
+    pub fn install_from_settings(&self) {}
+
+    pub fn dismiss_update(&self) {}
+
+    pub fn status(&self) -> Result<UpdateStatus, String> {
+        Ok(UpdateStatus::Idle)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateCandidate {
     pub version: Version,
+    #[allow(dead_code)]
     pub asset_name: String,
     pub prerelease: bool,
+    #[cfg(not(feature = "store"))]
     asset_url: String,
+    #[cfg(not(feature = "store"))]
     checksum_url: String,
 }
 
@@ -53,17 +102,20 @@ pub enum UpdateStatus {
     Failed(String),
 }
 
+#[cfg(not(feature = "store"))]
 enum UpdaterCommand {
     CheckNow,
     Install(UpdateCandidate),
     SetAutoChecks(bool),
 }
 
+#[cfg(not(feature = "store"))]
 pub struct UpdateService {
     status: Arc<Mutex<UpdateStatus>>,
     command_tx: mpsc::Sender<UpdaterCommand>,
 }
 
+#[cfg(not(feature = "store"))]
 impl UpdateService {
     pub fn start(hwnd: HWND, auto_checks_enabled: bool) -> Self {
         let status = Arc::new(Mutex::new(UpdateStatus::Idle));
@@ -227,12 +279,14 @@ impl UpdateService {
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn set_status(status: &Arc<Mutex<UpdateStatus>>, next: UpdateStatus) {
     if let Ok(mut status) = status.lock() {
         *status = next;
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn set_status_if_not_busy(status: &Arc<Mutex<UpdateStatus>>, next: UpdateStatus) {
     if let Ok(mut status) = status.lock() {
         if !matches!(*status, UpdateStatus::Checking | UpdateStatus::Installing) {
@@ -241,12 +295,14 @@ fn set_status_if_not_busy(status: &Arc<Mutex<UpdateStatus>>, next: UpdateStatus)
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn post_update_message(hwnd_raw: isize, message: u32) {
     unsafe {
         let _ = PostMessageW(HWND(hwnd_raw as *mut _), message, WPARAM(0), LPARAM(0));
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn check_for_update(
     current_version: &str,
     include_prereleases: bool,
@@ -298,6 +354,7 @@ fn check_for_update(
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn select_update_candidate(
     releases: &[Value],
     current: &Version,
@@ -324,6 +381,7 @@ fn select_update_candidate(
     })
 }
 
+#[cfg(not(feature = "store"))]
 fn find_trusted_asset_url(assets: &[Value], name: &str, prefix: &str) -> Option<String> {
     let url = assets
         .iter()
@@ -337,6 +395,7 @@ fn find_trusted_asset_url(assets: &[Value], name: &str, prefix: &str) -> Option<
     Some(url)
 }
 
+#[cfg(not(feature = "store"))]
 fn highest_release(
     releases: &[Value],
     include_prereleases: bool,
@@ -368,14 +427,17 @@ fn highest_release(
     highest
 }
 
+#[cfg(not(feature = "store"))]
 fn highest_release_version(releases: &[Value], include_prereleases: bool) -> Option<Version> {
     highest_release(releases, include_prereleases).map(|(version, _, _, _)| version)
 }
 
+#[cfg(not(feature = "store"))]
 fn parse_tag_version(tag: &str) -> Option<Version> {
     Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
+#[cfg(not(feature = "store"))]
 fn download_with_retry(
     url: &str,
     headers: Option<&str>,
@@ -391,6 +453,7 @@ fn download_with_retry(
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn parse_sha256_file(bytes: &[u8], expected_asset_name: &str) -> Option<[u8; 32]> {
     let text = std::str::from_utf8(bytes).ok()?;
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -412,6 +475,7 @@ fn parse_sha256_file(bytes: &[u8], expected_asset_name: &str) -> Option<[u8; 32]
     Some(digest)
 }
 
+#[cfg(not(feature = "store"))]
 fn sha256_bytes(data: &[u8]) -> Result<[u8; 32], String> {
     let mut algorithm = BCRYPT_ALG_HANDLE::default();
     let mut digest = [0u8; 32];
@@ -434,6 +498,7 @@ fn sha256_bytes(data: &[u8]) -> Result<[u8; 32], String> {
     Ok(digest)
 }
 
+#[cfg(not(feature = "store"))]
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
@@ -442,12 +507,14 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+#[cfg(not(feature = "store"))]
 fn remove_staged_installer(asset_name: &str) {
     let temp_dir = std::env::temp_dir();
     let _ = fs::remove_file(temp_dir.join(format!("{asset_name}.download")));
     let _ = fs::remove_file(temp_dir.join(asset_name));
 }
 
+#[cfg(not(feature = "store"))]
 fn download_and_install(
     candidate: &UpdateCandidate,
     hwnd_raw: isize,
@@ -582,6 +649,7 @@ fn download_and_install(
     Ok(())
 }
 
+#[cfg(not(feature = "store"))]
 fn cleanup_previous_installer(current_version: &str) {
     let temp_dir = std::env::temp_dir();
     for name in [
@@ -595,6 +663,7 @@ fn cleanup_previous_installer(current_version: &str) {
     }
 }
 
+#[cfg(not(feature = "store"))]
 fn log_updater_issue(message: &str) {
     let log_path = std::env::temp_dir().join("Kaze-Updater.log");
     if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(log_path) {
@@ -603,7 +672,7 @@ fn log_updater_issue(message: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "store")))]
 mod tests {
     use super::{
         constant_time_eq, parse_sha256_file, parse_tag_version, select_update_candidate,

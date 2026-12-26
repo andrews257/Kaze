@@ -1089,6 +1089,33 @@ impl SettingsView<'_> {
         )?;
 
         let y = page.y + 56.0 + GAP;
+        #[cfg(feature = "store")]
+        {
+            self.panel(RectF::new(page.x, y, page.w, 152.0))?;
+            r.draw_text(
+                "Microsoft Store updates",
+                &r.font_title,
+                RectF::new(x, y + 14.0, w, 25.0),
+                t.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+            r.draw_text_wrapped(
+                "Updates are downloaded and installed automatically by the Microsoft Store.",
+                &r.font_body,
+                RectF::new(x, y + 46.0, w, 46.0),
+                t.text_secondary,
+            )?;
+            self.button(
+                state,
+                RectF::new(x, y + 102.0, 146.0, 35.0),
+                HitAction::CheckForUpdates,
+                "Open in Store",
+                true,
+            )?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "store"))]
+        {
         self.panel(RectF::new(page.x, y, page.w, 173.0))?;
         let (title, message, color) = match &state.update_status {
             UpdateStatus::Idle => (
@@ -1227,6 +1254,7 @@ impl SettingsView<'_> {
             auto_on,
         )?;
         Ok(())
+        }
     }
 
     fn label(&self, text: &str, rect: RectF) -> Result<()> {

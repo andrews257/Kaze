@@ -2860,13 +2860,21 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::CheckForUpdates => {
-            rt.state.update_confirm_open = false;
-            rt.updater.request_check();
-            rt.state.update_status = rt
-                .updater
-                .status()
-                .unwrap_or_else(UpdateStatus::Failed);
-            rt.state.dirty = true;
+            #[cfg(feature = "store")]
+            {
+                let _ = open_store_listing();
+                rt.state.dirty = true;
+            }
+            #[cfg(not(feature = "store"))]
+            {
+                rt.state.update_confirm_open = false;
+                rt.updater.request_check();
+                rt.state.update_status = rt
+                    .updater
+                    .status()
+                    .unwrap_or_else(UpdateStatus::Failed);
+                rt.state.dirty = true;
+            }
         }
         HitAction::InstallUpdate => {
             if matches!(rt.state.update_status, UpdateStatus::Available(_)) {
@@ -3210,12 +3218,15 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::ToggleAutoUpdateChecks => {
-            let next = !rt.state.config.auto_update_checks;
-            rt.state.config.auto_update_checks = next;
-            rt.state.config.save();
-            rt.updater.set_auto_checks(next);
-            rt.state.dirty = true;
-            ensure_anim_timer(rt);
+            #[cfg(not(feature = "store"))]
+            {
+                let next = !rt.state.config.auto_update_checks;
+                rt.state.config.auto_update_checks = next;
+                rt.state.config.save();
+                rt.updater.set_auto_checks(next);
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::ToggleTimerSound => {
             rt.state.config.timer_sound_enabled = !rt.state.config.timer_sound_enabled;
@@ -4010,6 +4021,23 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.shelf_scroll_anim = 0.0;
             let _ = rt.worker.tx.send(SystemCommand::ClearShelf);
         }
+    }
+}
+
+#[cfg(feature = "store")]
+fn open_store_listing() {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let url = windows::core::w!("ms-windows-store://pdp/?productid=9MWZGCNFKLJJ");
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            windows::core::w!("open"),
+            url,
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
     }
 }
 

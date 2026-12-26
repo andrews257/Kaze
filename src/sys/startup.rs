@@ -1,25 +1,74 @@
+#[cfg(not(feature = "store"))]
 use std::path::Path;
+#[cfg(not(feature = "store"))]
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+#[cfg(not(feature = "store"))]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
+#[cfg(not(feature = "store"))]
 use windows::core::{w, PCWSTR};
 
+#[cfg(not(feature = "store"))]
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+#[cfg(not(feature = "store"))]
 const VALUE_NAME: PCWSTR = w!("Kaze");
+#[cfg(not(feature = "store"))]
 const LEGACY_VALUE_NAME: PCWSTR = w!("Athena");
 
+#[cfg(not(feature = "store"))]
 pub fn format_startup_command(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
+#[cfg(not(feature = "store"))]
 fn encode_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Registers or removes Kaze at Windows sign-in.
+/// - Standard build: uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// - Microsoft Store (MSIX) build: uses WinRT `StartupTask` declared in `AppxManifest.xml`.
+#[cfg(feature = "store")]
+pub fn sync_startup_registration(enabled: bool) -> bool {
+    use windows::core::HSTRING;
+    use windows::ApplicationModel::{StartupTask, StartupTaskState};
+
+    let task_id = HSTRING::from("KazeStartupTask");
+    let Ok(op) = StartupTask::GetAsync(&task_id) else {
+        return false;
+    };
+    let Ok(task) = op.get() else {
+        return false;
+    };
+
+    if enabled {
+        let Ok(state) = task.State() else {
+            return false;
+        };
+        match state {
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => true,
+            StartupTaskState::Disabled => task
+                .RequestEnableAsync()
+                .ok()
+                .and_then(|req| req.get().ok())
+                .is_some_and(|next| {
+                    matches!(
+                        next,
+                        StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+                    )
+                }),
+            _ => false,
+        }
+    } else {
+        task.Disable().is_ok()
+    }
+}
+
 /// Registers or removes Kaze in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 /// so Windows launches the current executable automatically on sign-in.
+#[cfg(not(feature = "store"))]
 pub fn sync_startup_registration(enabled: bool) -> bool {
     if enabled {
         let Ok(exe) = std::env::current_exe() else {
@@ -71,6 +120,7 @@ pub fn sync_startup_registration(enabled: bool) -> bool {
     }
 }
 
+#[cfg(not(feature = "store"))]
 unsafe fn read_reg_sz_utf16(hkey: HKEY, name: PCWSTR) -> Option<Vec<u16>> {
     let mut byte_len: u32 = 0;
     let mut reg_type = REG_VALUE_TYPE::default();
@@ -103,7 +153,7 @@ unsafe fn read_reg_sz_utf16(hkey: HKEY, name: PCWSTR) -> Option<Vec<u16>> {
     Some(buf)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "store")))]
 mod tests {
     use super::{encode_utf16_nul, format_startup_command};
     use std::path::Path;
