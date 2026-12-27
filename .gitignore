@@ -38,6 +38,6 @@ clips/2026-12-25 09-13-51.mp4
 clips/2026-12-25 09-12-58.mp4
 clips/2026-12-25 09-04-37.mp4
 
-# Local Microsoft Store outputs
-/dist/Kaze-Store-*.msix
-/dist/store-screenshots-v2/
+# Local build outputs and Store assets
+/dist/
+docs/screenshots/Screenshot *.png
