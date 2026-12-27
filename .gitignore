@@ -41,3 +41,7 @@ clips/2026-12-25 09-04-37.mp4
 # Local build outputs and Store assets
 /dist/
 docs/screenshots/Screenshot *.png
+
+# Local Remotion video studio & assets (kept locally, not pushed to GitHub)
+/video/
+src/demo_render.rs
