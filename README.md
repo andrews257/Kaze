@@ -12,11 +12,11 @@ Collapsed, it is a tiny clock, battery, now-playing, focus-countdown, or live-ag
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4)
 ![Built with](https://img.shields.io/badge/built%20with-Rust-orange)
 ![No Electron](https://img.shields.io/badge/no-Electron%20%2F%20WebView-brightgreen)
-[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Available-00A4EF?logo=microsoft)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
+[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Available-0078D4?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMSAyMSI%2BPHBhdGggZmlsbD0iI2YyNTAyMiIgZD0iTTEgMWg5djlIMXoiLz48cGF0aCBmaWxsPSIjN2ZiYTAwIiBkPSJNMTEgMWg5djloLTl6Ii8%2BPHBhdGggZmlsbD0iIzAwYTRlZiIgZD0iTTEgMTFoOXY5SDF6Ii8%2BPHBhdGggZmlsbD0iI2ZmYjkwMCIgZD0iTTExIDExaDl2OWgtOXoiLz48L3N2Zz4%3D)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
 
 <br>
 
-[![Download from GitHub](https://img.shields.io/badge/Download%20from-GitHub%20(Recommended)-5CE0A8?style=for-the-badge&logo=github&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest) &nbsp; [![Get it from Microsoft](https://img.shields.io/badge/Get%20it%20from-Microsoft%20Store-0078D4?style=for-the-badge&logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
+[![Download from GitHub](https://img.shields.io/badge/Download%20from-GitHub%20(Recommended)-5CE0A8?style=for-the-badge&logo=github&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest) &nbsp; [![Get it from Microsoft](https://img.shields.io/badge/Get%20it%20from-Microsoft%20Store-2B2B2B?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMSAyMSI%2BPHBhdGggZmlsbD0iI2YyNTAyMiIgZD0iTTEgMWg5djlIMXoiLz48cGF0aCBmaWxsPSIjN2ZiYTAwIiBkPSJNMTEgMWg5djloLTl6Ii8%2BPHBhdGggZmlsbD0iIzAwYTRlZiIgZD0iTTEgMTFoOXY5SDF6Ii8%2BPHBhdGggZmlsbD0iI2ZmYjkwMCIgZD0iTTExIDExaDl2OWgtOXoiLz48L3N2Zz4%3D)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
 
 <sub><b>GitHub</b> is recommended for faster updates and in-app update prompts &nbsp;·&nbsp; <b>Microsoft Store</b> is available for automatic background updates with no SmartScreen prompt &nbsp;·&nbsp; <a href="https://github.com/andrews257/Kaze/releases/latest">Release notes</a></sub>
 
@@ -132,7 +132,7 @@ Recommended for **faster updates** (releases go live immediately with in-app upd
 
 ### Microsoft Store
 
-[![Get it from Microsoft](https://img.shields.io/badge/Get%20it%20from-Microsoft%20Store-0078D4?style=for-the-badge&logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
+<a href="https://apps.microsoft.com/detail/9MWZGCNFKLJJ"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="180" alt="Get it from Microsoft"></a>
 
 Install [Kaze for Desktop from the Microsoft Store](https://apps.microsoft.com/detail/9MWZGCNFKLJJ) if you prefer a verified install with no SmartScreen prompt and automatic background updates. Updates arrive slightly later than GitHub due to Store certification, and checking for updates in **Settings → Updates** opens the Store page directly.
 
