@@ -45,3 +45,4 @@ docs/screenshots/Screenshot *.png
 # Local Remotion video studio & assets (kept locally, not pushed to GitHub)
 /video/
 src/demo_render.rs
+ROADMAP.md
