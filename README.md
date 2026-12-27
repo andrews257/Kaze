@@ -12,13 +12,13 @@ Collapsed, it is a tiny clock, battery, now-playing, focus-countdown, or live-ag
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4)
 ![Built with](https://img.shields.io/badge/built%20with-Rust-orange)
 ![No Electron](https://img.shields.io/badge/no-Electron%20%2F%20WebView-brightgreen)
-![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Coming%20Soon-00A4EF?logo=microsoft)
+[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Available-00A4EF?logo=microsoft)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
 
 <br>
 
-[![Download Kaze](https://img.shields.io/badge/Download%20for%20Windows-latest-5CE0A8?style=for-the-badge&logo=windows&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest)
+[![Download from GitHub](https://img.shields.io/badge/Download%20from-GitHub%20(Recommended)-5CE0A8?style=for-the-badge&logo=github&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest) &nbsp; [![Get it from Microsoft](https://img.shields.io/badge/Get%20it%20from-Microsoft%20Store-0078D4?style=for-the-badge&logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
 
-<sub>Coming to the <b>Microsoft Store</b> in a few days! &nbsp;·&nbsp; <a href="https://github.com/andrews257/Kaze/releases/latest">Release notes</a></sub>
+<sub><b>GitHub</b> is recommended for faster updates and in-app update prompts &nbsp;·&nbsp; <b>Microsoft Store</b> is available for automatic background updates with no SmartScreen prompt &nbsp;·&nbsp; <a href="https://github.com/andrews257/Kaze/releases/latest">Release notes</a></sub>
 
 <p>
   <img src="docs/blobs/antigravity.svg" alt="Antigravity blob" width="32" title="Antigravity">
@@ -122,11 +122,19 @@ Collapsed, it is a tiny clock, battery, now-playing, focus-countdown, or live-ag
 
 ## Install
 
-> **Coming to the Microsoft Store in a few days!** Once live, you'll be able to install and receive automatic updates directly through the Microsoft Store.
+### Direct installer — GitHub Releases *(recommended)*
+
+Recommended for **faster updates** (releases go live immediately with in-app update notifications).
 
 1. Download the Windows installer from the [latest release](https://github.com/andrews257/Kaze/releases/latest).
 2. Run it. Kaze installs to `%LOCALAPPDATA%\Programs\Kaze` and does not need administrator rights.
 3. Optionally tick the options to create a desktop shortcut and to launch Kaze when Windows starts.
+
+### Microsoft Store
+
+[![Get it from Microsoft](https://img.shields.io/badge/Get%20it%20from-Microsoft%20Store-0078D4?style=for-the-badge&logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9MWZGCNFKLJJ)
+
+Install [Kaze for Desktop from the Microsoft Store](https://apps.microsoft.com/detail/9MWZGCNFKLJJ) if you prefer a verified install with no SmartScreen prompt and automatic background updates. Updates arrive slightly later than GitHub due to Store certification, and checking for updates in **Settings → Updates** opens the Store page directly.
 
 > **SmartScreen warning:** Unsigned Kaze executables may trigger Windows SmartScreen or Defender on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
 >
@@ -453,7 +461,7 @@ The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`
 ## Known limitations
 
 - Windows only, and x64 only.
-- Executables are **unsigned**, so expect a SmartScreen warning until the Microsoft Store listing or SignPath signing ships. The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
+- Direct GitHub executables are **unsigned**, so expect a SmartScreen warning until SignPath signing ships. (The [Microsoft Store](https://apps.microsoft.com/detail/9MWZGCNFKLJJ) install avoids this.) The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
 - Agent telemetry (tokens, context %, plan progress, rate limits, approvals) depends on what each coding agent emits via hooks or local session files; fields not reported by an agent are cleanly omitted rather than shown as placeholders.
 - Focusing an agent window requires a visible top-level window for that agent (e.g., Codex Desktop or Codex inside a ChatGPT window). Headless CLI-only processes without a visible window cannot be brought to the front.
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
