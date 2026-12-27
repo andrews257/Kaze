@@ -2888,6 +2888,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.selected_agent_activity = rt.state.live_activities.get(idx).map(|a| a.id.clone());
             rt.state.agent_timeline = false;
             rt.state.agent_timeline_page = 0;
+            rt.state.trigger_agent_details_enter();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2899,17 +2900,28 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::ToggleAgentTimeline => {
             rt.state.agent_timeline = !rt.state.agent_timeline;
             rt.state.agent_timeline_page = 0;
+            rt.state.agent_timeline_page_slide.set(0.0);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
         HitAction::AgentSessionPage(step) => {
-            let last = rt.state.live_activities.iter().filter(|a| matches!(a.state, crate::state::LiveItemState::Working | crate::state::LiveItemState::Waiting | crate::state::LiveItemState::Error)).count().saturating_sub(1) / 2;
-            rt.state.agent_session_page = rt.state.agent_session_page.saturating_add_signed(step as isize).min(last);
+            let prev = rt.state.agent_session_page;
+            let last = rt.state.sorted_working_station_indices().len().saturating_sub(1) / 2;
+            let next = rt.state.agent_session_page.saturating_add_signed(step as isize).min(last);
+            rt.state.agent_session_page = next;
+            if next != prev {
+                rt.state.agent_page_slide.set(if step > 0 { 1.0 } else { -1.0 });
+            }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
         HitAction::AgentTimelinePage(step) => {
-            rt.state.agent_timeline_page = rt.state.agent_timeline_page.saturating_add_signed(step as isize);
+            let prev = rt.state.agent_timeline_page;
+            let next = rt.state.agent_timeline_page.saturating_add_signed(step as isize);
+            rt.state.agent_timeline_page = next;
+            if next != prev {
+                rt.state.agent_timeline_page_slide.set(if step > 0 { 1.0 } else { -1.0 });
+            }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2956,6 +2968,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::ClearRecentLiveEvents => {
             rt.state.recent_live_events.clear();
+            rt.state.live_recent_alpha.clear();
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -2976,7 +2989,10 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::SelectIntegrationAgent(agent) => {
-            rt.state.selected_integration_agent = agent;
+            if rt.state.selected_integration_agent != agent {
+                rt.state.selected_integration_agent = agent;
+                rt.state.trigger_integration_switch();
+            }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }

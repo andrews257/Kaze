@@ -84,7 +84,6 @@ pub struct DiscoveredAgentHint {
     pub state: LiveItemState,
     pub title: String,
     pub detail: String,
-    pub surface: String,
     pub tokens: u64,
     pub target_hwnd: Option<isize>,
     pub hook_id: String,
@@ -95,7 +94,6 @@ pub struct DiscoveredAgentHint {
 pub struct AgentDiscoverySnapshot {
     pub hints: Vec<DiscoveredAgentHint>,
     pub usage: Vec<AgentUsageSnapshot>,
-    pub sessions: Vec<AgentSessionRecord>,
     pub verified_sources: HashSet<String>,
     pub completed_sessions: HashMap<String, u64>,
     pub native_sessions: HashSet<String>,
@@ -897,7 +895,6 @@ pub fn discover_agent_snapshot() -> AgentDiscoverySnapshot {
                     state,
                     title: src.label().to_string(),
                     detail,
-                    surface,
                     tokens: scan.tokens_5h,
                     target_hwnd: hwnd,
                     hook_id: scan.latest_active_id,
@@ -920,7 +917,6 @@ pub fn discover_agent_snapshot() -> AgentDiscoverySnapshot {
     AgentDiscoverySnapshot {
         hints,
         usage,
-        sessions,
         verified_sources,
         completed_sessions,
         native_sessions,

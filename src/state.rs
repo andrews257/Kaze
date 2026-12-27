@@ -898,6 +898,56 @@ impl LiveActivity {
             && self.actions.iter().any(|action| action.id == "allow")
             && self.actions.iter().any(|action| action.id == "deny")
     }
+
+    pub fn is_working_station_item(&self) -> bool {
+        matches!(
+            self.state,
+            LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error
+        )
+    }
+
+    /// Lower values surface first in Working Station (approvals always take Page 1).
+    pub fn station_priority(&self) -> u8 {
+        if self.is_pending_agent_approval() {
+            0
+        } else if matches!(self.state, LiveItemState::Waiting | LiveItemState::Error) {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub fn has_token_telemetry(&self) -> bool {
+        self.telemetry.input_tokens.is_some()
+            || self.telemetry.output_tokens.is_some()
+            || self.telemetry.cached_tokens.is_some()
+    }
+
+    pub fn has_context_telemetry(&self) -> bool {
+        self.telemetry.context_percent.is_some_and(|p| p.is_finite())
+            || self.progress.is_some_and(|p| p.is_finite())
+    }
+
+    /// Exact logical DIP height of this card in Today -> Live Working Station.
+    pub fn working_card_height(&self, has_limits: bool) -> f32 {
+        if self.is_pending_agent_approval() {
+            return 102.0;
+        }
+        let has_telemetry = self.has_token_telemetry() || self.has_context_telemetry();
+        // Top pad (10) + Header band (38) + Footer action row (21) + bottom pad (9)
+        let mut h = 78.0;
+        if has_telemetry {
+            // Hairline gap (5) + divider/gap (6) + telemetry strip (36)
+            h += 47.0;
+        }
+        if has_limits {
+            // Gap before rate-limit meters (7) + paired meter row (24)
+            h += 31.0;
+        }
+        // Gap before footer actions (6)
+        h += 6.0;
+        h
+    }
 }
 
 /// Optional values reported by the agent. Missing values remain unknown.
@@ -1404,6 +1454,24 @@ pub struct AppState {
     pub selected_agent_activity: Option<String>,
     pub agent_timeline: bool,
     pub agent_timeline_page: usize,
+    pub agent_details_pill: StretchyPill,
+    // Curved iOS-quality springs for Today -> Live, Details, Timeline & Settings -> Integrations.
+    pub today_live_subview_spring: Spring,
+    pub agent_details_spring: Spring,
+    pub agent_timeline_spring: Spring,
+    pub agent_page_slide: Spring,
+    pub agent_timeline_page_slide: Spring,
+    pub agent_limit_tip_spring: Spring,
+    pub agent_limit_tip_cache: Option<(u8, RectF, Vec<String>)>,
+    pub agent_limit_tip_active: bool,
+    pub integration_detail_spring: Spring,
+    pub integration_blob_spring: Spring,
+    pub agent_gauge_anim: HashMap<u64, f32>,
+    pub agent_gauge_targets: HashMap<u64, f32>,
+    pub live_card_y_spring: HashMap<String, Spring>,
+    pub live_card_y_targets: HashMap<String, f32>,
+    pub live_card_enter_spring: HashMap<String, Spring>,
+    pub live_recent_alpha: HashMap<String, f32>,
     pub agent_session_page: usize,
     pub agent_history: HashMap<String, Vec<AgentHistoryEntry>>,
     pub selected_integration_agent: LiveSource,
@@ -1770,6 +1838,23 @@ impl AppState {
             selected_agent_activity: None,
             agent_timeline: false,
             agent_timeline_page: 0,
+            agent_details_pill: StretchyPill::new(0.0, 1.0),
+            today_live_subview_spring: Spring::new(0.0),
+            agent_details_spring: Spring::new(0.0),
+            agent_timeline_spring: Spring::new(0.0),
+            agent_page_slide: Spring::new(0.0),
+            agent_timeline_page_slide: Spring::new(0.0),
+            agent_limit_tip_spring: Spring::new(0.0),
+            agent_limit_tip_cache: None,
+            agent_limit_tip_active: false,
+            integration_detail_spring: Spring::new(1.0),
+            integration_blob_spring: Spring::new(1.0),
+            agent_gauge_anim: HashMap::new(),
+            agent_gauge_targets: HashMap::new(),
+            live_card_y_spring: HashMap::new(),
+            live_card_y_targets: HashMap::new(),
+            live_card_enter_spring: HashMap::new(),
+            live_recent_alpha: HashMap::new(),
             agent_session_page: 0,
             agent_history: HashMap::new(),
             selected_integration_agent: LiveSource::Claude,
@@ -2608,8 +2693,11 @@ impl AppState {
     }
 
     pub fn upsert_live_activity(&mut self, mut activity: LiveActivity) {
-        if activity.is_pending_agent_approval() && !self.live_activities.iter().any(|existing| existing.id == activity.id) {
-            // A new pending request must be discoverable even if Live was on a later page or details view.
+        let was_pending = self.live_activities.iter().any(|existing| {
+            existing.id == activity.id && existing.is_pending_agent_approval()
+        });
+        if activity.is_pending_agent_approval() && !was_pending {
+            // A new or newly-requested pending approval must be discoverable even if Live was on a later page or details view.
             self.agent_session_page = 0;
             self.selected_agent_activity = None;
             self.compact_activity_id = Some(activity.id.clone());
@@ -2762,6 +2850,9 @@ impl AppState {
                 }
             }
             self.live_card_alpha.remove(id);
+            self.live_card_y_spring.remove(id);
+            self.live_card_y_targets.remove(id);
+            self.live_card_enter_spring.remove(id);
             if self.compact_activity_id.as_deref() == Some(id) {
                 self.compact_activity_id = None;
             }
@@ -3664,6 +3755,76 @@ impl AppState {
         }
     }
 
+    /// Indices of active sessions ordered for Today -> Live Working Station.
+    /// Pending approvals always lead so they appear on Page 1.
+    pub fn sorted_working_station_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = self
+            .live_activities
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.is_working_station_item())
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by_key(|&idx| self.live_activities[idx].station_priority());
+        indices
+    }
+
+    pub fn activity_has_limits(&self, activity: &LiveActivity) -> bool {
+        let usage = self
+            .live
+            .agents
+            .usage
+            .iter()
+            .find(|u| crate::sys::ipc::parse_source(Some(&u.source)) == activity.source);
+        let primary = usage
+            .and_then(|u| u.primary_limit.as_ref())
+            .map(|p| p.used_percent)
+            .or(activity.telemetry.limit_percent)
+            .is_some_and(|p| p.is_finite());
+        let secondary = usage
+            .and_then(|u| u.secondary_limit.as_ref())
+            .map(|p| p.used_percent)
+            .or(activity.telemetry.secondary_limit_percent)
+            .is_some_and(|p| p.is_finite());
+        primary || secondary
+    }
+
+    pub fn agent_details_height(&self, activity: &LiveActivity) -> f32 {
+        if self.agent_timeline {
+            return 436.0;
+        }
+        let has_context = activity.has_context_telemetry();
+        let has_metrics_row = activity.has_token_telemetry() || self.activity_has_limits(activity);
+        let has_project = activity
+            .telemetry
+            .project
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_session = activity
+            .telemetry
+            .session
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_model = activity
+            .telemetry
+            .model
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_identity = has_project || has_session || has_model;
+
+        // Shell chrome (70) + Details header & gap (42) = 112.
+        let row1_h = if has_context { 104.0 } else { 96.0 };
+        let mut h: f32 = 112.0 + row1_h;
+        if has_metrics_row {
+            h += 12.0 + 114.0;
+        }
+        if has_identity {
+            let row3_h = if has_project || has_session { 86.0 } else { 58.0 };
+            h += 12.0 + row3_h;
+        }
+        h.clamp(332.0, metrics::SETTINGS_SIZE.1)
+    }
+
     pub fn panel_size(&self) -> (f32, f32) {
         if self.release_notice_active {
             (560.0, 324.0)
@@ -3680,21 +3841,35 @@ impl AppState {
         } else if self.active_tab == TabId::Today {
             if self.today_activity_view {
                 let (base_w, _) = TabId::Today.expanded_size();
-                let active_shown = self.live_activities.len().min(4);
-                let has_more = self.live_activities.len() > 2;
-                let has_recent = !self.recent_live_events.is_empty();
-                let mut h = 400.0; // room for the station and session telemetry
-                if active_shown >= 2 {
-                    h += 130.0;
+                if let Some(id) = self.selected_agent_activity.as_ref() {
+                    if let Some(activity) = self.live_activities.iter().find(|a| &a.id == id) {
+                        return (base_w, self.agent_details_height(activity));
+                    }
+                    return (base_w, 332.0);
                 }
-                if has_more {
-                    h += 20.0;
-                }
-                if has_recent {
+                let active = self.sorted_working_station_indices();
+                let per_page = 2usize;
+                let total_pages = active.len().saturating_sub(1) / per_page + 1;
+                let page = self.agent_session_page.min(total_pages - 1);
+                let shown: Vec<usize> = active.into_iter().skip(page * per_page).take(per_page).collect();
+                // Shell chrome (48 nav + 22 margins) + Live header (38) + Working Station header (22) = 130.
+                let mut body_h = if shown.is_empty() {
+                    124.0
+                } else {
+                    let cards_h: f32 = shown
+                        .iter()
+                        .map(|&idx| {
+                            let a = &self.live_activities[idx];
+                            a.working_card_height(self.activity_has_limits(a))
+                        })
+                        .sum();
+                    cards_h + shown.len().saturating_sub(1) as f32 * 6.0 + 8.0
+                };
+                if !self.recent_live_events.is_empty() {
                     let rc = self.recent_live_events.len().min(3);
-                    h += 24.0 + rc as f32 * 22.0;
+                    body_h += 18.0 + rc as f32 * 23.0 + rc.saturating_sub(1) as f32 * 4.0;
                 }
-                (base_w, h.clamp(400.0, metrics::SETTINGS_SIZE.1))
+                (base_w, (130.0 + body_h).clamp(400.0, metrics::SETTINGS_SIZE.1))
             } else {
                 match self.today_view {
                     TodaySubView::Main => TabId::Today.expanded_size(),
@@ -3766,6 +3941,32 @@ impl AppState {
         self.feedback_input_active = false;
         self.update_confirm_open = false;
         self.dirty = true;
+    }
+
+    /// Reads a smoothly eased percentage/value gauge (`0..=100` or arbitrary) keyed by `key`.
+    /// Registers `target` so the spring tick loop advances it smoothly and stops once settled.
+    pub fn smooth_agent_gauge(&mut self, key: u64, target: f32) -> f32 {
+        let tgt = if target.is_finite() { target } else { 0.0 };
+        self.agent_gauge_targets.insert(key, tgt);
+        *self.agent_gauge_anim.entry(key).or_insert(tgt)
+    }
+
+    pub fn smooth_agent_gauge_from_zero(&mut self, key: u64, target: f32) -> f32 {
+        let tgt = if target.is_finite() { target } else { 0.0 };
+        self.agent_gauge_targets.insert(key, tgt);
+        *self.agent_gauge_anim.entry(key).or_insert(0.0)
+    }
+
+    pub fn trigger_integration_switch(&mut self) {
+        self.integration_detail_spring.set(0.0);
+        self.integration_blob_spring.set(0.0);
+    }
+
+    pub fn trigger_agent_details_enter(&mut self) {
+        self.agent_details_spring.set(0.0);
+        self.agent_timeline_spring.set(0.0);
+        self.agent_gauge_anim.clear();
+        self.agent_gauge_targets.clear();
     }
 
     pub fn hover_t(&self, action: HitAction) -> f32 {
@@ -4056,6 +4257,39 @@ impl AppState {
             && self
                 .clip_filter_pill
                 .is_moving(clip_target, clip_target + 1.0, SETTINGS_SELECTION_EPSILON);
+        let details_visible = self.expanded
+            && !self.settings_open
+            && self.active_tab == TabId::Today
+            && self.today_activity_view
+            && self.selected_agent_activity.is_some();
+        let details_target = if self.agent_timeline { 1.0 } else { 0.0 };
+        let details_moving = details_visible
+            && (self.agent_details_pill.is_moving(
+                details_target,
+                details_target + 1.0,
+                SETTINGS_SELECTION_EPSILON,
+            ) || self.agent_timeline_spring.is_moving(details_target, 0.004)
+                || self.agent_timeline_page_slide.is_moving(0.0, 0.005));
+        let agent_motion_moving = (self.expanded
+            && !self.settings_open
+            && self.active_tab == TabId::Today
+            && (self.today_live_subview_spring.is_moving(if self.today_activity_view { 1.0 } else { 0.0 }, 0.004)
+                || self.agent_details_spring.is_moving(if self.selected_agent_activity.is_some() { 1.0 } else { 0.0 }, 0.004)
+                || self.agent_page_slide.is_moving(0.0, 0.005)
+                || self.agent_limit_tip_spring.is_moving(if self.agent_limit_tip_active { 1.0 } else { 0.0 }, 0.005)
+                || self.live_card_enter_spring.values().any(|s| s.is_moving(1.0, 0.005))
+                || self.live_card_y_targets.iter().any(|(id, &tgt)| {
+                    self.live_card_y_spring.get(id).is_some_and(|s| s.is_moving(tgt, 0.25))
+                })
+                || self.live_recent_alpha.values().any(|&v| v < 0.995)
+                || self.agent_gauge_targets.iter().any(|(k, &t)| {
+                    self.agent_gauge_anim.get(k).is_some_and(|&v| (v - t).abs() > 0.15)
+                })))
+            || (self.expanded
+                && self.settings_open
+                && self.settings_section == SettingsSection::Integrations
+                && (self.integration_detail_spring.is_moving(1.0, 0.004)
+                    || self.integration_blob_spring.is_moving(1.0, 0.004)));
         let stats_visible =
             self.expanded && !self.settings_open && self.active_tab == TabId::Stats;
         let sort_target = if self.stats_sort == StatsSort::Cpu {
@@ -4063,11 +4297,13 @@ impl AppState {
         } else {
             1.0
         };
-        let stats_moving = stats_visible
+        let stats_moving = (stats_visible
             && (self.stats_sort_pill.is_moving(sort_target, sort_target + 1.0, SETTINGS_SELECTION_EPSILON)
                 || (self.cpu_anim - self.live.stats.cpu_pct).abs() > 0.15
                 || (self.gpu_anim - self.live.stats.gpu_pct.unwrap_or(0.0)).abs() > 0.15
-                || (self.ram_anim - self.live.stats.ram_pct).abs() > 0.15);
+                || (self.ram_anim - self.live.stats.ram_pct).abs() > 0.15))
+            || details_moving
+            || agent_motion_moving;
 
         let target_acc = self.target_accent_rgb();
         let accent_moving = (self.accent_rgb[0] - target_acc.r as f32).abs() > 0.5
@@ -5258,6 +5494,83 @@ impl AppState {
             );
         } else {
             self.clip_filter_pill.set(clip_target, clip_target + 1.0);
+        }
+        let details_target = if self.agent_timeline { 1.0 } else { 0.0 };
+        let today_live_target = if self.today_activity_view { 1.0 } else { 0.0 };
+        let details_open_target = if self.selected_agent_activity.is_some() { 1.0 } else { 0.0 };
+        if self.expanded && !self.settings_open && self.active_tab == TabId::Today {
+            any_moved |= self.today_live_subview_spring.step(today_live_target, dt, 260.0, 28.0, 0.004);
+            any_moved |= self.agent_details_spring.step(details_open_target, dt, 270.0, 28.0, 0.004);
+            any_moved |= self.agent_page_slide.step(0.0, dt, 260.0, 27.0, 0.005);
+            let tip_target = if self.agent_limit_tip_active { 1.0 } else { 0.0 };
+            any_moved |= self.agent_limit_tip_spring.step(tip_target, dt, 320.0, 24.0, 0.005);
+            if !self.agent_limit_tip_active && self.agent_limit_tip_spring.value <= 0.01 {
+                self.agent_limit_tip_cache = None;
+            }
+            for s in self.live_card_enter_spring.values_mut() {
+                any_moved |= s.step(1.0, dt, 250.0, 25.0, 0.005);
+            }
+            for (id, &tgt) in self.live_card_y_targets.iter() {
+                let s = self.live_card_y_spring.entry(id.clone()).or_insert_with(|| Spring::new(tgt));
+                any_moved |= s.step(tgt, dt, 260.0, 27.0, 0.25);
+            }
+            let k_recent = 1.0 - (-9.5 * dt).exp();
+            for v in self.live_recent_alpha.values_mut() {
+                if *v < 0.995 {
+                    *v += (1.0 - *v) * k_recent;
+                    if *v >= 0.995 { *v = 1.0; } else { any_moved = true; }
+                }
+            }
+            let k_gauge_agent = 1.0 - (-10.0 * dt).exp();
+            for (k, &tgt) in self.agent_gauge_targets.iter() {
+                let entry = self.agent_gauge_anim.entry(*k).or_insert(tgt);
+                let diff = tgt - *entry;
+                if diff.abs() <= 0.12 {
+                    *entry = tgt;
+                } else {
+                    *entry += diff * k_gauge_agent;
+                    any_moved = true;
+                }
+            }
+        } else {
+            self.today_live_subview_spring.set(today_live_target);
+            self.agent_details_spring.set(details_open_target);
+            self.agent_page_slide.set(0.0);
+            self.agent_limit_tip_spring.set(0.0);
+            self.agent_limit_tip_active = false;
+            self.agent_limit_tip_cache = None;
+            for (id, &tgt) in self.live_card_y_targets.iter() {
+                self.live_card_y_spring.entry(id.clone()).or_insert_with(|| Spring::new(tgt)).set(tgt);
+            }
+        }
+        if self.expanded
+            && self.settings_open
+            && self.settings_section == SettingsSection::Integrations
+        {
+            any_moved |= self.integration_detail_spring.step(1.0, dt, 280.0, 27.0, 0.004);
+            any_moved |= self.integration_blob_spring.step(1.0, dt, 340.0, 20.0, 0.004);
+        } else {
+            self.integration_detail_spring.set(1.0);
+            self.integration_blob_spring.set(1.0);
+        }
+        if self.expanded
+            && !self.settings_open
+            && self.active_tab == TabId::Today
+            && self.today_activity_view
+            && self.selected_agent_activity.is_some()
+        {
+            any_moved |= self.agent_details_pill.step(
+                details_target,
+                details_target + 1.0,
+                dt,
+                SETTINGS_SELECTION_EPSILON,
+            );
+            any_moved |= self.agent_timeline_spring.step(details_target, dt, 260.0, 28.0, 0.004);
+            any_moved |= self.agent_timeline_page_slide.step(0.0, dt, 260.0, 27.0, 0.005);
+        } else {
+            self.agent_details_pill.set(details_target, details_target + 1.0);
+            self.agent_timeline_spring.set(details_target);
+            self.agent_timeline_page_slide.set(0.0);
         }
         if self.expanded && !self.settings_open && self.active_tab == TabId::Stats {
             any_moved |= self
@@ -6860,7 +7173,7 @@ mod tests {
             hints: vec![DiscoveredAgentHint {
                 id: "codex-passive".into(), source: LiveSource::Codex,
                 state: LiveItemState::Working, title: "Codex".into(),
-                detail: "Old passive hint".into(), surface: "CLI".into(), tokens: 0,
+                detail: "Old passive hint".into(), tokens: 0,
                 target_hwnd: None, hook_id: finished.clone(), observed_ms: completed_ms,
             }],
             ..Default::default()
@@ -6934,6 +7247,79 @@ mod tests {
         assert!(st.pending_agent_approval().is_none());
         assert!(st.should_hide());
         assert!(st.recent_live_events.iter().any(|e| e.detail.as_deref().is_some_and(|detail| detail.starts_with("Allowed"))));
+    }
+
+    #[test]
+    fn approval_from_later_agent_jumps_to_page_one_and_sorts_first() {
+        use super::{LiveAction, LiveItemState, LiveSource};
+        let mut st = AppState::new(AppConfig::default());
+        st.active_tab = super::TabId::Today;
+        st.today_activity_view = true;
+        st.upsert_live_activity(make_activity("hook:codex:1", LiveSource::Codex, LiveItemState::Working, "Codex"));
+        st.upsert_live_activity(make_activity("hook:claude:2", LiveSource::Claude, LiveItemState::Working, "Claude"));
+        st.upsert_live_activity(make_activity("hook:gemini:3", LiveSource::Gemini, LiveItemState::Working, "Gemini"));
+        st.agent_session_page = 1;
+
+        // Existing agent #3 transitions into a pending approval -> auto-jumps to Page 1 at slot 0.
+        let mut approval = make_activity("hook:gemini:3", LiveSource::Gemini, LiveItemState::Waiting, "Gemini");
+        approval.actions = vec![
+            LiveAction { id: "allow".into(), label: "Allow".into(), is_primary: true, is_destructive: false },
+            LiveAction { id: "deny".into(), label: "Deny".into(), is_primary: false, is_destructive: true },
+        ];
+        st.upsert_live_activity(approval);
+        assert_eq!(st.agent_session_page, 0);
+        let ordered = st.sorted_working_station_indices();
+        assert_eq!(st.live_activities[ordered[0]].id, "hook:gemini:3");
+
+        // Two full-telemetry cards + 3 recent events fit within the Live panel height cap.
+        for id in ["hook:codex:1", "hook:claude:2"] {
+            if let Some(a) = st.live_activities.iter_mut().find(|a| a.id == id) {
+                a.telemetry.input_tokens = Some(1_000_000);
+                a.telemetry.output_tokens = Some(20_000);
+                a.telemetry.cached_tokens = Some(800_000);
+                a.telemetry.context_percent = Some(25.0);
+                a.telemetry.limit_percent = Some(20.0);
+                a.telemetry.secondary_limit_percent = Some(3.0);
+            }
+        }
+        assert_eq!(st.live_activities[ordered[1]].working_card_height(true), 162.0);
+        assert!(130.0 + 162.0 + 6.0 + 162.0 + 8.0 + 18.0 + 23.0 * 3.0 + 8.0 <= super::metrics::SETTINGS_SIZE.1);
+        assert!(st.panel_size().1 <= super::metrics::SETTINGS_SIZE.1);
+    }
+
+    #[test]
+    fn details_panel_height_adapts_to_available_agent_telemetry() {
+        use super::LiveItemState;
+        use super::LiveSource;
+        let mut st = AppState::new(AppConfig::default());
+        st.active_tab = super::TabId::Today;
+        st.today_activity_view = true;
+
+        // Minimal agent (task only) uses compact height.
+        let minimal = make_activity("hook:antigravity:1", LiveSource::Antigravity, LiveItemState::Working, "Antigravity");
+        st.upsert_live_activity(minimal);
+        st.selected_agent_activity = Some("hook:antigravity:1".into());
+        let min_h = st.panel_size().1;
+        assert_eq!(min_h, 332.0);
+
+        // Full-telemetry agent expands cleanly to fit all 3 dashboard tiers.
+        if let Some(a) = st.live_activities.iter_mut().find(|a| a.id == "hook:antigravity:1") {
+            a.telemetry.project = Some(r"D:\My creations\Athena".into());
+            a.telemetry.session = Some("sess-0195".into());
+            a.telemetry.model = Some("gpt-6.2-sol".into());
+            a.telemetry.input_tokens = Some(1_000_000);
+            a.telemetry.output_tokens = Some(20_000);
+            a.telemetry.cached_tokens = Some(800_000);
+            a.telemetry.context_percent = Some(25.0);
+            a.telemetry.limit_percent = Some(20.0);
+        }
+        let full_h = st.panel_size().1;
+        assert_eq!(full_h, 440.0);
+        assert!(full_h > min_h);
+
+        // Timeline view keeps a consistent height for 7 rows + footer.
+        st.agent_timeline = true;
+        assert_eq!(st.panel_size().1, 436.0);
     }
 
     #[test]

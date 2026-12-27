@@ -1336,6 +1336,40 @@ impl GlassRenderer {
         }
     }
 
+    /// Runs `draw` with a balanced scale around `(cx, cy)` plus translation `(dx, dy)`.
+    /// Always restores the previous render-target transform, including on error paths.
+    pub fn with_transform<T>(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+        draw: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if (scale - 1.0).abs() < 0.0005 && dx.abs() < 0.05 && dy.abs() < 0.05 {
+            return draw();
+        }
+        let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+        unsafe {
+            self.rt.GetTransform(&mut prev);
+            let tx = cx * (1.0 - scale) + dx;
+            let ty = cy * (1.0 - scale) + dy;
+            let next = windows::Foundation::Numerics::Matrix3x2 {
+                M11: scale * prev.M11,
+                M12: scale * prev.M12,
+                M21: scale * prev.M21,
+                M22: scale * prev.M22,
+                M31: tx * prev.M11 + ty * prev.M21 + prev.M31,
+                M32: tx * prev.M12 + ty * prev.M22 + prev.M32,
+            };
+            self.rt.SetTransform(&next);
+        }
+        let res = draw();
+        self.restore_transform(prev);
+        res
+    }
+
     fn draw_shell_glass_sheen(
         &self,
         state: &AppState,

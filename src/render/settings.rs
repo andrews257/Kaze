@@ -499,246 +499,290 @@ impl SettingsView<'_> {
             let action = HitAction::SelectIntegrationAgent(agent);
             let is_sel = agent == selected;
             let hovered = state.hover_t(action);
+            let pressed = state.press_t(action);
+            let chip_scale = 1.0 - pressed * 0.048 + if !is_sel { hovered * 0.018 } else { 0.0 };
             let bg = if is_sel {
-                t.accent_soft_top
-            } else if hovered > 0.01 {
-                lerp_color(t.surface_sunken, t.card_hover_top, hovered)
+                lerp_color(t.accent_soft_top, t.card_hover_top, hovered * 0.16)
             } else {
-                t.surface_sunken
+                lerp_color(t.surface_sunken, t.card_hover_top, hovered)
             };
             let rim = if is_sel {
                 t.accent_stroke
             } else {
-                t.surface_sunken_rim
+                lerp_color(t.surface_sunken_rim, t.card_rim_top, hovered)
             };
-            r.draw_rounded_card(chip, 10.0, bg, Some(rim))?;
+            let cx = chip.x + chip.w * 0.5;
+            let cy = chip.y + chip.h * 0.5;
+            r.with_transform(cx, cy, chip_scale, 0.0, 0.0, || -> Result<()> {
+                r.draw_rounded_card(chip, 10.0, bg, Some(rim))?;
 
-            let connected = state.is_integration_connected(agent);
-            let bx = chip.x + chip.w * 0.5;
-            let by = chip.y + 20.0;
-            // Static crisp mascot on grid chips (only the selected hero blob animates)
-            // to keep Settings -> Integrations buttery smooth and low-CPU.
-            icons::draw_agent_blob(
-                r,
-                bx,
-                by,
-                7.8,
-                agent,
-                if connected {
-                    crate::state::LiveItemState::Done
-                } else {
-                    crate::state::LiveItemState::Info
-                },
-                0.0,
-                t.accent,
-            )?;
-            r.draw_text(
-                agent.label(),
-                &r.font_micro,
-                RectF::new(chip.x + 4.0, chip.y + 32.0, chip.w - 8.0, 14.0),
-                if is_sel { t.text_primary } else { t.text_secondary },
-                TextAlign::Center,
-            )?;
-            if connected && state.last_agent_hook.contains_key(&agent) {
-                self.disc(chip.x + chip.w - 9.0, chip.y + 9.0, 3.0, rgba(68, 219, 138, 0.96), None)?;
-            }
+                let connected = state.is_integration_connected(agent);
+                let bx = chip.x + chip.w * 0.5;
+                let by = chip.y + 20.0;
+                let blob_scale = 1.0 + hovered * 0.14 + if is_sel { 0.08 } else { 0.0 };
+                r.with_transform(bx, by, blob_scale, 0.0, -hovered * 1.2, || -> Result<()> {
+                    icons::draw_agent_blob(
+                        r,
+                        bx,
+                        by,
+                        7.8,
+                        agent,
+                        if connected {
+                            crate::state::LiveItemState::Done
+                        } else {
+                            crate::state::LiveItemState::Info
+                        },
+                        if is_sel { state.live_anim_phase * 0.65 } else { 0.0 },
+                        t.accent,
+                    )
+                })?;
+                r.draw_text(
+                    agent.label(),
+                    &r.font_micro,
+                    RectF::new(chip.x + 4.0, chip.y + 32.0, chip.w - 8.0, 14.0),
+                    if is_sel {
+                        t.text_primary
+                    } else {
+                        lerp_color(t.text_secondary, t.text_primary, hovered * 0.7)
+                    },
+                    TextAlign::Center,
+                )?;
+                if connected && state.last_agent_hook.contains_key(&agent) {
+                    self.disc(chip.x + chip.w - 9.0, chip.y + 9.0, 3.0, rgba(68, 219, 138, 0.96), None)?;
+                }
+                Ok(())
+            })?;
             state.hit_regions.push(HitRegion { rect: chip, action });
         }
 
-        // 2. Selected agent setup card
+        // 2. Selected agent setup card (spring fade + lift on switch)
         let detail_y = page.y + grid_h + GAP;
         let detail_h = (page.h - grid_h - GAP).max(190.0);
         let detail_card = RectF::new(page.x, detail_y, page.w, detail_h);
         self.panel(detail_card)?;
 
+        let detail_t = state.integration_detail_spring.value.clamp(0.0, 1.0);
+        let blob_t = state.integration_blob_spring.value;
+        let detail_dy = (1.0 - detail_t) * 8.0;
+        let blob_pop = (0.80 + 0.20 * blob_t).clamp(0.75, 1.12);
+
         let connected = state.is_integration_connected(selected);
         let mode = integrations::integration_mode(selected);
         let accent = selected.mascot_color(t.accent);
 
-        // Mascot + glow + title + status badge
-        let mx = x + 22.0;
-        let my = detail_y + 36.0;
-        let mut glow_in = accent;
-        glow_in.a = 0.24;
-        let mut glow_out = glow_in;
-        glow_out.a = 0.0;
-        r.draw_radial_glow(mx, my, 34.0, 26.0, glow_in, glow_out)?;
-        icons::draw_agent_blob(
-            r,
-            mx,
-            my,
-            13.0,
-            selected,
-            if connected {
-                crate::state::LiveItemState::Done
-            } else {
-                crate::state::LiveItemState::Working
-            },
-            state.live_anim_phase,
-            t.accent,
-        )?;
+        r.fade(detail_card, detail_t, || -> Result<()> {
+            r.with_transform(
+                detail_card.x + detail_card.w * 0.5,
+                detail_card.y + detail_card.h * 0.5,
+                0.985 + 0.015 * detail_t,
+                0.0,
+                detail_dy,
+                || -> Result<()> {
+                    // Mascot + glow + title + status badge
+                    let mx = x + 22.0;
+                    let my = detail_y + 36.0;
+                    let mut glow_in = accent;
+                    glow_in.a = 0.24;
+                    let mut glow_out = glow_in;
+                    glow_out.a = 0.0;
+                    r.draw_radial_glow(mx, my, 34.0 * blob_pop, 26.0 * blob_pop, glow_in, glow_out)?;
+                    r.with_transform(mx, my, blob_pop, 0.0, 0.0, || -> Result<()> {
+                        icons::draw_agent_blob(
+                            r,
+                            mx,
+                            my,
+                            13.0,
+                            selected,
+                            if connected {
+                                crate::state::LiveItemState::Done
+                            } else {
+                                crate::state::LiveItemState::Working
+                            },
+                            state.live_anim_phase,
+                            t.accent,
+                        )
+                    })?;
 
-        r.draw_text(
-            selected.label(),
-            &r.font_title,
-            RectF::new(x + 50.0, detail_y + 14.0, w - 160.0, 22.0),
-            t.text_primary,
-            TextAlign::LeftCenter,
-        )?;
-        let stale_exe = connected && integrations::has_stale_hook_exe(selected);
-        let persisted_verified = state.live.agents.verified_sources.contains(
-            &crate::sys::agents::source_key(selected).to_string(),
-        );
-        let verified = connected && !stale_exe && (state.last_agent_hook.contains_key(&selected) || persisted_verified);
-        let badge_text = if stale_exe {
-            "Repair"
-        } else if verified {
-            "Verified"
-        } else if connected {
-            "Finish setup"
-        } else if mode == integrations::IntegrationMode::AutoHook {
-            "1-click setup"
-        } else if selected == crate::state::LiveSource::Terminal {
-            "PowerShell"
-        } else {
-            "Copy prompt"
-        };
-        let badge_col = if stale_exe {
-            rgba(245, 92, 92, 0.96)
-        } else if verified {
-            rgba(68, 219, 138, 0.96)
-        } else if connected {
-            rgba(255, 184, 56, 0.96)
-        } else {
-            t.text_muted
-        };
-        let badge_rect = RectF::new(x + w - 96.0, detail_y + 16.0, 96.0, 20.0);
-        r.draw_rounded_card(badge_rect, 10.0, t.surface_sunken, Some(t.surface_sunken_rim))?;
-        r.draw_text(badge_text, &r.font_micro, badge_rect, badge_col, TextAlign::Center)?;
+                    r.draw_text(
+                        selected.label(),
+                        &r.font_title,
+                        RectF::new(x + 50.0, detail_y + 14.0, w - 160.0, 22.0),
+                        t.text_primary,
+                        TextAlign::LeftCenter,
+                    )?;
+                    let stale_exe = connected && integrations::has_stale_hook_exe(selected);
+                    let persisted_verified = state.live.agents.verified_sources.contains(
+                        &crate::sys::agents::source_key(selected).to_string(),
+                    );
+                    let verified = connected && !stale_exe && (state.last_agent_hook.contains_key(&selected) || persisted_verified);
+                    let badge_text = if stale_exe {
+                        "Repair"
+                    } else if verified {
+                        "Verified"
+                    } else if connected {
+                        "Finish setup"
+                    } else if mode == integrations::IntegrationMode::AutoHook {
+                        "1-click setup"
+                    } else if selected == crate::state::LiveSource::Terminal {
+                        "PowerShell"
+                    } else {
+                        "Copy prompt"
+                    };
+                    let badge_col = if stale_exe {
+                        rgba(245, 92, 92, 0.96)
+                    } else if verified {
+                        rgba(68, 219, 138, 0.96)
+                    } else if connected {
+                        rgba(255, 184, 56, 0.96)
+                    } else {
+                        t.text_muted
+                    };
+                    let badge_rect = RectF::new(x + w - 96.0, detail_y + 16.0, 96.0, 20.0);
+                    r.draw_rounded_card(badge_rect, 10.0, t.surface_sunken, Some(t.surface_sunken_rim))?;
+                    if verified {
+                        let pulse = 0.55 + 0.45 * (state.live_anim_phase * 1.4).sin();
+                        self.disc(badge_rect.x + 12.0, badge_rect.y + 10.0, 2.7, rgba(68, 219, 138, pulse), None)?;
+                        r.draw_text(badge_text, &r.font_micro, RectF::new(badge_rect.x + 8.0, badge_rect.y, badge_rect.w - 8.0, badge_rect.h), badge_col, TextAlign::Center)?;
+                    } else {
+                        r.draw_text(badge_text, &r.font_micro, badge_rect, badge_col, TextAlign::Center)?;
+                    }
 
-        let status_help = if verified {
-            if let Some(inst) = state.last_agent_hook.get(&selected) {
-                format!("Receiving live hook events (last {}s ago).", inst.elapsed().as_secs())
-            } else {
-                "Verified from previous live hook events.".to_string()
-            }
-        } else {
-            integrations::next_step_hint(selected, connected, verified, stale_exe).to_string()
-        };
-        r.draw_text(
-            &status_help,
-            &r.font_small,
-            RectF::new(x + 50.0, detail_y + 36.0, w - 54.0, 22.0),
-            t.text_secondary,
-            TextAlign::LeftCenter,
-        )?;
+                    let status_help = if verified {
+                        if let Some(inst) = state.last_agent_hook.get(&selected) {
+                            format!("Receiving live hook events (last {}s ago).", inst.elapsed().as_secs())
+                        } else {
+                            "Verified from previous live hook events.".to_string()
+                        }
+                    } else {
+                        integrations::next_step_hint(selected, connected, verified, stale_exe).to_string()
+                    };
+                    r.draw_text(
+                        &status_help,
+                        &r.font_small,
+                        RectF::new(x + 50.0, detail_y + 36.0, w - 54.0, 22.0),
+                        t.text_secondary,
+                        TextAlign::LeftCenter,
+                    )?;
 
-        // Capability pills showing exactly what this integration provides
-        let mut px = x + 50.0;
-        let py = detail_y + 60.0;
-        for cap in integrations::agent_capabilities(selected) {
-            let pw = (cap.len() as f32 * 5.7 + 16.0).max(46.0);
-            if px + pw > x + w {
-                break;
-            }
-            let pr = RectF::new(px, py, pw, 18.0);
-            r.draw_rounded_card(pr, 9.0, t.surface_sunken, Some(t.surface_sunken_rim))?;
-            r.draw_text(cap, &r.font_micro, pr, t.text_muted, TextAlign::Center)?;
-            px += pw + 6.0;
-        }
+                    // Capability pills showing exactly what this integration provides
+                    let mut px = x + 50.0;
+                    let py = detail_y + 60.0;
+                    for cap in integrations::agent_capabilities(selected) {
+                        let pw = (cap.len() as f32 * 5.7 + 16.0).max(46.0);
+                        if px + pw > x + w {
+                            break;
+                        }
+                        let pr = RectF::new(px, py, pw, 18.0);
+                        r.draw_rounded_card(pr, 9.0, t.surface_sunken, Some(t.surface_sunken_rim))?;
+                        r.draw_text(cap, &r.font_micro, pr, t.text_muted, TextAlign::Center)?;
+                        px += pw + 6.0;
+                    }
 
-        // Action buttons row
-        let btn_y = detail_y + 88.0;
-        let btn_h = 32.0;
-        let mut bx = x;
+                    // Action buttons row (with tactile hover + press spring squish)
+                    let btn_y = detail_y + 88.0;
+                    let btn_h = 32.0;
+                    let mut bx = x;
 
-        if mode == integrations::IntegrationMode::AutoHook {
-            let (label, action, is_primary) = if stale_exe {
-                ("Repair", HitAction::ConnectIntegration(selected), true)
-            } else if connected {
-                ("Disconnect", HitAction::DisconnectIntegration(selected), false)
-            } else {
-                ("Connect", HitAction::ConnectIntegration(selected), true)
-            };
-            let btn_w = 104.0;
-            let btn = RectF::new(bx, btn_y, btn_w, btn_h);
-            let hovered = state.hover_t(action);
-            let (bg, rim, fg) = if is_primary {
-                (
-                    lerp_color(t.accent, t.card_hover_top, hovered * 0.2),
-                    t.accent_stroke,
-                    t.accent_text_on,
-                )
-            } else {
-                (
-                    lerp_color(rgba(245, 92, 92, 0.18), rgba(245, 92, 92, 0.45), hovered),
-                    rgba(245, 92, 92, 0.48),
-                    t.text_primary,
-                )
-            };
-            r.draw_rounded_card(btn, 9.0, bg, Some(rim))?;
-            r.draw_text(label, &r.font_small, btn, fg, TextAlign::Center)?;
-            state.hit_regions.push(HitRegion { rect: btn, action });
-            bx += btn_w + 8.0;
-        }
+                    if mode == integrations::IntegrationMode::AutoHook {
+                        let (label, action, is_primary) = if stale_exe {
+                            ("Repair", HitAction::ConnectIntegration(selected), true)
+                        } else if connected {
+                            ("Disconnect", HitAction::DisconnectIntegration(selected), false)
+                        } else {
+                            ("Connect", HitAction::ConnectIntegration(selected), true)
+                        };
+                        let btn_w = 104.0;
+                        let btn = RectF::new(bx, btn_y, btn_w, btn_h);
+                        let hovered = state.hover_t(action);
+                        let pressed = state.press_t(action);
+                        let (bg, rim, fg) = if is_primary {
+                            (
+                                lerp_color(t.accent, t.card_hover_top, hovered * 0.22),
+                                t.accent_stroke,
+                                t.accent_text_on,
+                            )
+                        } else {
+                            (
+                                lerp_color(rgba(245, 92, 92, 0.18), rgba(245, 92, 92, 0.45), hovered),
+                                rgba(245, 92, 92, 0.48),
+                                t.text_primary,
+                            )
+                        };
+                        r.with_transform(btn.x + btn.w * 0.5, btn.y + btn.h * 0.5, 1.0 - pressed * 0.05, 0.0, 0.0, || -> Result<()> {
+                            r.draw_rounded_card(btn, 9.0, bg, Some(rim))?;
+                            r.draw_text(label, &r.font_small, btn, fg, TextAlign::Center)
+                        })?;
+                        state.hit_regions.push(HitRegion { rect: btn, action });
+                        bx += btn_w + 8.0;
+                    }
 
-        let copy_action = HitAction::CopyIntegrationSnippet(selected);
-        let copy_label = if selected == crate::state::LiveSource::Terminal {
-            "Copy snippet"
-        } else {
-            "Copy setup prompt"
-        };
-        let copy_w = if selected == crate::state::LiveSource::Terminal { 118.0 } else { 132.0 };
-        let copy_btn = RectF::new(bx, btn_y, copy_w, btn_h);
-        let copy_h = state.hover_t(copy_action);
-        r.draw_rounded_card(
-            copy_btn,
-            9.0,
-            lerp_color(t.surface_sunken, t.card_hover_top, copy_h),
-            Some(t.card_rim_top),
-        )?;
-        r.draw_text(copy_label, &r.font_small, copy_btn, t.text_primary, TextAlign::Center)?;
-        state.hit_regions.push(HitRegion {
-            rect: copy_btn,
-            action: copy_action,
-        });
-        bx += copy_w + 8.0;
+                    let copy_action = HitAction::CopyIntegrationSnippet(selected);
+                    let copy_label = if selected == crate::state::LiveSource::Terminal {
+                        "Copy snippet"
+                    } else {
+                        "Copy setup prompt"
+                    };
+                    let copy_w = if selected == crate::state::LiveSource::Terminal { 118.0 } else { 132.0 };
+                    let copy_btn = RectF::new(bx, btn_y, copy_w, btn_h);
+                    let copy_h = state.hover_t(copy_action);
+                    let copy_p = state.press_t(copy_action);
+                    r.with_transform(copy_btn.x + copy_btn.w * 0.5, copy_btn.y + copy_btn.h * 0.5, 1.0 - copy_p * 0.05, 0.0, 0.0, || -> Result<()> {
+                        r.draw_rounded_card(
+                            copy_btn,
+                            9.0,
+                            lerp_color(t.surface_sunken, t.card_hover_top, copy_h),
+                            Some(lerp_color(t.surface_sunken_rim, t.card_rim_top, copy_h.max(0.5))),
+                        )?;
+                        r.draw_text(copy_label, &r.font_small, copy_btn, t.text_primary, TextAlign::Center)
+                    })?;
+                    state.hit_regions.push(HitRegion {
+                        rect: copy_btn,
+                        action: copy_action,
+                    });
+                    bx += copy_w + 8.0;
 
-        let review_codex =
-            connected && selected == crate::state::LiveSource::Codex && integrations::codex_cli_available();
-        let test_action = if review_codex { HitAction::OpenCodexHookReview } else { HitAction::TestIntegrationPing(selected) };
-        let test_w = if review_codex { 116.0 } else { 96.0 };
-        let test_btn = RectF::new(bx, btn_y, test_w, btn_h);
-        let test_h = state.hover_t(test_action);
-        r.draw_rounded_card(
-            test_btn,
-            9.0,
-            lerp_color(t.surface_sunken, t.card_hover_top, test_h),
-            Some(t.card_rim_top),
-        )?;
-        r.draw_text(if review_codex { "Open Codex CLI" } else { "Preview" }, &r.font_small, test_btn, t.text_primary, TextAlign::Center)?;
-        state.hit_regions.push(HitRegion {
-            rect: test_btn,
-            action: test_action,
-        });
+                    let review_codex =
+                        connected && selected == crate::state::LiveSource::Codex && integrations::codex_cli_available();
+                    let test_action = if review_codex { HitAction::OpenCodexHookReview } else { HitAction::TestIntegrationPing(selected) };
+                    let test_w = if review_codex { 116.0 } else { 96.0 };
+                    let test_btn = RectF::new(bx, btn_y, test_w, btn_h);
+                    let test_h = state.hover_t(test_action);
+                    let test_p = state.press_t(test_action);
+                    r.with_transform(test_btn.x + test_btn.w * 0.5, test_btn.y + test_btn.h * 0.5, 1.0 - test_p * 0.05, 0.0, 0.0, || -> Result<()> {
+                        r.draw_rounded_card(
+                            test_btn,
+                            9.0,
+                            lerp_color(t.surface_sunken, t.card_hover_top, test_h),
+                            Some(lerp_color(t.surface_sunken_rim, t.card_rim_top, test_h.max(0.5))),
+                        )?;
+                        r.draw_text(if review_codex { "Open Codex CLI" } else { "Preview" }, &r.font_small, test_btn, t.text_primary, TextAlign::Center)
+                    })?;
+                    state.hit_regions.push(HitRegion {
+                        rect: test_btn,
+                        action: test_action,
+                    });
 
-        // Accurate step-by-step setup box (raw snippet only for Terminal)
-        let snip_y = btn_y + btn_h + 12.0;
-        let snip_h = (detail_y + detail_h - snip_y - 14.0).max(52.0);
-        let snip_box = RectF::new(x, snip_y, w, snip_h);
-        r.draw_sunken_field(snip_box, 10.0, t)?;
-        let snippet = if selected == crate::state::LiveSource::Terminal {
-            integrations::snippet_for(selected)
-        } else {
-            integrations::agent_setup_steps(selected).to_string()
-        };
-        r.draw_text(
-            &snippet,
-            if review_codex { &r.font_micro } else { &r.font_mono },
-            RectF::new(snip_box.x + 12.0, snip_box.y + 8.0, snip_box.w - 24.0, snip_box.h - 16.0),
-            t.text_secondary,
-            TextAlign::LeftTop,
-        )?;
+                    // Accurate step-by-step setup box (raw snippet only for Terminal)
+                    let snip_y = btn_y + btn_h + 12.0;
+                    let snip_h = (detail_y + detail_h - snip_y - 14.0).max(52.0);
+                    let snip_box = RectF::new(x, snip_y, w, snip_h);
+                    r.draw_sunken_field(snip_box, 10.0, t)?;
+                    let snippet = if selected == crate::state::LiveSource::Terminal {
+                        integrations::snippet_for(selected)
+                    } else {
+                        integrations::agent_setup_steps(selected).to_string()
+                    };
+                    r.draw_text(
+                        &snippet,
+                        if review_codex { &r.font_micro } else { &r.font_mono },
+                        RectF::new(snip_box.x + 12.0, snip_box.y + 8.0, snip_box.w - 24.0, snip_box.h - 16.0),
+                        t.text_secondary,
+                        TextAlign::LeftTop,
+                    )?;
+                    Ok(())
+                },
+            )
+        })?;
         Ok(())
     }
 
