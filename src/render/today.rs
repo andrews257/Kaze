@@ -10,7 +10,7 @@ fn gauge_key(ns: u64, id: &str, slot: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ns.hash(&mut h);
-    id.hash(&mut h);
+    crate::sys::agents::hook_session_id(id).hash(&mut h);
     slot.hash(&mut h);
     h.finish()
 }
@@ -139,11 +139,8 @@ fn resolve_activity_limits(
 }
 
 fn draw_agent_details(renderer: &GlassRenderer, state: &mut AppState, tokens: &ThemeTokens, content: RectF) -> Result<()> {
-    let act_idx_opt = state
-        .live_activities
-        .iter()
-        .position(|a| Some(&a.id) == state.selected_agent_activity.as_ref());
-    let activity_opt = act_idx_opt.map(|i| state.live_activities[i].clone());
+    let act_idx_opt = state.selected_agent_index();
+    let activity_opt = act_idx_opt.map(|i| state.session_activity(i));
 
     // Header bar (30 DIP)
     let header_h = 30.0;
@@ -293,8 +290,9 @@ fn draw_agent_details(renderer: &GlassRenderer, state: &mut AppState, tokens: &T
             tokens.text_primary,
             TextAlign::LeftCenter,
         )?;
-        let status_label = friendly_state_label(a.state);
-        let badge_w = (renderer.measure_text_width(status_label, &renderer.font_micro) + 14.0).max(52.0);
+        let pending = state.pending_approval_count(Some(a.session_id()));
+        let status_label = if pending > 1 { format!("{pending} approvals") } else { friendly_state_label(a.state).to_string() };
+        let badge_w = (renderer.measure_text_width(&status_label, &renderer.font_micro) + 14.0).max(52.0);
         if name_x + name_w + 10.0 + badge_w <= header_right {
             let badge = RectF::new(name_x + name_w + 10.0, content.y + 6.0, badge_w, 18.0);
             let mut badge_bg = semantic;
@@ -303,7 +301,7 @@ fn draw_agent_details(renderer: &GlassRenderer, state: &mut AppState, tokens: &T
             badge_rim.a = 0.36;
             renderer.draw_rounded_card(badge, 6.0, badge_bg, Some(badge_rim))?;
             renderer.draw_text(
-                status_label,
+                &status_label,
                 &renderer.font_micro,
                 badge,
                 lerp_color(semantic, tokens.text_primary, 0.28),
@@ -1026,7 +1024,7 @@ fn draw_working_agent_card(
     slot: usize,
     now: Instant,
 ) -> Result<()> {
-    let pending_approval = act.is_pending_agent_approval();
+    let pending_approval = act.is_unresolved_agent_approval();
     let accent = act.source.mascot_color(tokens.accent);
     let semantic = match act.state {
         LiveItemState::Waiting => rgba(255, 184, 56, 0.96),
@@ -1157,11 +1155,13 @@ fn draw_working_agent_card(
 
     let mut after_name_x = tx + name_w;
     if pending_approval {
-        let badge_w = 58.0;
+        let pending = state.pending_approval_count(Some(act.session_id()));
+        let label = if pending > 1 { format!("{pending} approvals") } else { "Approval".to_string() };
+        let badge_w = (renderer.measure_text_width(&label, &renderer.font_micro) + 14.0).max(58.0);
         if after_name_x + 8.0 + badge_w <= title_right {
             let badge = RectF::new(after_name_x + 8.0, title_y + 1.5, badge_w, 15.0);
             renderer.draw_rounded_card(badge, 5.0, rgba(255, 184, 56, 0.16), Some(rgba(255, 184, 56, 0.42)))?;
-            renderer.draw_text("Approval", &renderer.font_micro, badge, rgba(255, 198, 92, 0.98), TextAlign::Center)?;
+            renderer.draw_text(&label, &renderer.font_micro, badge, rgba(255, 198, 92, 0.98), TextAlign::Center)?;
             after_name_x = badge.x + badge.w;
         }
     }
@@ -1650,7 +1650,8 @@ fn draw_today_live_activity_view(
         (0, 0, 0) => "Live  ·  No agents connected".to_string(),
         (0, 0, c) => format!("Live  ·  All quiet  ·  {c} connected"),
         (a, 0, c) => format!("Live  ·  {a} working  ·  {c} connected"),
-        (a, w, c) => format!("Live  ·  {a} working  ·  {w} waiting  ·  {c} connected"),
+        (a, w, c) if a <= w => format!("Live  ·  {w} waiting  ·  {c} connected"),
+        (a, w, c) => format!("Live  ·  {} working  ·  {w} waiting  ·  {c} connected", a - w),
     };
     renderer.draw_text(
         &summary,
@@ -2065,11 +2066,11 @@ fn draw_today_live_activity_view(
         let prev_approval = active_indices
             .iter()
             .take(page * per_page)
-            .any(|&i| state.live_activities[i].is_pending_agent_approval());
+            .any(|&i| state.live_activities[i].is_unresolved_agent_approval());
         let next_approval = active_indices
             .iter()
             .skip((page + 1) * per_page)
-            .any(|&i| state.live_activities[i].is_pending_agent_approval());
+            .any(|&i| state.live_activities[i].is_unresolved_agent_approval());
         let next_rect = RectF::new(main_x + main_w - 50.0, y - 1.0, 50.0, 18.0);
         let page_rect = RectF::new(next_rect.x - 38.0, y - 1.0, 34.0, 18.0);
         let prev_rect = RectF::new(page_rect.x - 54.0, y - 1.0, 50.0, 18.0);
@@ -2172,42 +2173,24 @@ fn draw_today_live_activity_view(
             .unwrap_or_default()
             .as_secs();
         for (slot, act_idx) in shown_active.into_iter().enumerate() {
-            let act = state.live_activities[act_idx].clone();
+            let act = state.session_activity(act_idx);
+            let session_id = act.session_id().to_string();
             let enter = state
                 .live_card_enter_spring
-                .entry(act.id.clone())
+                .entry(session_id.clone())
                 .or_insert(crate::state::Spring::new(0.0))
                 .value;
             let alpha = enter.clamp(0.0, 1.0);
             let scale = (0.97 + 0.03 * enter).clamp(0.95, 1.02);
             let dy = (1.0 - alpha) * 12.0;
 
-            let telemetry = &act.telemetry;
-            let usage = state
-                .live
-                .agents
-                .usage
-                .iter()
-                .find(|u| crate::sys::ipc::parse_source(Some(&u.source)) == act.source);
-            let mut limits: Vec<LimitDisplay> = Vec::new();
-            for (snapshot, reported, fallback) in [
-                (usage.and_then(|u| u.primary_limit.as_ref()), telemetry.limit_percent, "5h"),
-                (usage.and_then(|u| u.secondary_limit.as_ref()), telemetry.secondary_limit_percent, "7d"),
-            ] {
-                if let Some(pct) = snapshot.map(|p| p.used_percent).or(reported).filter(|p| p.is_finite()) {
-                    let label = snapshot.map_or(fallback, |p| p.label.as_str()).to_string();
-                    let reset = snapshot
-                        .and_then(|p| p.resets_at_unix)
-                        .map(|at| crate::sys::agents::format_reset_countdown(at, now_unix));
-                    limits.push(LimitDisplay { label, reset, pct });
-                }
-            }
+            let limits = resolve_activity_limits(state, &act, now_unix);
             let card_h = act.working_card_height(!limits.is_empty());
             let target_rel_y = y - area.y;
-            state.live_card_y_targets.insert(act.id.clone(), target_rel_y);
+            state.live_card_y_targets.insert(session_id.clone(), target_rel_y);
             let draw_rel_y = state
                 .live_card_y_spring
-                .entry(act.id.clone())
+                .entry(session_id)
                 .or_insert_with(|| crate::state::Spring::new(target_rel_y))
                 .value;
             let draw_y = if state.agent_page_slide.value.abs() > 0.02 {
@@ -3359,7 +3342,8 @@ fn draw_today_live_card(
             )?;
 
             // Pick highest-priority active activity (Waiting > Error > Working > Done > Info)
-            let featured = state.live_activities.iter().max_by_key(|a| match a.state {
+            let visible = state.visible_activity_indices();
+            let featured = visible.iter().map(|&i| &state.live_activities[i]).max_by_key(|a| match a.state {
                 LiveItemState::Waiting => 5,
                 LiveItemState::Error => 4,
                 LiveItemState::Working => 3,
@@ -3367,7 +3351,7 @@ fn draw_today_live_card(
                 LiveItemState::Info => 1,
             });
 
-            let active_count = state.live_activities.len();
+            let active_count = visible.len();
             let subtitle = if let Some(act) = featured {
                 if act.state == LiveItemState::Waiting {
                     format!("{} needs input", act.title)

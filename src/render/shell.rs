@@ -89,7 +89,7 @@ pub fn draw_compact_notch(
                 }
             }
             _ => {
-                if state.focus_running {
+                if state.focus_running || state.focus_has_started {
                     renderer.fade(row, focus_alpha, || draw_compact_focus_timer(renderer, state, tokens, row))?;
                 }
                 if state.live.media.active {
@@ -103,18 +103,14 @@ pub fn draw_compact_notch(
             let cx = unscaled_body.x + unscaled_body.w - metrics::COMPACT_PAGE_INDICATOR_WIDTH * 0.5;
             let cy = row.y + row.h * 0.5;
             let count = pages.len();
-            let spacing = if count <= 3 { 7.5 } else { 5.8 };
-            let start_y = cy - (count.saturating_sub(1) as f32) * spacing * 0.5;
-            for (i, &p) in pages.iter().enumerate() {
-                let y = start_y + i as f32 * spacing;
-                let active = if p == page { 1.0 } else { 0.0 };
+            let active_idx = pages.iter().position(|&p| p == page).unwrap_or(0);
+            let dots = compact_page_dots(count, active_idx);
+            let spacing = if count <= 3 { 7.4 } else { 5.8 };
+            let start_y = cy - (dots.len().saturating_sub(1) as f32) * spacing * 0.5;
+            for (slot, (_page_idx, radius, dot_alpha)) in dots.into_iter().enumerate() {
+                let y = start_y + slot as f32 * spacing;
                 let mut ink = tokens.text_primary;
-                ink.a *= 0.30 + active * 0.62;
-                let radius = if count <= 3 {
-                    1.55 + 0.35 * active
-                } else {
-                    1.25 + 0.35 * active
-                };
+                ink.a *= dot_alpha;
                 renderer.draw_rounded_card(
                     RectF::new(cx - radius, y - radius, radius * 2.0, radius * 2.0),
                     radius,
@@ -192,10 +188,14 @@ fn draw_compact_focus_timer(
     tokens: &ThemeTokens,
     row: RectF,
 ) -> Result<()> {
-    let (hint, accent) = match state.focus_phase {
-        FocusPhase::Break { .. } => ("Until focus resumes", focus::amber_color(1.0)),
-        FocusPhase::Focus { segment } if segment < state.focus_break_count => ("Until break", tokens.accent),
-        FocusPhase::Focus { .. } => ("Until end", tokens.accent),
+    let (hint, accent) = if !state.focus_running {
+        ("Paused", tokens.text_muted)
+    } else {
+        match state.focus_phase {
+            FocusPhase::Break { .. } => ("Until focus resumes", focus::amber_color(1.0)),
+            FocusPhase::Focus { segment } if segment < state.focus_break_count => ("Until break", tokens.accent),
+            FocusPhase::Focus { .. } => ("Until end", tokens.accent),
+        }
     };
     let secs = state.focus_display_remaining_secs().ceil() as u32;
     let countdown = focus::countdown_text(secs);
@@ -226,7 +226,10 @@ fn draw_compact_focus_timer(
     let fill_width = bar.w * state.focus_phase_progress();
     if fill_width > 0.0 {
         let fill = RectF::new(bar.x, bar.y, fill_width, bar.h);
-        let ink = lerp_color(tokens.text_primary, accent, 0.72);
+        let mut ink = lerp_color(tokens.text_primary, accent, 0.72);
+        if !state.focus_running {
+            ink.a *= 0.55;
+        }
         renderer.draw_rounded_card(fill, 1.25_f32.min(fill_width * 0.5), ink, None)?;
     }
     Ok(())
@@ -655,7 +658,15 @@ fn draw_compact_pending_approval(
     icons::draw_agent_blob(renderer, body.x + 24.0, cy, 10.0, activity.source, activity.state, state.live_anim_phase, tokens.accent)?;
     let text_x = body.x + 43.0;
     let text_w = (body.w - 198.0).max(80.0);
-    renderer.draw_text(&format!("{} · Approval required", activity.source.label()), &renderer.font_small,
+    let pending = state.pending_approval_count(None);
+    let title = if pending > 1 {
+        format!("{} · {pending} pending approvals", activity.source.label())
+    } else if activity.actions.is_empty() {
+        format!("{} · Sending decision", activity.source.label())
+    } else {
+        format!("{} · Approval required", activity.source.label())
+    };
+    renderer.draw_text(&title, &renderer.font_small,
         RectF::new(text_x, body.y + 5.0, text_w, 17.0), amber, TextAlign::LeftCenter)?;
     renderer.draw_text(activity.detail.as_deref().unwrap_or("Review the pending request"), &renderer.font_micro,
         RectF::new(text_x, body.y + 23.0, text_w, 17.0), tokens.text_primary, TextAlign::LeftCenter)?;
@@ -1496,78 +1507,171 @@ fn draw_release_notice(
     tokens: &ThemeTokens,
     body: RectF,
 ) -> Result<()> {
+    use crate::state::{LiveItemState, LiveSource};
+    use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+
     let alpha = crate::render::smooth(0.12, 0.90, state.expand_progress);
     if alpha <= 0.005 {
         return Ok(());
     }
     let t = tokens.with_alpha(alpha);
     let x = body.x + 22.0;
-    let y = body.y + 20.0;
+    let y = body.y + 18.0;
     let w = body.w - 44.0;
-    let badge = RectF::new(x, y, 30.0, 30.0);
-    renderer.draw_glass_card(
-        badge, 15.0, t.accent_soft_top, t.accent_soft_bottom,
-        t.accent_stroke, t.card_rim_bottom,
-    )?;
-    icons::draw_bolt(renderer, x + 15.0, y + 15.0, t.accent)?;
 
-    renderer.draw_text(
-        "What’s new in Kaze v0.3.3",
-        &renderer.font_title, RectF::new(x + 42.0, y - 1.0, w - 42.0, 24.0),
-        t.text_primary, TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text(
-        "Adjust brightness and volume from anywhere.",
-        &renderer.font_body, RectF::new(x + 42.0, y + 24.0, w - 42.0, 20.0),
-        t.text_secondary, TextAlign::LeftCenter,
-    )?;
+    // Header: mini mascot trio + bold v0.4.0 title
+    for (i, (src, item_st)) in [
+        (LiveSource::Antigravity, LiveItemState::Info),
+        (LiveSource::Claude, LiveItemState::Working),
+        (LiveSource::Codex, LiveItemState::Done),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bx = x + 12.0 + i as f32 * 20.0;
+        let by = y + 18.0;
+        let mut g_in = src.mascot_color(t.accent);
+        g_in.a *= 0.24;
+        let mut g_out = g_in;
+        g_out.a = 0.0;
+        renderer.draw_radial_glow(bx, by, 18.0, 14.0, g_in, g_out)?;
+        icons::draw_agent_blob(
+            renderer,
+            bx,
+            by,
+            8.2,
+            src,
+            item_st,
+            state.live_anim_phase + i as f32 * 0.9,
+            t.accent,
+        )?;
+    }
 
-    let keyboard_y = y + 60.0;
+    let title_x = x + 76.0;
     renderer.draw_text(
-        "Keyboard  ·  Ctrl + Alt",
-        &renderer.font_label, RectF::new(x, keyboard_y, w, 20.0),
-        t.text_primary, TextAlign::LeftCenter,
+        &format!("What’s new in Kaze v{}", crate::state::RELEASE_NOTICE_VERSION),
+        &renderer.font_title,
+        RectF::new(title_x, y + 1.0, w - 76.0, 22.0),
+        t.text_primary,
+        TextAlign::LeftCenter,
     )?;
-    renderer.draw_text_wrapped(
-        "↑ / ↓  Volume     ·     ← / →  Brightness",
-        &renderer.font_body, RectF::new(x, keyboard_y + 22.0, w, 22.0),
+    renderer.draw_text(
+        "Your coding agents now live right inside the notch.",
+        &renderer.font_small,
+        RectF::new(title_x, y + 22.0, w - 76.0, 18.0),
         t.text_secondary,
+        TextAlign::LeftCenter,
     )?;
 
-    let trackpad_y = y + 111.0;
+    // Single structured feature card with 3 hairline-separated rows
+    let card = RectF::new(x, y + 54.0, w, 198.0);
+    if t.oled_t < 0.99 {
+        renderer.draw_glass_card(card, 13.0, t.card_top, t.card_bottom, t.card_rim_top, t.card_rim_bottom)?;
+    }
+    if t.oled_t > 0.01 {
+        renderer.draw_rounded_card(
+            card,
+            13.0,
+            rgba(255, 255, 255, 0.036 * t.oled_t * alpha),
+            Some(rgba(255, 255, 255, 0.085 * t.oled_t * alpha)),
+        )?;
+    }
+
+    let rows: [(LiveSource, LiveItemState, &str, &str); 3] = [
+        (
+            LiveSource::Codex,
+            LiveItemState::Working,
+            "Working Station",
+            "Track active sessions, context, tokens, plan progress and rate limits in one clean dashboard.",
+        ),
+        (
+            LiveSource::Claude,
+            LiveItemState::Waiting,
+            "Approvals & Details",
+            "Approvals jump straight to Page 1. Open Details for project, session ID, limits and timeline.",
+        ),
+        (
+            LiveSource::Antigravity,
+            LiveItemState::Done,
+            "Agent Integrations",
+            "Connect supported coding agents in Settings › Integrations with live status and previews.",
+        ),
+    ];
+
+    let row_h = card.h / rows.len() as f32;
+    for (i, (src, item_st, heading, desc)) in rows.iter().enumerate() {
+        let ry = card.y + i as f32 * row_h;
+        if i > 0 {
+            unsafe {
+                let brush = renderer.solid_brush(rgba(255, 255, 255, 0.075 * alpha))?;
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F { x: card.x + 48.0, y: ry },
+                    D2D_POINT_2F { x: card.x + card.w - 14.0, y: ry },
+                    &brush,
+                    1.0,
+                    None,
+                );
+            }
+        }
+        let mx = card.x + 25.0;
+        let my = ry + row_h * 0.5;
+        icons::draw_agent_blob(
+            renderer,
+            mx,
+            my,
+            8.0,
+            *src,
+            *item_st,
+            state.live_anim_phase + i as f32 * 0.7,
+            t.accent,
+        )?;
+        let tx = card.x + 48.0;
+        let tw = card.w - 64.0;
+        renderer.draw_text(
+            heading,
+            &renderer.font_label,
+            RectF::new(tx, ry + 10.0, tw, 17.0),
+            t.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        renderer.draw_text_wrapped(
+            desc,
+            &renderer.font_small,
+            RectF::new(tx, ry + 28.0, tw, 34.0),
+            t.text_secondary,
+        )?;
+    }
+
+    // Quiet feedback note
     renderer.draw_text(
-        "Trackpad  ·  Hold Ctrl + Alt",
-        &renderer.font_label, RectF::new(x, trackpad_y, w, 20.0),
-        t.text_primary, TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text_wrapped(
-        "Swipe up or down with one finger at the left edge for brightness, or at the right edge for volume. Customize shortcuts in Settings › Behavior.",
-        &renderer.font_body, RectF::new(x, trackpad_y + 22.0, w, 38.0),
-        t.text_secondary,
+        "Even the smallest bug report or idea helps — share it anytime in Settings › Feedback.",
+        &renderer.font_micro,
+        RectF::new(x + 2.0, card.y + card.h + 10.0, w - 4.0, 16.0),
+        t.text_muted,
+        TextAlign::LeftCenter,
     )?;
 
-    let feedback_y = y + 175.0;
-    renderer.draw_text(
-        "Your feedback matters",
-        &renderer.font_label, RectF::new(x, feedback_y, w, 20.0),
-        t.text_primary, TextAlign::LeftCenter,
-    )?;
-    renderer.draw_text_wrapped(
-        "Even the smallest bug report or suggestion helps make Kaze better. Please share your feedback with me in Settings › Feedback.",
-        &renderer.font_body, RectF::new(x, feedback_y + 22.0, w, 42.0),
-        t.text_secondary,
-    )?;
-
+    // Action buttons with tactile press feedback
     let button_h = 34.0;
-    let button_y = body.y + body.h - 20.0 - button_h;
+    let button_y = body.y + body.h - 18.0 - button_h;
     let feedback = RectF::new(x + w - 128.0, button_y, 128.0, button_h);
-    let dismiss = RectF::new(feedback.x - 110.0, button_y, 100.0, button_h);
+    let dismiss = RectF::new(feedback.x - 108.0, button_y, 100.0, button_h);
     for (rect, action, label, primary) in [
         (dismiss, HitAction::DismissReleaseNotice, "Got it", false),
         (feedback, HitAction::ReleaseNoticeFeedback, "Send feedback", true),
     ] {
-        renderer.draw_interactive_card(state, rect, 8.0, primary, action, &t)?;
-        renderer.draw_text(label, &renderer.font_label, rect, t.text_primary, TextAlign::Center)?;
+        let press = state.press_t(action);
+        renderer.with_transform(
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            1.0 - press * 0.05,
+            0.0,
+            0.0,
+            || -> Result<()> {
+                renderer.draw_interactive_card(state, rect, 9.0, primary, action, &t)?;
+                renderer.draw_text(label, &renderer.font_label, rect, t.text_primary, TextAlign::Center)
+            },
+        )?;
         if alpha >= 0.6 {
             state.hit_regions.push(HitRegion { rect, action });
         }
@@ -1852,6 +1956,10 @@ fn draw_toast_overlay(
     let (message, is_error, sys_icon, event_source, event_state) = if let Some(toast) = state.active_toast() {
         (toast.message.clone(), toast.is_error, None, None, None)
     } else if let Some(ev) = state.active_live_event() {
+        // The corresponding Recent row already shows this notice and its actions.
+        if state.live_event_is_visible_in_recent(ev) {
+            return Ok(());
+        }
         let msg = match &ev.detail {
             Some(d) => format!("{}  ·  {}", ev.title, d),
             None => ev.title.clone(),
@@ -2253,4 +2361,77 @@ fn draw_navigation(
         }
     }
     Ok(())
+}
+
+/// Computes up to 5 iOS-style vertical page indicator dots `(page_idx, radius, alpha)`.
+/// When more than 5 pages exist, the window slides around `active_idx` and tapers/fades edge dots.
+fn compact_page_dots(count: usize, active_idx: usize) -> Vec<(usize, f32, f32)> {
+    const MAX_DOTS: usize = 5;
+    if count == 0 {
+        return Vec::new();
+    }
+    let active = active_idx.min(count - 1);
+    if count <= MAX_DOTS {
+        let base_r = if count <= 3 { 1.55 } else { 1.35 };
+        let active_r = if count <= 3 { 1.90 } else { 1.72 };
+        return (0..count)
+            .map(|i| {
+                if i == active {
+                    (i, active_r, 0.94)
+                } else {
+                    (i, base_r, 0.34)
+                }
+            })
+            .collect();
+    }
+    let start = active.saturating_sub(2).min(count - MAX_DOTS);
+    let end = start + MAX_DOTS;
+    let more_above = start > 0;
+    let more_below = end < count;
+    (start..end)
+        .map(|i| {
+            if i == active {
+                (i, 1.75, 0.94)
+            } else if (i == start && more_above) || (i == end - 1 && more_below) {
+                (i, 0.95, 0.20)
+            } else if (i == start + 1 && more_above) || (i == end - 2 && more_below) {
+                (i, 1.16, 0.28)
+            } else {
+                (i, 1.35, 0.36)
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_page_dots;
+
+    #[test]
+    fn compact_page_dots_caps_at_five_and_fades_overflow_edges() {
+        // <= 5 pages render all dots without edge fading.
+        let three = compact_page_dots(3, 1);
+        assert_eq!(three.len(), 3);
+        assert!(three[1].2 > three[0].2);
+        assert_eq!(three[0].2, three[2].2);
+
+        // 8 pages centered on page 4 show [2..7] with faded edge dots on both ends.
+        let mid = compact_page_dots(8, 4);
+        assert_eq!(mid.len(), 5);
+        assert_eq!(mid.iter().map(|d| d.0).collect::<Vec<_>>(), vec![2, 3, 4, 5, 6]);
+        assert!(mid[0].1 < mid[1].1 && mid[1].1 < mid[2].1);
+        assert!(mid[4].1 < mid[3].1 && mid[3].1 < mid[2].1);
+        assert!(mid[0].2 < mid[1].2 && mid[1].2 < mid[2].2);
+
+        // Start of list only fades bottom edge; end of list only fades top edge.
+        let head = compact_page_dots(8, 0);
+        assert_eq!(head[0].0, 0);
+        assert!(head[0].2 > 0.9);
+        assert!(head[4].2 < head[3].2);
+
+        let tail = compact_page_dots(8, 7);
+        assert_eq!(tail[4].0, 7);
+        assert!(tail[4].2 > 0.9);
+        assert!(tail[0].2 < tail[1].2);
+    }
 }

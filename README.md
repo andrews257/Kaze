@@ -1,36 +1,50 @@
 <div align="center">
 
-<img src="assets/kaze-icon.png" alt="Kaze icon" width="128">
+<img src="assets/kaze-icon.png" alt="Kaze icon" width="120">
 
 # Kaze
 
-**A native Windows notch and control hub that lives at the top edge of your screen.**
+**A native Windows notch and control hub with a little soul — right at the top edge of your screen.**
 
-Collapsed, it is a tiny clock, battery, now-playing or focus-countdown pill, with quick feedback for brightness and volume adjustments. Expanded, it is a native control center with synced lyrics, weather, live stats, clipboard history, an app launcher, a drag-and-drop shelf, and more.
+Collapsed, it's a tiny clock, battery, now-playing, focus-countdown, or live-agent pill. Expanded, it's a crisp dark-glass command center with **live coding-agent monitoring**, synced lyrics, weather, system stats, clipboard history, an app launcher, a drag-and-drop shelf, and a 3D wallpaper wheel.
+
+<p>
+  <img src="docs/blobs/antigravity.svg" alt="Antigravity blob" width="42" title="Antigravity">
+  <img src="docs/blobs/happy.svg" alt="Happy Claude blob" width="42" title="Claude">
+  <img src="docs/blobs/working.svg" alt="Working Codex blob" width="42" title="Codex">
+  <img src="docs/blobs/cursor.svg" alt="Cursor blob" width="42" title="Cursor">
+  <img src="docs/blobs/gemini.svg" alt="Gemini blob" width="42" title="Gemini">
+  <img src="docs/blobs/copilot.svg" alt="Copilot blob" width="42" title="Copilot">
+  <img src="docs/blobs/windsurf.svg" alt="Windsurf blob" width="42" title="Windsurf">
+  <img src="docs/blobs/terminal.svg" alt="Terminal blob" width="42" title="Terminal">
+  <img src="docs/blobs/sleeping.svg" alt="Sleeping Kaze blob" width="42" title="All quiet">
+</p>
 
 [![Release](https://img.shields.io/github/v/release/andrews257/Kaze?include_prereleases&label=release)](https://github.com/andrews257/Kaze/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4)
 ![Built with](https://img.shields.io/badge/built%20with-Rust-orange)
 ![No Electron](https://img.shields.io/badge/no-Electron%20%2F%20WebView-brightgreen)
+![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Coming%20Soon-00A4EF?logo=microsoft)
 
 <br>
 
-[![Download Kaze](https://img.shields.io/badge/Download%20for%20Windows-v0.3.3-5CE0A8?style=for-the-badge&logo=windows&logoColor=black)](https://github.com/andrews257/Kaze/releases/download/v0.3.3/Kaze-Setup-v0.3.3.exe)
+[![Download Kaze](https://img.shields.io/badge/Download%20for%20Windows-latest-5CE0A8?style=for-the-badge&logo=windows&logoColor=black)](https://github.com/andrews257/Kaze/releases/latest)
 
-[Release notes](https://github.com/andrews257/Kaze/releases/latest)
+<sub>Coming to the <b>Microsoft Store</b> in a few days! &nbsp;·&nbsp; <a href="https://github.com/andrews257/Kaze/releases/latest">Release notes</a></sub>
 
 </div>
 
-> **v0.3.3** brings keyboard and trackpad brightness/volume shortcuts, compact Focus Timer pages, smoother Lyrics transitions, and improved developer replies. Every bug report and suggestion is welcome, even the smallest one.
+> **v0.4.0 is here** — meet **Live Agent Monitoring**: a redesigned **Working Station** dashboard with animated mascot blobs, session-aware approval cards, adaptive telemetry & timeline **Details**, hoverable rate-limit reset tooltips, spring-driven transitions, and 1-click **Settings → Integrations**. Every bug report and suggestion is welcome, even the smallest one.
 
 <div align="center">
-<img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
+<img src="docs/screenshots/live-station.png" alt="Kaze Today Live Working Station in OLED Black mode" width="820">
 </div>
 
 ---
 
 ## Table of contents
 
+- [Meet the Live Station](#meet-the-live-station)
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
 - [Two looks](#two-looks)
@@ -47,11 +61,66 @@ Collapsed, it is a tiny clock, battery, now-playing or focus-countdown pill, wit
 
 ---
 
+## Meet the Live Station
+
+<table>
+  <tr>
+    <td width="64" align="center"><img src="docs/blobs/working.svg" alt="Codex working" width="46"></td>
+    <td>
+      <b>Working Station</b><br>
+      Active coding sessions live in one structured dashboard: agent identity, project folder, active tool &amp; command, borderless token throughput (<code>Input</code>, <code>Output</code>, <code>Cached</code>), context &amp; emerald-green plan progress bars, and paired <code>5h</code> / <code>7d</code> rate-limit meters. Up to 2 rich cards per page with smooth paging and spring-driven slot reordering.
+    </td>
+  </tr>
+  <tr>
+    <td width="64" align="center"><img src="docs/blobs/happy.svg" alt="Claude done" width="46"></td>
+    <td>
+      <b>Approvals &amp; Adaptive Details</b><br>
+      Pending approvals jump straight to Page 1 with independent <b>Allow</b> / <b>Deny</b> actions and session-grouped counters (e.g., <code>3 approvals</code>). Open <b>Details</b> for an adaptive dashboard — circular context/plan ring, token cache-hit ratio, prominent <b>Project</b> &amp; <b>Session ID</b>, and a vertical <b>Timeline</b> feed.
+    </td>
+  </tr>
+  <tr>
+    <td width="64" align="center"><img src="docs/blobs/waiting.svg" alt="Antigravity waiting" width="46"></td>
+    <td>
+      <b>Agent Station</b><br>
+      Connected agents chill in the left dock as floating animated blobs — awake when their app window is actually open, peacefully napping when closed. Dual-arc rings show active <code>5h</code> and <code>7d</code> budgets; hover to reveal live reset countdowns.
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/agent-details.png" alt="Adaptive Agent Details dashboard showing context ring, token usage, rate limits, project and session ID" width="480"><br><sub><b>Details → Overview:</b> context ring, cache-hit ratio, rate limits &amp; session ID</sub></td>
+    <td align="center"><img src="docs/screenshots/integrations.png" alt="Settings Integrations page showing verified Codex and Antigravity agents" width="480"><br><sub><b>Settings → Integrations:</b> 1-click setup, verified badges &amp; live previews</sub></td>
+  </tr>
+</table>
+</div>
+
+### Supported agents
+
+Connect supported agents in **Settings → Integrations** — automatic 1-click hook installers write clean entries (with backups and a `Repair` button if your executable moves).
+
+| Agent | Integration | What shows up |
+|---|---|---|
+| <img src="docs/blobs/claude.svg" width="20" align="absmiddle"> **Claude** | 1-click hook (`~/.claude/settings.json`) | Live tools, progress, tokens, limits\*, approvals, focus |
+| <img src="docs/blobs/codex.svg" width="20" align="absmiddle"> **Codex** | 1-click hook (`~/.codex/hooks.json`) | Live tools, progress, tokens, limits, approvals, focus |
+| <img src="docs/blobs/antigravity.svg" width="20" align="absmiddle"> **Antigravity** | 1-click hook (`~/.gemini/config/hooks.json`) | Live tools, progress, focus |
+| <img src="docs/blobs/cursor.svg" width="20" align="absmiddle"> **Cursor** | 1-click hook (`~/.cursor/hooks.json`) | Live tools, focus |
+| <img src="docs/blobs/gemini.svg" width="20" align="absmiddle"> **Gemini** | 1-click hook (`~/.gemini/settings.json`) | Live tools, focus |
+| <img src="docs/blobs/copilot.svg" width="20" align="absmiddle"> **Copilot** | 1-click hook (`~/.copilot/hooks/kaze.json`) | Live tools, focus |
+| <img src="docs/blobs/windsurf.svg" width="20" align="absmiddle"> **Windsurf** | 1-click hook (`~/.codeium/windsurf/hooks.json`) | Live tools, focus |
+| <img src="docs/blobs/terminal.svg" width="20" align="absmiddle"> **Terminal / IPC** | Copyable PowerShell snippet | Command status &amp; custom alerts |
+
+<sub>\* Rate limits appear whenever reported by the agent or its local session files. Expired windows are automatically cleared.</sub>
+
+---
+
 ## Highlights
 
 - **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
-- **Tiny.** The v0.3.3 release executable is about 1.7 MB and the installer is about 2.8 MB. The main dependencies are `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
-- **Light on memory.** Lazy thumbnail loading, shared image data, bounded caches, and releasing expanded-panel graphics resources when returning to the compact notch help reduce memory use.
+- **Tiny.** The v0.4.0 executable is about **2.2 MB** and its installer is about **3.0 MB**. Main dependencies: `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
+- **Fluid, spring-driven motion.** Curved damped harmonic springs, tactile hover/press feedback, stretchy selection pills, eased gauges and rings, directional page slides, and lively agent blobs across the notch, Live station, Details, and Integrations.
+- **Light on memory.** Lazy thumbnail loading, shared image data, bounded caches, ambient pacing for idle blobs, and releasing expanded-panel graphics resources when returning to the compact notch.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
 - **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or OLED Black (a pure-black shell with subdued controls).
 - **Minimal anonymous version count.** No usage tracking or crash reporting. Kaze sends a one-time anonymous install/update ping with version information. See [Privacy](#privacy-and-network-use) for network requests, including optional feedback.
@@ -82,7 +151,14 @@ Collapsed, it is a tiny clock, battery, now-playing or focus-countdown pill, wit
 
 ## Two looks
 
-Switch between them any time in **Settings → Appearance**. In both, the accent color follows available album art while a media session is active, including when paused. Otherwise, Kaze uses the wallpaper accent if enabled or your selected color.
+<table>
+  <tr>
+    <td>
+      Switch between them any time in <b>Settings → Appearance</b>. In both, the accent color follows available album art while a media session is active, including when paused. Otherwise, Kaze uses the wallpaper accent if enabled or your selected color.
+    </td>
+    <td width="58" align="center"><img src="docs/blobs/cursor.svg" alt="Cursor blob" width="42"></td>
+  </tr>
+</table>
 
 <table>
   <tr>
@@ -99,11 +175,13 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 
 ## Install
 
-1. [Download the Windows installer](https://github.com/andrews257/Kaze/releases/download/v0.3.3/Kaze-Setup-v0.3.3.exe) (v0.3.3), or view the [latest release](https://github.com/andrews257/Kaze/releases/latest).
+> **Coming to the Microsoft Store in a few days!** Once live, you'll be able to install and receive automatic updates directly through the Microsoft Store.
+
+1. Download the Windows installer from the [latest release](https://github.com/andrews257/Kaze/releases/latest).
 2. Run it. Kaze installs to `%LOCALAPPDATA%\Programs\Kaze` and does not need administrator rights.
 3. Optionally tick the options to create a desktop shortcut and to launch Kaze when Windows starts.
 
-> **SmartScreen warning:** Kaze's current v0.3.3 executables are not code-signed yet, so Windows SmartScreen or Defender may warn you on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
+> **SmartScreen warning:** Unsigned Kaze executables may trigger Windows SmartScreen or Defender on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
 >
 > **Code signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application submitted for upcoming signed releases).
 
@@ -111,7 +189,9 @@ Switch between them any time in **Settings → Appearance**. In both, the accent
 
 ### Updating
 
-Kaze checks GitHub Releases for stable versions on startup and every 12 hours (toggleable in **Settings → Updates**). Manual checks also include pre-releases. When an update is available, a badge appears on the Kaze logo in the expanded header and on **Updates** in Settings. The next time you expand the notch (waiting until you collapse if it is already open), Kaze shows a compact update card with **Install** and **Install later** buttons. Clicking **Install later** dismisses the badge until the next restart; clicking **Install** downloads and verifies the installer before closing Kaze to apply it. Nothing is installed without your click. The first time existing users expand the notch after updating to v0.3.3, a one-time welcome card explains the new shortcuts and offers direct access to Feedback.
+Kaze checks GitHub Releases for stable versions on startup and every 12 hours (toggleable in **Settings → Updates**). Manual checks also include pre-releases. When an update is available, a badge appears on the Kaze logo in the expanded header and on **Updates** in Settings. The next time you expand the notch (waiting until you collapse if it is already open), Kaze shows a compact update card with **Install** and **Install later** buttons. Clicking **Install later** dismisses the badge until the next restart; clicking **Install** downloads and verifies the installer before closing Kaze to apply it. Nothing is installed without your click.
+
+After updating, a one-time **What's new** card greets you on the next expansion — and you can revisit it anytime via **Settings → Updates → What's new**.
 
 ---
 
@@ -119,12 +199,22 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 
 ### Compact notch
 
-- **Idle pill** shows the time and, on devices with a battery, the percentage, charging bolt and mini battery bar. A small status dot indicates Shelf items or an unread developer reply.
-- **Battery banners:** the pill briefly expands when you plug in, unplug, reach 100%, or hit 20%, 15%, 10% and 5%.
-- **Now Playing pill** shows album art, track title (or the current lyric line), previous / play-pause / next buttons, and a 5-bar reactive equalizer. Works with apps that expose a Windows media session. The compact Lyrics button switches between the track title and synced lyrics when available.
-- **Focus page** shows the running focus or break countdown. When a focus timer and media session are both active, scroll on the compact notch to switch between the two pages using the page indicator.
-- **Adjustment feedback** briefly shows the brightness or volume level when you use the keyboard or trackpad shortcuts, even when the notch would otherwise be hidden.
-- Grows slightly on hover.
+<table>
+  <tr>
+    <td>
+      <ul>
+        <li><b>Idle pill</b> shows the time and, on devices with a battery, the percentage, charging bolt and mini battery bar. A small status dot indicates Shelf items or an unread developer reply.</li>
+        <li><b>Battery banners:</b> the pill briefly expands when you plug in, unplug, reach 100%, or hit 20%, 15%, 10% and 5%.</li>
+        <li><b>Now Playing pill</b> shows album art, track title (or the current lyric line), previous / play-pause / next buttons, and a 5-bar reactive equalizer. Works with apps that expose a Windows media session. The compact Lyrics button switches between the track title and synced lyrics when available.</li>
+        <li><b>Focus &amp; live-agent pages</b> show the running <i>or paused</i> focus/break countdown (only clearing on reset or completion) and active coding-agent sessions. Scroll on the compact notch to cycle pages using an <b>iOS-style 5-dot sliding indicator</b> with faded overflow edge dots.</li>
+        <li><b>Approval banners</b> surface pending agent permissions directly in the notch so you can allow or deny without leaving your window.</li>
+        <li><b>Adjustment feedback</b> briefly shows the brightness or volume level when you use the keyboard or trackpad shortcuts, even when the notch would otherwise be hidden.</li>
+        <li>Grows slightly on hover.</li>
+      </ul>
+    </td>
+    <td width="58" align="center" valign="middle"><img src="docs/blobs/copilot.svg" alt="Copilot blob" width="44"></td>
+  </tr>
+</table>
 
 ### Tabs
 
@@ -132,7 +222,7 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 |---|---|
 | **Controls** | Wi-Fi, Bluetooth and Audio pickers, Stay Awake with a screen-on option, volume and brightness sliders, Night Light, Dark Mode, and a Now Playing card. |
 | **Lyrics** | Synced lyrics with a reactive audio visualizer. Available whenever a media session is active, independently of compact lyrics mode. |
-| **Today** | Clock and date, weather, week strip, focus timer and quick to-dos. |
+| **Today** | Clock and date, weather, week strip, focus timer, quick to-dos, and the **Live** coding-agent dashboard. |
 | **Stats** | Live CPU, GPU and RAM gauges, top apps, and an on-demand speed test. |
 | **Clipboard** | Searchable clipboard history for text, links and images. Opt-in. |
 | **Apps** | Start Menu app launcher with search. |
@@ -163,10 +253,14 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 - **Per-track timing nudge** in 0.5 s steps (up to ±10 s), remembered for each track.
 - Skipping tracks while in compact lyrics mode keeps the notch visible for up to 12 seconds while the next lyrics load. The expanded Lyrics tab remains available while media is active and returns to the last non-Lyrics tab when appropriate.
 
-### Today
+### Today & Live
 
+- **Live card** shows a gently breathing sleeping mascot when everything is quiet, or your highest-priority active coding agent. Click it to open **Today → Live**.
+- **Working Station** keeps one clean dashboard card per active session (2 per page, approvals pinned first with `Allow`/`Deny`, calm emerald-green plan progress bars, spring-driven slot reordering, and a `Focus` button that brings the agent's window to the front or shows a toast if closed).
+- **Agent Station** displays resting connected agents as animated floating blobs — awake only when a real visible window is open — with dual-arc rate-limit rings and hover reset-time tooltips.
+- **Adaptive Details & Timeline** adapt cleanly to whatever telemetry each agent provides, highlighting **Project** and **Session ID**, token counts with cache-hit ratio, active rate limits, and a vertical event timeline.
 - Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind, with city search autocomplete, a reload sync animation, a last-updated timestamp, and an Open-Meteo attribution toggle. Refreshes every 30 minutes.
-- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, animated controls and countdowns, break alerts, an optional completion sound, and a compact countdown page. The saved focus or break phase and remaining time are restored in a paused state when Kaze restarts.
+- Focus timer with a dedicated view, configurable multi-phase focus/break sessions, animated controls and countdowns, break alerts, an optional completion sound, and a compact countdown page that stays visible while paused. The saved focus or break phase and remaining time are restored in a paused state when Kaze restarts.
 - To-dos saved locally.
 
 ### Stats
@@ -237,7 +331,7 @@ Kaze checks GitHub Releases for stable versions on startup and every 12 hours (t
 | **Always visible** | Requests visibility over fullscreen and maximized apps. |
 | **Auto-hide** | Hidden until you move the cursor to the top-center of the screen. |
 
-Kaze remains visible while expanded, while a battery, focus, developer-message or brightness/volume adjustment notification is showing, or while compact lyrics mode is displaying synced lyrics or holding for the next track during a track change. It can still hide briefly while moving between monitors.
+Kaze remains visible while expanded, while a battery, focus, agent-approval, developer-message or brightness/volume adjustment notification is showing, or while compact lyrics mode is displaying synced lyrics or holding for the next track during a track change. It can still hide briefly while moving between monitors.
 
 > **Global toggle hotkey** — press `Ctrl+Shift+Space` (default) from anywhere to expand or collapse Kaze. Change it to `Ctrl+Shift+K`, `Ctrl+Shift+U`, or `Off` in **Settings → Behavior**. Use `Ctrl+Alt+M` to cycle to the next connected monitor.
 
@@ -260,9 +354,10 @@ Open Settings from the gear icon or the tray menu.
 
 - **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, the **Lyrics backdrop** toggle (*Aura* or *Silk*), and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
 - **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, Windows startup toggle, lyric lookups toggle, focus timer completion sound toggle, global toggle hotkey, brightness/volume keyboard shortcuts and trackpad edge gestures, and multi-monitor placement (*Follow cursor & active monitor*, *Primary*, or pinned to a specific display).
+- **Integrations** connects supported coding agents (Claude, Codex, Antigravity, Cursor, Gemini, Copilot, Windsurf) with live connection status, persisted green `Verified` badges, stale-path `Repair`, previews, and a copyable PowerShell snippet for Terminal/IPC alerts.
 - **Privacy** contains the weather master toggle, IP-based location (off by default), city search with autocomplete, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
 - **Feedback** lets you explicitly send reports, read developer replies, acknowledge unread messages, and save reports in your history. See [Feedback](#feedback) above.
-- **Updates** shows the installed version, lets you toggle automatic update checks, check manually, install a release, or postpone it.
+- **Updates** shows the installed version, lets you reopen **What's new**, toggle automatic update checks, check manually, install a release, or postpone it.
 
 | Preset | Color |
 |---|---|
@@ -299,7 +394,14 @@ Update installers are staged temporarily in `%TEMP%`, along with an updater log.
 
 ## Privacy and network use
 
-Kaze has **no usage analytics, tracking, or crash reporting**. It sends a single anonymous version ping on fresh install or update to count installs per version. Web API requests use HTTPS. The optional speed test also makes TCP latency probes.
+<table>
+  <tr>
+    <td>
+      Kaze has <b>no usage analytics, tracking, or crash reporting</b>. It sends a single anonymous version ping on fresh install or update to count installs per version. Web API requests use HTTPS. The optional speed test also makes TCP latency probes.
+    </td>
+    <td width="58" align="center"><img src="docs/blobs/gemini.svg" alt="Gemini blob" width="42"></td>
+  </tr>
+</table>
 
 | Service | When | What is sent |
 |---|---|---|
@@ -312,17 +414,17 @@ Kaze has **no usage analytics, tracking, or crash reporting**. It sends a single
 | **Feedback relay** *(build-time configured)* | Only when you explicitly click **Send report** in **Settings → Feedback**. | Report type, your message, and app version, forwarded to the Kaze team's Discord channel. |
 | **Developer replies** (feedback relay) | For users with submitted reports, on startup, when opening Settings or Feedback, and about every 20 minutes while Kaze is running. | Report IDs and private read tokens, used to retrieve replies for those reports. |
 
-Settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, audio visualizer processing, and lyric offsets stay on your machine. Wi-Fi and Bluetooth control uses Windows APIs. Network passwords entered in Kaze are handled locally for connection and cleared from the input afterwards. Report messages are sent only when explicitly submitted. Local report history keeps up to 30 entries, prioritizing saved reports. Unsaved reports expire after 15 days, and the feedback service keeps reply records for up to 60 days.
+Settings, clipboard history (off by default), to-dos, shelf paths, app lists, system stats, audio visualizer processing, agent hook events, local agent session log reads, and lyric offsets stay on your machine. Wi-Fi and Bluetooth control uses Windows APIs. Network passwords entered in Kaze are handled locally for connection and cleared from the input afterwards. Report messages are sent only when explicitly submitted. Local report history keeps up to 30 entries, prioritizing saved reports. Unsaved reports expire after 15 days, and the feedback service keeps reply records for up to 60 days.
 
 ---
 
 ## Performance and architecture
 
-- **Stack:** Rust (2021 edition) with Win32, Direct2D, DirectWrite, DWM/Acrylic, WIC, WASAPI, WinRT (media sessions, radios, Bluetooth), the WLAN API, PDH, OLE drag and drop, and WinINet.
+- **Stack:** Rust (2021 edition) with Win32, Direct2D, DirectWrite, DWM/Acrylic, WIC, WASAPI, WinRT (media sessions, radios, Bluetooth), the WLAN API, PDH, OLE drag and drop, WinINet, and named-pipe IPC for live agent hooks.
 - **Release profile:** size-optimized, LTO, single codegen unit, stripped, `panic = "abort"`, static CRT.
 - **Single executable** with its embedded icon and static CRT. No sidecar DLLs or asset folders.
 - **Memory:** clipboard images and wallpaper previews use shared or bounded caches; saved clipboard thumbnails load only when needed, and expanded-panel graphics caches are released when the notch settles back to compact. Memory use varies with your media, tabs, and stored content.
-- **Idle-friendly:** the UI thread can sleep when nothing is animating. Stats polling, icon extraction, wallpaper thumbnails, clipboard previews, and audio visualization are gated by relevant visibility or playback. Silk mesh generation runs off the UI thread, with Direct2D resource updates on the UI thread.
+- **Idle-friendly:** the UI thread can sleep when nothing is animating. Ambient agent blobs use the low-rate ambient timer when no spring transition is running. Stats polling, icon extraction, wallpaper thumbnails, clipboard previews, and audio visualization are gated by relevant visibility or playback. Silk mesh generation runs off the UI thread, with Direct2D resource updates on the UI thread.
 
 ---
 
@@ -340,7 +442,7 @@ Settings, clipboard history (off by default), to-dos, shelf paths, app lists, sy
 cargo build --release --locked
 ```
 
-The output is `target\release\kaze.exe`. Run the automated tests with `cargo test --release --locked`.
+The output is `target\release\kaze.exe`. Run the automated tests with `cargo test --release --locked` (currently 123 passing unit tests).
 
 **Build the installer**
 
@@ -348,14 +450,16 @@ The output is `target\release\kaze.exe`. Run the automated tests with `cargo tes
 .\installer\build_installer.ps1
 ```
 
-The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`.
+The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`. A Git tag matching the `Cargo.toml` version must exist on `HEAD`.
 
 ---
 
 ## Known limitations
 
 - Windows only, and x64 only.
-- Executables are **unsigned**, so expect a SmartScreen warning. The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
+- Executables are **unsigned**, so expect a SmartScreen warning until the Microsoft Store listing or SignPath signing ships. The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
+- Agent telemetry (tokens, context %, plan progress, rate limits, approvals) depends on what each coding agent emits via hooks or local session files; fields not reported by an agent are cleanly omitted rather than shown as placeholders.
+- Focusing an agent window requires a visible top-level window for that agent (e.g., Codex Desktop or Codex inside a ChatGPT window). Headless CLI-only processes without a visible window cannot be brought to the front.
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.
 - Brightness control depends on display hardware and driver support. Some external monitors require DDC/CI to be enabled.
 - Trackpad edge gestures require a compatible touchpad that exposes usable raw HID touch contacts. Other devices can use the keyboard shortcuts. Global hotkeys may be unavailable if another application already registered them.
@@ -380,6 +484,12 @@ MIT License. See [LICENSE](LICENSE).
 ---
 
 <div align="center">
+
+<img src="docs/blobs/windsurf.svg" alt="Windsurf blob" width="32">
+<img src="docs/blobs/sleeping.svg" alt="Sleeping Kaze blob" width="38">
+<img src="docs/blobs/antigravity.svg" alt="Antigravity blob" width="32">
+
+<br>
 
 Made by [@andrews257](https://github.com/andrews257)
 

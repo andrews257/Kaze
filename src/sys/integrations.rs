@@ -386,56 +386,12 @@ pub fn is_connected(source: LiveSource) -> bool {
 
 /// Lightweight snapshot of which supported agent desktop/CLI apps are currently running.
 /// Uses Win32 ToolHelp (already linked by Kaze) — takes ~0.3ms on Windows.
+/// Returns agents that currently have a real visible top-level window (never headless helper processes).
 pub fn detect_running_agent_apps() -> Vec<LiveSource> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-
-    let mut found = Vec::new();
-    let push_once = |vec: &mut Vec<LiveSource>, src: LiveSource| {
-        if !vec.contains(&src) {
-            vec.push(src);
-        }
-    };
-
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return found;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let end = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                if name.contains("antigravity") {
-                    push_once(&mut found, LiveSource::Antigravity);
-                } else if name.contains("claude") {
-                    push_once(&mut found, LiveSource::Claude);
-                } else if name.contains("codex") {
-                    push_once(&mut found, LiveSource::Codex);
-                } else if name.contains("cursor") {
-                    push_once(&mut found, LiveSource::Cursor);
-                } else if name.contains("windsurf") {
-                    push_once(&mut found, LiveSource::Windsurf);
-                } else if name.contains("gemini") {
-                    push_once(&mut found, LiveSource::Gemini);
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
-    found
+    crate::sys::agents::discover_running_agent_windows()
+        .into_iter()
+        .filter_map(|(src, (_, hwnd))| hwnd.map(|_| src))
+        .collect()
 }
 
 /// Returns a ready-to-paste self-setup prompt for agents without auto-hooks,

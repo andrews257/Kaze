@@ -381,16 +381,20 @@ fn classify_process_name(name_lower: &str) -> Option<(LiveSource, &'static str)>
 }
 
 /// Finds running agent processes and maps each source to its primary top-level window HWND.
+/// Ignores Kaze's own PID, owned popups, nameless helpers, and zero-size background windows.
 pub fn discover_running_agent_windows() -> HashMap<LiveSource, (String, Option<isize>)> {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
     };
 
+    let own_pid = std::process::id();
     let mut pid_to_source: HashMap<u32, LiveSource> = HashMap::new();
+    let mut chatgpt_pids: HashSet<u32> = HashSet::new();
     let mut found: HashMap<LiveSource, (String, Option<isize>)> = HashMap::new();
 
     unsafe {
@@ -401,18 +405,22 @@ pub fn discover_running_agent_windows() -> HashMap<LiveSource, (String, Option<i
             };
             if Process32FirstW(snap, &mut entry).is_ok() {
                 loop {
-                    let end = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    let name =
-                        String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                    if let Some((src, surface)) = classify_process_name(&name) {
-                        pid_to_source.insert(entry.th32ProcessID, src);
-                        found
-                            .entry(src)
-                            .or_insert_with(|| (surface.to_string(), None));
+                    if entry.th32ProcessID != own_pid {
+                        let end = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name =
+                            String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                        if let Some((src, surface)) = classify_process_name(&name) {
+                            pid_to_source.insert(entry.th32ProcessID, src);
+                            found
+                                .entry(src)
+                                .or_insert_with(|| (surface.to_string(), None));
+                        } else if name.contains("chatgpt") {
+                            chatgpt_pids.insert(entry.th32ProcessID);
+                        }
                     }
                     if Process32NextW(snap, &mut entry).is_err() {
                         break;
@@ -422,20 +430,54 @@ pub fn discover_running_agent_windows() -> HashMap<LiveSource, (String, Option<i
             let _ = windows::Win32::Foundation::CloseHandle(snap);
         }
 
-        if !pid_to_source.is_empty() {
+        if !pid_to_source.is_empty() || !chatgpt_pids.is_empty() {
             struct Ctx<'a> {
+                own_pid: u32,
                 pid_to_source: &'a HashMap<u32, LiveSource>,
+                chatgpt_pids: &'a HashSet<u32>,
                 found: &'a mut HashMap<LiveSource, (String, Option<isize>)>,
             }
             unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 if !IsWindowVisible(hwnd).as_bool() {
                     return BOOL(1);
                 }
+                if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                    if !owner.0.is_null() {
+                        return BOOL(1);
+                    }
+                }
+                let title_len = GetWindowTextLengthW(hwnd);
+                if title_len <= 0 {
+                    return BOOL(1);
+                }
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_err()
+                    || rect.right <= rect.left
+                    || rect.bottom <= rect.top
+                {
+                    return BOOL(1);
+                }
                 let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == ctx.own_pid {
+                    return BOOL(1);
+                }
                 if let Some(&src) = ctx.pid_to_source.get(&pid) {
                     if let Some(entry) = ctx.found.get_mut(&src) {
+                        if entry.1.is_none() {
+                            entry.1 = Some(hwnd.0 as isize);
+                        }
+                    }
+                } else if ctx.chatgpt_pids.contains(&pid) {
+                    let mut buf = vec![0u16; (title_len as usize).saturating_add(1)];
+                    let n = GetWindowTextW(hwnd, &mut buf);
+                    let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]).to_ascii_lowercase();
+                    if title.contains("codex") {
+                        let entry = ctx
+                            .found
+                            .entry(LiveSource::Codex)
+                            .or_insert_with(|| ("Desktop".to_string(), None));
                         if entry.1.is_none() {
                             entry.1 = Some(hwnd.0 as isize);
                         }
@@ -444,7 +486,9 @@ pub fn discover_running_agent_windows() -> HashMap<LiveSource, (String, Option<i
                 BOOL(1)
             }
             let mut ctx = Ctx {
+                own_pid,
                 pid_to_source: &pid_to_source,
+                chatgpt_pids: &chatgpt_pids,
                 found: &mut found,
             };
             let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
@@ -455,14 +499,14 @@ pub fn discover_running_agent_windows() -> HashMap<LiveSource, (String, Option<i
 }
 
 /// Focuses `fallback_hwnd` if still valid, or locates the running agent's main window by process.
-pub fn focus_agent_window(source: LiveSource, fallback_hwnd: Option<isize>, url: Option<&str>) {
-    if fallback_hwnd.is_some() {
-        crate::sys::ipc::focus_window_or_open_url(fallback_hwnd, url);
-        return;
+/// Returns `true` when a window was focused (or a fallback URL was opened).
+pub fn focus_agent_window(source: LiveSource, fallback_hwnd: Option<isize>, url: Option<&str>) -> bool {
+    if fallback_hwnd.is_some() && crate::sys::ipc::focus_window_or_open_url(fallback_hwnd, None) {
+        return true;
     }
     let running = discover_running_agent_windows();
     let found_hwnd = running.get(&source).and_then(|(_, h)| *h);
-    crate::sys::ipc::focus_window_or_open_url(found_hwnd, url);
+    crate::sys::ipc::focus_window_or_open_url(found_hwnd, url)
 }
 
 #[derive(Default)]
@@ -851,6 +895,10 @@ pub fn discover_agent_snapshot() -> AgentDiscoverySnapshot {
                     }
                 }
             }
+            // Drop expired rate-limit windows so closed agents never show stale or bogus 0% quotas.
+            let is_fresh = |w: &RateLimitWindow| w.resets_at_unix.is_none_or(|at| at > now);
+            primary_limit = primary_limit.filter(is_fresh);
+            secondary_limit = secondary_limit.filter(is_fresh);
             let has_real_data = scan.tokens_5h > 0
                 || scan.tokens_7d > 0
                 || primary_limit.is_some()

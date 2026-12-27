@@ -1,6 +1,6 @@
 #define MyAppName "Kaze"
 #ifndef MyAppVersion
-#define MyAppVersion "0.3.3"
+#define MyAppVersion "0.4.0"
 #endif
 #ifndef MyAppTag
 #define MyAppTag "v" + MyAppVersion

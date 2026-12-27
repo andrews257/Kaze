@@ -291,7 +291,7 @@ fn main() {
                 cell.borrow_mut().as_mut().is_some_and(|rt| {
                     let moving = rt.window_visible && rt.state.is_animating();
                     let drive = moving || (rt.window_visible && rt.state.dirty);
-                    let ambient = !moving && needs_ambient_playback_pacing(rt);
+                    let ambient = !moving && rt.window_visible && (needs_ambient_playback_pacing(rt) || rt.state.has_live_animation());
                     set_ambient_timer(rt, ambient);
                     drive
                 })
@@ -544,7 +544,13 @@ unsafe extern "system" fn wnd_proc(
                                     let message = if delivered {
                                         if action == "allow" { "Approval sent to agent" } else { "Denial sent to agent" }
                                     } else { "Agent did not receive the decision. Use its permission prompt." };
-                                    rt.state.show_toast(message, !delivered);
+                                    let live_recent_visible = rt.state.expanded && !rt.state.settings_open
+                                        && rt.state.active_tab == TabId::Today && rt.state.today_activity_view
+                                        && rt.state.selected_agent_activity.is_none()
+                                        && rt.state.recent_live_events.iter().take(3).any(|event| event.id == format!("{id}:notice"));
+                                    if !delivered || !live_recent_visible {
+                                        rt.state.show_toast(message, !delivered);
+                                    }
                                 } else if removed && id.contains(":approval:") {
                                     rt.state.show_toast("Agent approval expired or was cancelled", true);
                                 }
@@ -2007,7 +2013,7 @@ unsafe fn ensure_anim_timer(rt: &mut Runtime) {
 }
 
 unsafe fn stop_anim_timer_if_idle(rt: &mut Runtime) {
-    let keep_wave = needs_ambient_playback_pacing(rt);
+    let keep_wave = needs_ambient_playback_pacing(rt) || (rt.window_visible && rt.state.has_live_animation());
     if !rt.state.is_animating() && !keep_wave && !rt.state.dirty && rt.anim_timer_active {
         rt.anim_timer_active = false;
     }
@@ -2168,6 +2174,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
         || rt.state.refresh_battery_banner()
         || rt.state.refresh_focus_banner()
         || rt.state.refresh_toast()
+        || rt.state.refresh_live_events()
     {
         rt.state.dirty = true;
         ensure_anim_timer(rt);
@@ -2885,7 +2892,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             ensure_anim_timer(rt);
         }
         HitAction::OpenAgentDetails(idx) => {
-            rt.state.selected_agent_activity = rt.state.live_activities.get(idx).map(|a| a.id.clone());
+            rt.state.selected_agent_activity = rt.state.live_activities.get(idx).map(|a| a.session_id().to_string());
             rt.state.agent_timeline = false;
             rt.state.agent_timeline_page = 0;
             rt.state.trigger_agent_details_enter();
@@ -2938,12 +2945,17 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             }
         }
         HitAction::OpenLiveActivityTarget(idx) => {
-            if let Some(act) = rt.state.live_activities.get(idx) {
-                crate::sys::agents::focus_agent_window(
+            if idx < rt.state.live_activities.len() {
+                let act = rt.state.session_activity(idx);
+                if !crate::sys::agents::focus_agent_window(
                     act.source,
                     act.target_hwnd,
                     act.target_url.as_deref(),
-                );
+                ) {
+                    rt.state.show_toast(format!("{} window not found", act.source.label()), false);
+                    rt.state.dirty = true;
+                    ensure_anim_timer(rt);
+                }
             }
         }
         HitAction::TriggerLiveActivityAction(key) => {
@@ -2960,6 +2972,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                     }
                     rt.state.dirty = true;
                 } else {
+                    if act_id.contains(":approval:") {
+                        rt.state.resolve_approval_notice(&act_id, Some(&action_id), false);
+                    }
                     rt.state.remove_live_activity(&act_id);
                     rt.state.show_toast("Approval is no longer pending. Use the agent's permission prompt.", true);
                 }
@@ -2979,7 +2994,11 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 .iter()
                 .find(|a| a.source == agent)
                 .and_then(|a| a.target_hwnd);
-            crate::sys::agents::focus_agent_window(agent, fallback, None);
+            if !crate::sys::agents::focus_agent_window(agent, fallback, None) {
+                rt.state.show_toast(format!("{} isn't open right now", agent.label()), false);
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
         }
         HitAction::OpenIntegrationsSettings => {
             rt.state.settings_open = true;
@@ -3210,6 +3229,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::CancelInstallUpdate => {
             rt.state.update_confirm_open = false;
             rt.state.dirty = true;
+        }
+        HitAction::OpenReleaseNotice => {
+            rt.state.settings_open = false;
+            rt.state.release_notice_active = true;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         }
         HitAction::DismissReleaseNotice | HitAction::ReleaseNoticeFeedback => {
             let feedback = action == HitAction::ReleaseNoticeFeedback;

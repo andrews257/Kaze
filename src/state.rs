@@ -562,6 +562,7 @@ pub enum HitAction {
     DismissUpdate,
     DismissReleaseNotice,
     ReleaseNoticeFeedback,
+    OpenReleaseNotice,
     Collapse,
     SetVisibility(VisibilityMode),
     SetToggleHotkey(ToggleHotkey),
@@ -884,6 +885,7 @@ pub struct LiveActivity {
     pub detail: Option<String>,
     pub progress: Option<f32>,
     pub started: Instant,
+    pub started_unix_ms: u64,
     pub updated: Instant,
     pub actions: Vec<LiveAction>,
     pub target_hwnd: Option<isize>,
@@ -892,11 +894,24 @@ pub struct LiveActivity {
 }
 
 impl LiveActivity {
+    pub fn session_id(&self) -> &str {
+        crate::sys::agents::hook_session_id(&self.id)
+    }
+
+    pub fn is_approval_request(&self) -> bool {
+        self.source.is_agent() && self.session_id() != self.id
+    }
+
     pub fn is_pending_agent_approval(&self) -> bool {
         self.source.is_agent()
             && self.state == LiveItemState::Waiting
             && self.actions.iter().any(|action| action.id == "allow")
             && self.actions.iter().any(|action| action.id == "deny")
+    }
+
+    /// Includes a permission decision that has been sent but not yet acknowledged.
+    pub fn is_unresolved_agent_approval(&self) -> bool {
+        self.is_pending_agent_approval() || (self.is_approval_request() && self.state == LiveItemState::Waiting)
     }
 
     pub fn is_working_station_item(&self) -> bool {
@@ -908,7 +923,7 @@ impl LiveActivity {
 
     /// Lower values surface first in Working Station (approvals always take Page 1).
     pub fn station_priority(&self) -> u8 {
-        if self.is_pending_agent_approval() {
+        if self.is_unresolved_agent_approval() {
             0
         } else if matches!(self.state, LiveItemState::Waiting | LiveItemState::Error) {
             1
@@ -930,7 +945,7 @@ impl LiveActivity {
 
     /// Exact logical DIP height of this card in Today -> Live Working Station.
     pub fn working_card_height(&self, has_limits: bool) -> f32 {
-        if self.is_pending_agent_approval() {
+        if self.is_unresolved_agent_approval() {
             return 102.0;
         }
         let has_telemetry = self.has_token_telemetry() || self.has_context_telemetry();
@@ -967,6 +982,22 @@ pub struct AgentTelemetry {
     pub limit_reset: Option<String>,
     pub secondary_limit_percent: Option<f32>,
     pub secondary_limit_reset: Option<String>,
+}
+
+impl AgentTelemetry {
+    fn fill_missing(&mut self, previous: &Self) {
+        if self.project.is_none() { self.project = previous.project.clone(); }
+        if self.model.is_none() { self.model = previous.model.clone(); }
+        if self.session.is_none() { self.session = previous.session.clone(); }
+        if self.input_tokens.is_none() { self.input_tokens = previous.input_tokens; }
+        if self.output_tokens.is_none() { self.output_tokens = previous.output_tokens; }
+        if self.cached_tokens.is_none() { self.cached_tokens = previous.cached_tokens; }
+        if self.context_percent.is_none() { self.context_percent = previous.context_percent; }
+        if self.limit_percent.is_none() { self.limit_percent = previous.limit_percent; }
+        if self.limit_reset.is_none() { self.limit_reset = previous.limit_reset.clone(); }
+        if self.secondary_limit_percent.is_none() { self.secondary_limit_percent = previous.secondary_limit_percent; }
+        if self.secondary_limit_reset.is_none() { self.secondary_limit_reset = previous.secondary_limit_reset.clone(); }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1607,7 +1638,7 @@ impl PanelView {
     }
 }
 
-pub const RELEASE_NOTICE_VERSION: &str = "0.3.3";
+pub const RELEASE_NOTICE_VERSION: &str = "0.4.0";
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
@@ -2466,11 +2497,10 @@ impl AppState {
         if self.live.media.active {
             pages.push(CompactPage::Media);
         }
-        if self.focus_running {
+        if self.focus_running || self.focus_has_started {
             pages.push(CompactPage::Focus);
         }
-        let count = self.live_activities.len().min(MAX_LIVE_ACTIVITIES);
-        for i in 0..count {
+        for i in self.visible_activity_indices() {
             pages.push(CompactPage::Activity(i));
         }
         pages
@@ -2486,7 +2516,7 @@ impl AppState {
             return CompactPage::Idle;
         }
         if let Some(ref id) = self.compact_activity_id {
-            if let Some(idx) = self.live_activities.iter().take(MAX_LIVE_ACTIVITIES).position(|a| &a.id == id) {
+            if let Some(idx) = self.visible_activity_indices().into_iter().find(|&idx| self.live_activities[idx].session_id() == id) {
                 return CompactPage::Activity(idx);
             }
         }
@@ -2512,7 +2542,7 @@ impl AppState {
             }
             CompactPage::Activity(idx) => {
                 self.compact_focus_selected = false;
-                self.compact_activity_id = self.live_activities.get(idx).map(|a| a.id.clone());
+                self.compact_activity_id = self.live_activities.get(idx).map(|a| a.session_id().to_string());
             }
         }
         self.dirty = true;
@@ -2538,12 +2568,12 @@ impl AppState {
                 .live_activities
                 .iter()
                 .take(MAX_LIVE_ACTIVITIES)
-                .any(|a| &a.id == id);
+                .any(|a| a.session_id() == id);
             if !exists {
                 self.compact_activity_id = None;
             }
         }
-        if !self.focus_running {
+        if !self.focus_running && !self.focus_has_started {
             self.compact_focus_selected = false;
         }
         if !self.has_compact_pages() {
@@ -2553,13 +2583,20 @@ impl AppState {
     }
 
     pub fn pending_agent_approval(&self) -> Option<&LiveActivity> {
-        self.live_activities.iter().filter(|activity| activity.is_pending_agent_approval())
+        self.live_activities.iter().filter(|activity| activity.is_unresolved_agent_approval())
             .min_by_key(|activity| activity.started)
+    }
+
+    pub fn pending_approval_count(&self, session_id: Option<&str>) -> usize {
+        self.live_activities.iter().filter(|activity| {
+            activity.is_unresolved_agent_approval()
+                && session_id.is_none_or(|id| activity.session_id() == id)
+        }).count()
     }
 
     pub fn resolve_approval_notice(&mut self, id: &str, action: Option<&str>, delivered: bool) {
         let notice = format!("{id}:notice");
-        if let Some(event) = self.recent_live_events.iter_mut().find(|event| event.id == notice) {
+        if let Some(event) = self.recent_live_events.iter_mut().find(|event| event.id == notice && event.state == LiveItemState::Waiting) {
             let result = match (action, delivered) {
                 (Some("allow"), true) => "Allowed",
                 (Some("deny"), true) => "Denied",
@@ -2700,7 +2737,7 @@ impl AppState {
             // A new or newly-requested pending approval must be discoverable even if Live was on a later page or details view.
             self.agent_session_page = 0;
             self.selected_agent_activity = None;
-            self.compact_activity_id = Some(activity.id.clone());
+            self.compact_activity_id = Some(activity.session_id().to_string());
             self.compact_focus_selected = false;
         }
         if activity.source.is_agent() && activity.id.starts_with("hook:") {
@@ -2727,12 +2764,17 @@ impl AppState {
             }
             if let Some(pending) = self.pending_agent_prompts.remove(&activity.id) {
                 activity.started = pending.started;
+                activity.started_unix_ms = pending.started_unix_ms;
             }
         }
         if activity.source.is_agent() && activity.id.starts_with("hook:") {
             let post_tool = matches!(activity.telemetry.hook_event.as_deref(), Some("posttooluse" | "posttoolusefailure"));
-            if post_tool && self.agent_completion_times.contains_key(&activity.id) && !self.live_activities.iter().any(|a| a.id == activity.id) {
-                return;
+            if post_tool {
+                let existing = self.live_activities.iter().find(|a| a.id == activity.id);
+                let from_previous_turn = existing.is_some_and(|current| activity.started_unix_ms < current.started_unix_ms);
+                if from_previous_turn || (existing.is_none() && self.agent_completion_times.contains_key(&activity.id)) {
+                    return;
+                }
             }
         }
         if activity.source != LiveSource::System {
@@ -2761,12 +2803,13 @@ impl AppState {
                     target_url: activity.target_url.clone(), system_icon: None,
                 });
             }
-            if self.agent_history.len() >= 64 && !self.agent_history.contains_key(&activity.id) {
+            let session_id = activity.session_id().to_string();
+            if self.agent_history.len() >= 64 && !self.agent_history.contains_key(&session_id) {
                 if let Some(oldest) = self.agent_history.iter().min_by_key(|(_, entries)| entries.last().map(|e| e.at)).map(|(id, _)| id.clone()) {
                     self.agent_history.remove(&oldest);
                 }
             }
-            let entries = self.agent_history.entry(activity.id.clone()).or_default();
+            let entries = self.agent_history.entry(session_id).or_default();
             let detail = activity.detail.clone().unwrap_or_else(|| activity.title.clone());
             if !entries.last().is_some_and(|e| e.state == activity.state && e.detail == detail) {
                 entries.push(AgentHistoryEntry { at: activity.updated, state: activity.state, detail });
@@ -2782,20 +2825,10 @@ impl AppState {
             let starts_turn = matches!(activity.telemetry.hook_event.as_deref(), Some("userpromptsubmit" | "userpromptsubmitted" | "preinvocation" | "beforesubmitprompt" | "beforeagent" | "pre_user_prompt"));
             if !starts_turn {
                 activity.started = old.started;
+                activity.started_unix_ms = old.started_unix_ms;
             }
             if activity.telemetry.session.is_some() || activity.id.starts_with("hook:") {
-                let previous = &old.telemetry;
-                if activity.telemetry.project.is_none() { activity.telemetry.project = previous.project.clone(); }
-                if activity.telemetry.model.is_none() { activity.telemetry.model = previous.model.clone(); }
-                if activity.telemetry.session.is_none() { activity.telemetry.session = previous.session.clone(); }
-                if activity.telemetry.input_tokens.is_none() { activity.telemetry.input_tokens = previous.input_tokens; }
-                if activity.telemetry.output_tokens.is_none() { activity.telemetry.output_tokens = previous.output_tokens; }
-                if activity.telemetry.cached_tokens.is_none() { activity.telemetry.cached_tokens = previous.cached_tokens; }
-                if activity.telemetry.context_percent.is_none() { activity.telemetry.context_percent = previous.context_percent; }
-                if activity.telemetry.limit_percent.is_none() { activity.telemetry.limit_percent = previous.limit_percent; }
-                if activity.telemetry.limit_reset.is_none() { activity.telemetry.limit_reset = previous.limit_reset.clone(); }
-                if activity.telemetry.secondary_limit_percent.is_none() { activity.telemetry.secondary_limit_percent = previous.secondary_limit_percent; }
-                if activity.telemetry.secondary_limit_reset.is_none() { activity.telemetry.secondary_limit_reset = previous.secondary_limit_reset.clone(); }
+                activity.telemetry.fill_missing(&old.telemetry);
                 if activity.progress.is_none() { activity.progress = old.progress; }
             }
             self.live_activities[pos] = activity;
@@ -2849,12 +2882,15 @@ impl AppState {
                     self.agent_done_until[key] = Some(Instant::now() + Duration::from_secs(60));
                 }
             }
-            self.live_card_alpha.remove(id);
-            self.live_card_y_spring.remove(id);
-            self.live_card_y_targets.remove(id);
-            self.live_card_enter_spring.remove(id);
-            if self.compact_activity_id.as_deref() == Some(id) {
-                self.compact_activity_id = None;
+            let session_id = crate::sys::agents::hook_session_id(id);
+            if !self.live_activities.iter().any(|a| a.session_id() == session_id) {
+                self.live_card_alpha.remove(session_id);
+                self.live_card_y_spring.remove(session_id);
+                self.live_card_y_targets.remove(session_id);
+                self.live_card_enter_spring.remove(session_id);
+                if self.compact_activity_id.as_deref() == Some(session_id) {
+                    self.compact_activity_id = None;
+                }
             }
             self.sync_compact_pages();
             self.dirty = true;
@@ -2867,7 +2903,8 @@ impl AppState {
         self.is_live_event_banner_active()
             || (!self.expanded && self.pending_agent_approval().is_some())
             || (!self.expanded && matches!(self.compact_page(), CompactPage::Activity(_)))
-            || (self.expanded && self.active_tab == TabId::Today)
+            || (self.expanded && self.release_notice_active)
+            || (self.expanded && !self.settings_open && self.active_tab == TabId::Today)
             || (self.expanded && self.settings_open && self.settings_section == SettingsSection::Integrations)
     }
 
@@ -3090,13 +3127,13 @@ impl AppState {
             let session_id = crate::sys::agents::hook_session_id(&activity.id);
             let default_id = crate::sys::agents::hook_activity_id(activity.source, None);
             let completed_ms = snap.completed_sessions.get(session_id).or_else(|| {
-                let unique = self.live_activities.iter().filter(|a| a.source == activity.source && a.id.starts_with("hook:")).count() == 1;
+                let unique = self.live_activities.iter().filter(|a| a.source == activity.source && a.id.starts_with("hook:")).all(|a| a.session_id() == session_id);
                 if unique { snap.completed_sessions.get(&default_id) } else { None }
             }).copied()?;
-            let started_ms = now_ms.saturating_sub(now.saturating_duration_since(activity.started).as_millis() as u64);
+            let started_ms = activity.started_unix_ms;
             let has_newer_activity = self.live_activities.iter().any(|other| {
                 crate::sys::agents::hook_session_id(&other.id) == session_id
-                    && now_ms.saturating_sub(now.saturating_duration_since(other.started).as_millis() as u64) > completed_ms
+                    && other.started_unix_ms > completed_ms
             });
             (completed_ms >= started_ms && !has_newer_activity).then(|| (session_id.to_string(), activity.source, completed_ms))
         }).collect();
@@ -3121,7 +3158,7 @@ impl AppState {
 
         let confirmed: Vec<_> = self.pending_agent_prompts.iter().filter_map(|(id, activity)| {
             if snap.native_sessions.contains(id) && !snap.completed_sessions.get(id).is_some_and(|completed| {
-                *completed >= now_ms.saturating_sub(now.saturating_duration_since(activity.started).as_millis() as u64)
+                *completed >= activity.started_unix_ms
             }) {
                 Some(id.clone())
             } else {
@@ -3186,6 +3223,7 @@ impl AppState {
                     progress: None,
                     started,
                     updated: now,
+                    started_unix_ms: now_ms,
                     actions: Vec::new(),
                     target_hwnd: hint.target_hwnd,
                     target_url: None,
@@ -3243,6 +3281,7 @@ impl AppState {
                     progress: None,
                     started,
                     updated: now,
+                    started_unix_ms: crate::sys::agents::now_unix_ms(),
                     actions: Vec::new(),
                     target_hwnd: None,
                     target_url: None,
@@ -3299,8 +3338,9 @@ impl AppState {
         self.config.agent_notch_pinned = !self.config.agent_notch_pinned;
         if self.config.agent_notch_pinned {
             if let Some(event) = self.active_live_event().filter(|event| event.source.is_agent()) {
-                if let Some(idx) = self.live_activities.iter().position(|activity| {
-                    activity.source == event.source && matches!(activity.state, LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error)
+                if let Some(idx) = self.visible_activity_indices().into_iter().find(|&idx| {
+                    let activity = &self.live_activities[idx];
+                    activity.source == event.source && activity.is_working_station_item()
                 }) {
                     self.select_compact_page(CompactPage::Activity(idx));
                 }
@@ -3363,7 +3403,7 @@ impl AppState {
         }
     }
 
-    /// Existing profiles receive the v0.3.3 notice once; a new install has
+    /// Existing profiles receive the current release notice once; a new install has
     /// no previous release to announce. Returns whether config needs saving.
     pub fn initialize_release_notice(&mut self, config_existed: bool, current_version: &str) -> bool {
         if current_version != RELEASE_NOTICE_VERSION
@@ -3755,15 +3795,57 @@ impl AppState {
         }
     }
 
+    /// Keep each permission request addressable while presenting a single card per session.
+    pub fn visible_activity_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = Vec::new();
+        for (idx, activity) in self.live_activities.iter().enumerate() {
+            if activity.id.ends_with("-passive") && self.live_activities.iter().any(|other| other.source == activity.source && !other.id.ends_with("-passive")) {
+                continue;
+            }
+            if let Some(slot) = indices.iter_mut().find(|slot| self.live_activities[**slot].session_id() == activity.session_id()) {
+                let previous = &self.live_activities[*slot];
+                let rank = |a: &LiveActivity| (!a.is_unresolved_agent_approval(), a.started);
+                if rank(activity) < rank(previous) {
+                    *slot = idx;
+                }
+            } else {
+                indices.push(idx);
+            }
+        }
+        indices
+    }
+
+    pub fn session_activity(&self, idx: usize) -> LiveActivity {
+        let mut activity = self.live_activities[idx].clone();
+        if activity.is_approval_request() {
+            if let Some(parent) = self.live_activities.iter().find(|a| a.id == activity.session_id()) {
+                activity.telemetry.fill_missing(&parent.telemetry);
+                activity.progress = activity.progress.or(parent.progress);
+                activity.target_hwnd = activity.target_hwnd.or(parent.target_hwnd);
+                activity.target_url = activity.target_url.or_else(|| parent.target_url.clone());
+            }
+        }
+        activity
+    }
+
+    pub fn selected_agent_index(&self) -> Option<usize> {
+        let id = self.selected_agent_activity.as_deref()?;
+        self.visible_activity_indices().into_iter().find(|&idx| self.live_activities[idx].session_id() == id)
+    }
+
+    pub fn live_event_is_visible_in_recent(&self, event: &LiveEvent) -> bool {
+        self.expanded && !self.settings_open && self.active_tab == TabId::Today
+            && self.today_activity_view && self.selected_agent_activity.is_none()
+            && event.system_icon.is_none()
+            && self.recent_live_events.iter().take(3).any(|recent| recent.id == event.id)
+    }
+
     /// Indices of active sessions ordered for Today -> Live Working Station.
     /// Pending approvals always lead so they appear on Page 1.
     pub fn sorted_working_station_indices(&self) -> Vec<usize> {
-        let mut indices: Vec<usize> = self
-            .live_activities
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.is_working_station_item())
-            .map(|(i, _)| i)
+        let mut indices: Vec<usize> = self.visible_activity_indices()
+            .into_iter()
+            .filter(|&idx| self.live_activities[idx].is_working_station_item())
             .collect();
         indices.sort_by_key(|&idx| self.live_activities[idx].station_priority());
         indices
@@ -3822,12 +3904,12 @@ impl AppState {
             let row3_h = if has_project || has_session { 86.0 } else { 58.0 };
             h += 12.0 + row3_h;
         }
-        h.clamp(332.0, metrics::SETTINGS_SIZE.1)
+        h.clamp(208.0, metrics::SETTINGS_SIZE.1)
     }
 
     pub fn panel_size(&self) -> (f32, f32) {
         if self.release_notice_active {
-            (560.0, 324.0)
+            (560.0, 356.0)
         } else if self.update_prompt_active {
             (460.0, 152.0)
         } else if self.settings_open {
@@ -3841,9 +3923,9 @@ impl AppState {
         } else if self.active_tab == TabId::Today {
             if self.today_activity_view {
                 let (base_w, _) = TabId::Today.expanded_size();
-                if let Some(id) = self.selected_agent_activity.as_ref() {
-                    if let Some(activity) = self.live_activities.iter().find(|a| &a.id == id) {
-                        return (base_w, self.agent_details_height(activity));
+                if self.selected_agent_activity.is_some() {
+                    if let Some(idx) = self.selected_agent_index() {
+                        return (base_w, self.agent_details_height(&self.session_activity(idx)));
                     }
                     return (base_w, 332.0);
                 }
@@ -3859,8 +3941,8 @@ impl AppState {
                     let cards_h: f32 = shown
                         .iter()
                         .map(|&idx| {
-                            let a = &self.live_activities[idx];
-                            a.working_card_height(self.activity_has_limits(a))
+                            let a = self.session_activity(idx);
+                            a.working_card_height(self.activity_has_limits(&a))
                         })
                         .sum();
                     cards_h + shown.len().saturating_sub(1) as f32 * 6.0 + 8.0
@@ -4398,7 +4480,6 @@ impl AppState {
             || self.spring_focus_break_dur_num.is_moving(1.0, 0.004)
             || focus_anim_moving
             || self.is_focus_banner_active()
-            || self.has_live_animation()
             || (self.adjustment_overlay_visible() && self.active_adjustment().is_some_and(|feedback| feedback.animating(Instant::now())))
             || (self.focus_running
                 && self.expanded
@@ -5942,6 +6023,7 @@ impl AppState {
     }
 
     pub fn update_hover(&mut self, pos: Option<(f32, f32)>) -> bool {
+        let pointer_moved = self.mouse_pos != pos;
         self.mouse_pos = pos;
         let next = pos.and_then(|(x, y)| {
             self.hit_regions
@@ -5955,6 +6037,10 @@ impl AppState {
             if let Some(action) = next {
                 self.hover_anim.entry(action_key(action)).or_insert(0.0);
             }
+            self.dirty = true;
+            true
+        } else if pointer_moved && self.expanded && !self.settings_open && self.active_tab == TabId::Today
+            && self.today_activity_view && matches!(next, Some(HitAction::FocusAgentSource(_))) {
             self.dirty = true;
             true
         } else {
@@ -6154,6 +6240,22 @@ mod tests {
         assert_eq!(state.compact_page(), CompactPage::Media);
         state.toggle_focus_timer();
         assert_eq!(state.compact_page(), CompactPage::Media);
+    }
+
+    #[test]
+    fn paused_focus_timer_stays_in_compact_notch_until_reset() {
+        let mut state = AppState::new(AppConfig::default());
+        assert_eq!(state.compact_page(), CompactPage::Idle);
+        state.toggle_focus_timer();
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+        // Pausing keeps the timer visible on the compact notch.
+        state.toggle_focus_timer();
+        assert!(!state.focus_running);
+        assert!(state.focus_has_started);
+        assert_eq!(state.compact_page(), CompactPage::Focus);
+        // Only resetting (or finishing) removes it.
+        state.reset_focus_timer();
+        assert_eq!(state.compact_page(), CompactPage::Idle);
     }
 
     #[test]
@@ -7049,6 +7151,7 @@ mod tests {
             progress: Some(0.5),
             started: now,
             updated: now,
+            started_unix_ms: crate::sys::agents::now_unix_ms(),
             actions: Vec::new(),
             target_hwnd: None,
             target_url: None,
@@ -7250,6 +7353,99 @@ mod tests {
     }
 
     #[test]
+    fn approval_requests_share_the_session_card_and_keep_independent_actions() {
+        use super::{LiveAction, LiveItemState, LiveSource};
+        let mut st = AppState::new(AppConfig::default());
+        st.expanded = true;
+        st.active_tab = TabId::Today;
+        st.today_activity_view = true;
+        let parent = "hook:codex:one";
+        let first = "hook:codex:one:approval:1";
+        let second = "hook:codex:one:approval:2";
+        let third = "hook:codex:one:approval:3";
+        let other = "hook:codex:two";
+        let mut working = make_activity(parent, LiveSource::Codex, LiveItemState::Working, "Codex");
+        working.telemetry.input_tokens = Some(2000);
+        st.upsert_live_activity(working);
+        st.upsert_live_activity(make_activity(other, LiveSource::Codex, LiveItemState::Working, "Codex"));
+        for id in [first, second, third] {
+            let mut approval = make_activity(id, LiveSource::Codex, LiveItemState::Waiting, "Codex");
+            approval.actions = vec![
+                LiveAction { id: "allow".into(), label: "Allow".into(), is_primary: true, is_destructive: false },
+                LiveAction { id: "deny".into(), label: "Deny".into(), is_primary: false, is_destructive: true },
+            ];
+            st.upsert_live_activity(approval);
+        }
+        let ordered = st.sorted_working_station_indices();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(st.compact_pages().len(), 2);
+        assert_eq!(st.pending_approval_count(Some(parent)), 3);
+        assert_eq!(st.pending_approval_count(Some(other)), 0);
+        assert_eq!(st.pending_approval_count(None), 3);
+        assert_eq!(st.live_activities[ordered[0]].id, first);
+        assert_eq!(st.session_activity(ordered[0]).telemetry.input_tokens, Some(2000));
+        assert_ne!(super::live_activity_action_key(first, "allow"), super::live_activity_action_key(second, "allow"));
+        let event = st.active_live_event().unwrap();
+        assert!(st.live_event_is_visible_in_recent(event));
+        st.selected_agent_activity = Some(parent.into());
+        assert_eq!(st.selected_agent_index(), Some(ordered[0]));
+
+        // An asynchronous tool result updates the parent without displacing the approval.
+        let mut late = make_activity(parent, LiveSource::Codex, LiveItemState::Working, "Codex");
+        late.telemetry.output_tokens = Some(300);
+        late.telemetry.hook_event = Some("posttooluse".into());
+        st.upsert_live_activity(late);
+        assert_eq!(st.session_activity(st.selected_agent_index().unwrap()).telemetry.output_tokens, Some(300));
+        st.live_activities.iter_mut().find(|a| a.id == first).unwrap().actions.clear();
+        assert_eq!(st.live_activities[st.selected_agent_index().unwrap()].id, first);
+        assert_eq!(st.pending_agent_approval().unwrap().id, first);
+        st.remove_live_activity(first);
+        assert_eq!(st.live_activities[st.selected_agent_index().unwrap()].id, second);
+        assert_eq!(st.pending_approval_count(Some(parent)), 2);
+        st.remove_live_activity(second);
+        assert_eq!(st.live_activities[st.selected_agent_index().unwrap()].id, third);
+        st.remove_live_activity(third);
+        assert_eq!(st.live_activities[st.selected_agent_index().unwrap()].id, parent);
+        assert_eq!(st.sorted_working_station_indices().len(), 2);
+    }
+
+    #[test]
+    fn today_and_integrations_keep_ambient_blob_animation() {
+        let mut st = AppState::new(AppConfig::default());
+        st.expanded = true;
+        st.active_tab = TabId::Today;
+        st.today_activity_view = true;
+        assert!(st.has_live_animation());
+        st.settings_open = true;
+        st.settings_section = super::SettingsSection::Integrations;
+        assert!(st.has_live_animation());
+    }
+
+    #[test]
+    fn completion_timestamp_preceding_new_turn_does_not_clear_it() {
+        use super::{LiveItemState, LiveSource};
+        use crate::sys::agents::AgentDiscoverySnapshot;
+        let mut st = AppState::new(AppConfig::default());
+        let id = "hook:codex:one";
+        let mut activity = make_activity(id, LiveSource::Codex, LiveItemState::Working, "Codex");
+        let completed = activity.started_unix_ms.saturating_sub(1);
+        activity.started -= Duration::from_secs(1);
+        st.upsert_live_activity(activity);
+        st.live.agents = Arc::new(AgentDiscoverySnapshot {
+            completed_sessions: [(id.to_string(), completed)].into_iter().collect(),
+            ..Default::default()
+        });
+        assert!(!st.sync_discovered_agents());
+        assert_eq!(st.live_activities.len(), 1);
+        let mut delayed = make_activity(id, LiveSource::Codex, LiveItemState::Working, "Codex");
+        delayed.started_unix_ms = completed;
+        delayed.telemetry.hook_event = Some("posttooluse".into());
+        delayed.detail = Some("Stale previous-turn result".into());
+        st.upsert_live_activity(delayed);
+        assert_eq!(st.live_activities[0].detail.as_deref(), Some("Running"));
+    }
+
+    #[test]
     fn approval_from_later_agent_jumps_to_page_one_and_sorts_first() {
         use super::{LiveAction, LiveItemState, LiveSource};
         let mut st = AppState::new(AppConfig::default());
@@ -7300,7 +7496,7 @@ mod tests {
         st.upsert_live_activity(minimal);
         st.selected_agent_activity = Some("hook:antigravity:1".into());
         let min_h = st.panel_size().1;
-        assert_eq!(min_h, 332.0);
+        assert_eq!(min_h, 216.0);
 
         // Full-telemetry agent expands cleanly to fit all 3 dashboard tiers.
         if let Some(a) = st.live_activities.iter_mut().find(|a| a.id == "hook:antigravity:1") {

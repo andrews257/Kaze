@@ -547,7 +547,16 @@ impl SettingsView<'_> {
                     },
                     TextAlign::Center,
                 )?;
-                if connected && state.last_agent_hook.contains_key(&agent) {
+                let stale_exe = connected && integrations::has_stale_hook_exe(agent);
+                let persisted_verified = state
+                    .live
+                    .agents
+                    .verified_sources
+                    .contains(&crate::sys::agents::source_key(agent).to_string());
+                let verified = connected
+                    && !stale_exe
+                    && (state.last_agent_hook.contains_key(&agent) || persisted_verified);
+                if verified {
                     self.disc(chip.x + chip.w - 9.0, chip.y + 9.0, 3.0, rgba(68, 219, 138, 0.96), None)?;
                 }
                 Ok(())
@@ -1402,10 +1411,12 @@ impl SettingsView<'_> {
         let w = page.w - 2.0 * INSET;
         self.panel(RectF::new(page.x, page.y, page.w, 56.0))?;
         self.label("Installed version", RectF::new(x, page.y, 160.0, 56.0))?;
+        let whats_new = RectF::new(x + w - 104.0 - 94.0, page.y + 14.0, 86.0, 28.0);
+        self.button(state, whats_new, HitAction::OpenReleaseNotice, "What's new", false)?;
         r.draw_text(
             concat!("v", env!("CARGO_PKG_VERSION")),
             &r.font_mono,
-            RectF::new(x + w - 104.0, page.y, 104.0, 56.0),
+            RectF::new(x + w - 92.0, page.y, 92.0, 56.0),
             t.text_primary,
             TextAlign::RightCenter,
         )?;

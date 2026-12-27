@@ -16,7 +16,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_APP,
+    BringWindowToTop, IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_APP,
 };
 
 pub const PIPE_NAME: &str = r"\\.\pipe\kaze-ipc";
@@ -78,6 +78,8 @@ pub enum IpcMessage {
     Activity {
         #[serde(default)]
         telemetry: AgentTelemetry,
+        #[serde(default)]
+        observed_ms: Option<u64>,
         id: String,
         #[serde(default)]
         source: Option<String>,
@@ -382,6 +384,7 @@ fn ipc_message_to_command(
         }
         IpcMessage::Activity {
             telemetry,
+            observed_ms,
             id,
             source,
             state,
@@ -409,6 +412,7 @@ fn ipc_message_to_command(
                 progress: progress.map(|p| p.clamp(0.0, 1.0)),
                 started: now,
                 updated: now,
+                started_unix_ms: observed_ms.unwrap_or_else(crate::sys::agents::now_unix_ms),
                 actions: actions.into_iter().map(Into::into).collect(),
                 target_hwnd: hwnd,
                 target_url: url,
@@ -644,6 +648,7 @@ pub fn parse_cli_message(args: &[String]) -> Option<IpcMessage> {
                 });
                 Some(IpcMessage::Activity {
                     telemetry: AgentTelemetry::default(),
+                    observed_ms: None,
                     id,
                     source,
                     state: state.or_else(|| Some("working".into())),
@@ -718,7 +723,7 @@ fn send_to_pipe_at(pipe_name: &str, msg: &IpcMessage, wait_reply: bool) -> std::
     }
 }
 
-pub fn focus_window_or_open_url(hwnd: Option<isize>, url: Option<&str>) {
+pub fn focus_window_or_open_url(hwnd: Option<isize>, url: Option<&str>) -> bool {
     if let Some(raw) = hwnd {
         let target = HWND(raw as *mut core::ffi::c_void);
         unsafe {
@@ -726,8 +731,9 @@ pub fn focus_window_or_open_url(hwnd: Option<isize>, url: Option<&str>) {
                 if IsIconic(target).as_bool() {
                     let _ = ShowWindow(target, SW_RESTORE);
                 }
+                let _ = BringWindowToTop(target);
                 let _ = SetForegroundWindow(target);
-                return;
+                return true;
             }
         }
     }
@@ -745,8 +751,10 @@ pub fn focus_window_or_open_url(hwnd: Option<isize>, url: Option<&str>) {
                     SW_RESTORE,
                 );
             }
+            return true;
         }
     }
+    false
 }
 
 fn short_file_label(path: &str) -> String {
@@ -895,6 +903,7 @@ pub fn parse_hook_stdin_messages(
     event_hint: Option<&str>,
     raw_json: &str,
 ) -> Vec<IpcMessage> {
+    let observed_ms = Some(crate::sys::agents::now_unix_ms());
     let source = parse_source(source_opt);
     let src_id = match source {
         LiveSource::Antigravity => "antigravity",
@@ -1006,6 +1015,7 @@ pub fn parse_hook_stdin_messages(
         } else { act_id };
         return vec![IpcMessage::Activity {
             telemetry: AgentTelemetry { session: session.map(str::to_string), hook_event: Some(event_name.clone()), tool: tool_hint.map(str::to_string), ..AgentTelemetry::default() },
+            observed_ms,
             id: request_id,
             source: Some(src_id.to_string()),
             state: Some("waiting".to_string()),
@@ -1260,6 +1270,7 @@ pub fn parse_hook_stdin_messages(
     }
     vec![IpcMessage::Activity {
         telemetry,
+        observed_ms,
         id: act_id,
         source: Some(src_id.to_string()),
         state: Some(state_str.to_string()),

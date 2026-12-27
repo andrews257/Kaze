@@ -1971,23 +1971,23 @@ pub fn draw_agent_blob(
         // Per-agent top/side accessories
         match source {
             LiveSource::Codex => {
-                // Sleek matte-dark headphones with emerald accent rims (high contrast on cool-grey body)
+                // High-contrast emerald-mint headphones (stays crisp on OLED black, dark glass, and cool-grey body)
                 let band_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.11,
-                    g: 0.13,
-                    b: 0.18,
-                    a: base_color.a * 0.96,
-                })?;
-                let rim_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.24,
-                    g: 0.85,
-                    b: 0.56,
+                    r: 0.36,
+                    g: 0.88,
+                    b: 0.66,
                     a: base_color.a * 0.98,
                 })?;
+                let rim_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.76,
+                    g: 0.99,
+                    b: 0.89,
+                    a: base_color.a * 0.95,
+                })?;
                 let cup_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.10,
-                    g: 0.12,
-                    b: 0.16,
+                    r: 0.24,
+                    g: 0.78,
+                    b: 0.56,
                     a: base_color.a * 0.98,
                 })?;
                 let band = renderer.d2d_factory.CreatePathGeometry()?;
