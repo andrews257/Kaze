@@ -1,24 +1,12 @@
 <div align="center">
 
-<img src="assets/kaze-icon.png" alt="Kaze icon" width="120">
+<img src="assets/kaze-icon.png" alt="Kaze icon" width="128">
 
 # Kaze
 
-**A native Windows notch and control hub with a little soul — right at the top edge of your screen.**
+**A native Windows notch and control hub that lives at the top edge of your screen.**
 
-Collapsed, it's a tiny clock, battery, now-playing, focus-countdown, or live-agent pill. Expanded, it's a crisp dark-glass command center with **live coding-agent monitoring**, synced lyrics, weather, system stats, clipboard history, an app launcher, a drag-and-drop shelf, and a 3D wallpaper wheel.
-
-<p>
-  <img src="docs/blobs/antigravity.svg" alt="Antigravity blob" width="42" title="Antigravity">
-  <img src="docs/blobs/happy.svg" alt="Happy Claude blob" width="42" title="Claude">
-  <img src="docs/blobs/working.svg" alt="Working Codex blob" width="42" title="Codex">
-  <img src="docs/blobs/cursor.svg" alt="Cursor blob" width="42" title="Cursor">
-  <img src="docs/blobs/gemini.svg" alt="Gemini blob" width="42" title="Gemini">
-  <img src="docs/blobs/copilot.svg" alt="Copilot blob" width="42" title="Copilot">
-  <img src="docs/blobs/windsurf.svg" alt="Windsurf blob" width="42" title="Windsurf">
-  <img src="docs/blobs/terminal.svg" alt="Terminal blob" width="42" title="Terminal">
-  <img src="docs/blobs/sleeping.svg" alt="Sleeping Kaze blob" width="42" title="All quiet">
-</p>
+Collapsed, it is a tiny clock, battery, now-playing, focus-countdown, or live-agent pill, with quick feedback for brightness and volume adjustments. Expanded, it is a native control center with synced lyrics, weather, live stats, clipboard history, an app launcher, a drag-and-drop shelf, a 3D wallpaper wheel, and live coding-agent monitoring.
 
 [![Release](https://img.shields.io/github/v/release/andrews257/Kaze?include_prereleases&label=release)](https://github.com/andrews257/Kaze/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4)
@@ -32,24 +20,36 @@ Collapsed, it's a tiny clock, battery, now-playing, focus-countdown, or live-age
 
 <sub>Coming to the <b>Microsoft Store</b> in a few days! &nbsp;·&nbsp; <a href="https://github.com/andrews257/Kaze/releases/latest">Release notes</a></sub>
 
+<p>
+  <img src="docs/blobs/antigravity.svg" alt="Antigravity blob" width="32" title="Antigravity">
+  <img src="docs/blobs/happy.svg" alt="Happy Claude blob" width="32" title="Claude">
+  <img src="docs/blobs/working.svg" alt="Working Codex blob" width="32" title="Codex">
+  <img src="docs/blobs/cursor.svg" alt="Cursor blob" width="32" title="Cursor">
+  <img src="docs/blobs/gemini.svg" alt="Gemini blob" width="32" title="Gemini">
+  <img src="docs/blobs/copilot.svg" alt="Copilot blob" width="32" title="Copilot">
+  <img src="docs/blobs/windsurf.svg" alt="Windsurf blob" width="32" title="Windsurf">
+  <img src="docs/blobs/terminal.svg" alt="Terminal blob" width="32" title="Terminal">
+  <img src="docs/blobs/sleeping.svg" alt="Sleeping Kaze blob" width="32" title="All quiet">
+</p>
+
 </div>
 
-> **v0.4.0 is here** — meet **Live Agent Monitoring**: a redesigned **Working Station** dashboard with animated mascot blobs, session-aware approval cards, adaptive telemetry & timeline **Details**, hoverable rate-limit reset tooltips, spring-driven transitions, and 1-click **Settings → Integrations**. Every bug report and suggestion is welcome, even the smallest one.
+> **v0.4.0** adds a redesigned **Today → Live** dashboard for coding agents, session-aware approval cards, adaptive telemetry and timeline **Details**, hoverable rate-limit reset tooltips, spring-driven transitions, and 1-click **Settings → Integrations** — alongside everything Kaze already does. Every bug report and suggestion is welcome, even the smallest one.
 
 <div align="center">
-<img src="docs/screenshots/live-station.png" alt="Kaze Today Live Working Station in OLED Black mode" width="820">
+<img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
 </div>
 
 ---
 
 ## Table of contents
 
-- [Meet the Live Station](#meet-the-live-station)
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
 - [Two looks](#two-looks)
 - [Install](#install)
 - [Features](#features)
+  - [Live agent monitoring](#live-agent-monitoring)
 - [Using Kaze](#using-kaze)
   - [Adjustment shortcuts](#adjustment-shortcuts)
 - [Settings and customization](#settings-and-customization)
@@ -61,68 +61,15 @@ Collapsed, it's a tiny clock, battery, now-playing, focus-countdown, or live-age
 
 ---
 
-## Meet the Live Station
-
-<table>
-  <tr>
-    <td width="64" align="center"><img src="docs/blobs/working.svg" alt="Codex working" width="46"></td>
-    <td>
-      <b>Working Station</b><br>
-      Active coding sessions live in one structured dashboard: agent identity, project folder, active tool &amp; command, borderless token throughput (<code>Input</code>, <code>Output</code>, <code>Cached</code>), context &amp; emerald-green plan progress bars, and paired <code>5h</code> / <code>7d</code> rate-limit meters. Up to 2 rich cards per page with smooth paging and spring-driven slot reordering.
-    </td>
-  </tr>
-  <tr>
-    <td width="64" align="center"><img src="docs/blobs/happy.svg" alt="Claude done" width="46"></td>
-    <td>
-      <b>Approvals &amp; Adaptive Details</b><br>
-      Pending approvals jump straight to Page 1 with independent <b>Allow</b> / <b>Deny</b> actions and session-grouped counters (e.g., <code>3 approvals</code>). Open <b>Details</b> for an adaptive dashboard — circular context/plan ring, token cache-hit ratio, prominent <b>Project</b> &amp; <b>Session ID</b>, and a vertical <b>Timeline</b> feed.
-    </td>
-  </tr>
-  <tr>
-    <td width="64" align="center"><img src="docs/blobs/waiting.svg" alt="Antigravity waiting" width="46"></td>
-    <td>
-      <b>Agent Station</b><br>
-      Connected agents chill in the left dock as floating animated blobs — awake when their app window is actually open, peacefully napping when closed. Dual-arc rings show active <code>5h</code> and <code>7d</code> budgets; hover to reveal live reset countdowns.
-    </td>
-  </tr>
-</table>
-
-<div align="center">
-<table>
-  <tr>
-    <td align="center"><img src="docs/screenshots/agent-details.png" alt="Adaptive Agent Details dashboard showing context ring, token usage, rate limits, project and session ID" width="480"><br><sub><b>Details → Overview:</b> context ring, cache-hit ratio, rate limits &amp; session ID</sub></td>
-    <td align="center"><img src="docs/screenshots/integrations.png" alt="Settings Integrations page showing verified Codex and Antigravity agents" width="480"><br><sub><b>Settings → Integrations:</b> 1-click setup, verified badges &amp; live previews</sub></td>
-  </tr>
-</table>
-</div>
-
-### Supported agents
-
-Connect supported agents in **Settings → Integrations** — automatic 1-click hook installers write clean entries (with backups and a `Repair` button if your executable moves).
-
-| Agent | Integration | What shows up |
-|---|---|---|
-| <img src="docs/blobs/claude.svg" width="20" align="absmiddle"> **Claude** | 1-click hook (`~/.claude/settings.json`) | Live tools, progress, tokens, limits\*, approvals, focus |
-| <img src="docs/blobs/codex.svg" width="20" align="absmiddle"> **Codex** | 1-click hook (`~/.codex/hooks.json`) | Live tools, progress, tokens, limits, approvals, focus |
-| <img src="docs/blobs/antigravity.svg" width="20" align="absmiddle"> **Antigravity** | 1-click hook (`~/.gemini/config/hooks.json`) | Live tools, progress, focus |
-| <img src="docs/blobs/cursor.svg" width="20" align="absmiddle"> **Cursor** | 1-click hook (`~/.cursor/hooks.json`) | Live tools, focus |
-| <img src="docs/blobs/gemini.svg" width="20" align="absmiddle"> **Gemini** | 1-click hook (`~/.gemini/settings.json`) | Live tools, focus |
-| <img src="docs/blobs/copilot.svg" width="20" align="absmiddle"> **Copilot** | 1-click hook (`~/.copilot/hooks/kaze.json`) | Live tools, focus |
-| <img src="docs/blobs/windsurf.svg" width="20" align="absmiddle"> **Windsurf** | 1-click hook (`~/.codeium/windsurf/hooks.json`) | Live tools, focus |
-| <img src="docs/blobs/terminal.svg" width="20" align="absmiddle"> **Terminal / IPC** | Copyable PowerShell snippet | Command status &amp; custom alerts |
-
-<sub>\* Rate limits appear whenever reported by the agent or its local session files. Expired windows are automatically cleared.</sub>
-
----
-
 ## Highlights
 
 - **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
-- **Tiny.** The v0.4.0 executable is about **2.2 MB** and its installer is about **3.0 MB**. Main dependencies: `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
-- **Fluid, spring-driven motion.** Curved damped harmonic springs, tactile hover/press feedback, stretchy selection pills, eased gauges and rings, directional page slides, and lively agent blobs across the notch, Live station, Details, and Integrations.
+- **Tiny.** The v0.4.0 executable is about **2.2 MB** and its installer is about **3.0 MB**. The main dependencies are `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
+- **Fluid, spring-driven motion.** Curved damped harmonic springs, tactile hover/press feedback, stretchy selection pills, eased gauges and rings, and reactive audio visuals across the notch and expanded hub.
 - **Light on memory.** Lazy thumbnail loading, shared image data, bounded caches, ambient pacing for idle blobs, and releasing expanded-panel graphics resources when returning to the compact notch.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
 - **Two looks.** Liquid Glass (Windows Acrylic blur with layered dark glass) or OLED Black (a pure-black shell with subdued controls).
+- **Optional agent monitoring.** Today › Live tracks active coding sessions, approvals, available telemetry, and recent events for agents you connect in **Settings › Integrations**.
 - **Minimal anonymous version count.** No usage tracking or crash reporting. Kaze sends a one-time anonymous install/update ping with version information. See [Privacy](#privacy-and-network-use) for network requests, including optional feedback.
 
 ---
@@ -253,15 +200,64 @@ After updating, a one-time **What's new** card greets you on the next expansion 
 - **Per-track timing nudge** in 0.5 s steps (up to ±10 s), remembered for each track.
 - Skipping tracks while in compact lyrics mode keeps the notch visible for up to 12 seconds while the next lyrics load. The expanded Lyrics tab remains available while media is active and returns to the last non-Lyrics tab when appropriate.
 
-### Today & Live
+### Today
 
-- **Live card** shows a gently breathing sleeping mascot when everything is quiet, or your highest-priority active coding agent. Click it to open **Today → Live**.
-- **Working Station** keeps one clean dashboard card per active session (2 per page, approvals pinned first with `Allow`/`Deny`, calm emerald-green plan progress bars, spring-driven slot reordering, and a `Focus` button that brings the agent's window to the front or shows a toast if closed).
-- **Agent Station** displays resting connected agents as animated floating blobs — awake only when a real visible window is open — with dual-arc rate-limit rings and hover reset-time tooltips.
-- **Adaptive Details & Timeline** adapt cleanly to whatever telemetry each agent provides, highlighting **Project** and **Session ID**, token counts with cache-hit ratio, active rate limits, and a vertical event timeline.
 - Weather from [Open-Meteo](https://open-meteo.com): temperature (click to switch °C / °F), conditions, feels-like and wind, with city search autocomplete, a reload sync animation, a last-updated timestamp, and an Open-Meteo attribution toggle. Refreshes every 30 minutes.
 - Focus timer with a dedicated view, configurable multi-phase focus/break sessions, animated controls and countdowns, break alerts, an optional completion sound, and a compact countdown page that stays visible while paused. The saved focus or break phase and remaining time are restored in a paused state when Kaze restarts.
 - To-dos saved locally.
+- **Live card** showing a gently breathing sleeping blob when everything is quiet, or your highest-priority active coding agent. Click it to open **Live agent monitoring** below.
+
+### Live agent monitoring
+
+<table>
+  <tr>
+    <td width="64" align="center"><img src="docs/blobs/working.svg" alt="Codex working" width="46"></td>
+    <td>
+      <b>Working Station</b><br>
+      Active coding sessions live in one structured dashboard: agent identity, project folder, active tool &amp; command, borderless token throughput (<code>Input</code>, <code>Output</code>, <code>Cached</code>), context &amp; emerald-green plan progress bars, and paired <code>5h</code> / <code>7d</code> rate-limit meters. Up to 2 rich cards per page with smooth paging and spring-driven slot reordering.
+    </td>
+  </tr>
+  <tr>
+    <td width="64" align="center"><img src="docs/blobs/happy.svg" alt="Claude done" width="46"></td>
+    <td>
+      <b>Approvals &amp; Adaptive Details</b><br>
+      Pending approvals jump straight to Page 1 with independent <b>Allow</b> / <b>Deny</b> actions and session-grouped counters (e.g., <code>3 approvals</code>). Open <b>Details</b> for an adaptive dashboard — circular context/plan ring, token cache-hit ratio, prominent <b>Project</b> &amp; <b>Session ID</b>, and a vertical <b>Timeline</b> feed.
+    </td>
+  </tr>
+  <tr>
+    <td width="64" align="center"><img src="docs/blobs/waiting.svg" alt="Antigravity waiting" width="46"></td>
+    <td>
+      <b>Agent Station</b><br>
+      Connected agents chill in the left dock as floating animated blobs — awake only when a real visible window is open, peacefully napping when closed. Dual-arc rings show active <code>5h</code> and <code>7d</code> budgets; hover to reveal live reset countdowns.
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+<img src="docs/screenshots/live-station.png" alt="Kaze Today Live Working Station in OLED Black mode" width="820">
+<br><br>
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/agent-details.png" alt="Adaptive Agent Details dashboard showing context ring, token usage, rate limits, project and session ID" width="480"><br><sub><b>Details → Overview:</b> context ring, cache-hit ratio, rate limits &amp; session ID</sub></td>
+    <td align="center"><img src="docs/screenshots/integrations.png" alt="Settings Integrations page showing verified Codex and Antigravity agents" width="480"><br><sub><b>Settings → Integrations:</b> 1-click setup, verified badges &amp; live previews</sub></td>
+  </tr>
+</table>
+</div>
+
+Connect supported agents in **Settings → Integrations** — automatic 1-click hook installers write clean entries (with backups and a `Repair` button if your executable moves).
+
+| Agent | Integration | What shows up |
+|---|---|---|
+| <img src="docs/blobs/claude.svg" width="20" align="absmiddle"> **Claude** | 1-click hook (`~/.claude/settings.json`) | Live tools, progress, tokens, limits\*, approvals, focus |
+| <img src="docs/blobs/codex.svg" width="20" align="absmiddle"> **Codex** | 1-click hook (`~/.codex/hooks.json`) | Live tools, progress, tokens, limits, approvals, focus |
+| <img src="docs/blobs/antigravity.svg" width="20" align="absmiddle"> **Antigravity** | 1-click hook (`~/.gemini/config/hooks.json`) | Live tools, progress, focus |
+| <img src="docs/blobs/cursor.svg" width="20" align="absmiddle"> **Cursor** | 1-click hook (`~/.cursor/hooks.json`) | Live tools, focus |
+| <img src="docs/blobs/gemini.svg" width="20" align="absmiddle"> **Gemini** | 1-click hook (`~/.gemini/settings.json`) | Live tools, focus |
+| <img src="docs/blobs/copilot.svg" width="20" align="absmiddle"> **Copilot** | 1-click hook (`~/.copilot/hooks/kaze.json`) | Live tools, focus |
+| <img src="docs/blobs/windsurf.svg" width="20" align="absmiddle"> **Windsurf** | 1-click hook (`~/.codeium/windsurf/hooks.json`) | Live tools, focus |
+| <img src="docs/blobs/terminal.svg" width="20" align="absmiddle"> **Terminal / IPC** | Copyable PowerShell snippet | Command status &amp; custom alerts |
+
+<sub>\* Rate limits appear whenever reported by the agent or its local session files. Expired windows are automatically cleared.</sub>
 
 ### Stats
 
