@@ -89,11 +89,11 @@ pub fn draw_clipboard_tab(
     let total_h =
         total_rows as f32 * CARD_HEIGHT + (total_rows.saturating_sub(1) as f32) * CARD_ROW_GAP;
     let max_scroll = (total_h - list_rect.h).max(0.0);
-    state.clip_max_scroll = max_scroll;
-    state.clip_scroll_target = state.clip_scroll_target.clamp(0.0, max_scroll);
-    state.clip_scroll_anim = state.clip_scroll_anim.clamp(0.0, max_scroll);
+    state.clip_scroll.max = max_scroll;
+    state.clip_scroll.target = state.clip_scroll.target.clamp(0.0, max_scroll);
+    state.clip_scroll.anim = state.clip_scroll.anim.clamp(0.0, max_scroll);
 
-    let scroll = state.clip_scroll_anim;
+    let scroll = state.clip_scroll.anim;
     let gutter = if max_scroll > 0.5 { 10.0 } else { 0.0 };
     let card_w = ((list_rect.w - gutter - CARD_COL_GAP) * 0.5).max(160.0);
     let now_unix = SystemTime::now()
@@ -131,9 +131,9 @@ pub fn draw_clipboard_tab(
 }
 
 fn reset_scroll(state: &mut AppState) {
-    state.clip_max_scroll = 0.0;
-    state.clip_scroll_target = 0.0;
-    state.clip_scroll_anim = 0.0;
+    state.clip_scroll.max = 0.0;
+    state.clip_scroll.target = 0.0;
+    state.clip_scroll.anim = 0.0;
 }
 
 fn draw_search_box(

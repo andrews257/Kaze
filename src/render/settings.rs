@@ -810,17 +810,17 @@ impl SettingsView<'_> {
         let mon_h = 40.0 + (mon_rows as f32) * mon_stride;
         let total_h = vis_h + GAP + startup_h + GAP + hk_h + GAP + adjustments_h + GAP + mon_h;
 
-        state.behavior_max_scroll = (total_h - page.h).max(0.0);
-        state.behavior_scroll_target = state
-            .behavior_scroll_target
-            .clamp(0.0, state.behavior_max_scroll);
+        state.behavior_scroll.max = (total_h - page.h).max(0.0);
+        state.behavior_scroll.target = state
+            .behavior_scroll.target
+            .clamp(0.0, state.behavior_scroll.max);
         let scroll = state
-            .behavior_scroll_anim
-            .clamp(0.0, state.behavior_max_scroll);
+            .behavior_scroll.anim
+            .clamp(0.0, state.behavior_scroll.max);
 
         let top_y = page.y - scroll;
 
-        let res = r.scroll_fade_v(page, scroll, state.behavior_max_scroll, || -> Result<()> {
+        let res = r.scroll_fade_v(page, scroll, state.behavior_scroll.max, || -> Result<()> {
             let visibility = RectF::new(page.x, top_y, page.w, vis_h);
             self.panel(visibility)?;
             self.label("Visibility", RectF::new(x, top_y + 6.0, w, 22.0))?;
@@ -1675,17 +1675,17 @@ impl SettingsView<'_> {
             + GAP
             + history_card_h;
 
-        state.feedback_max_scroll = (total_h - page.h).max(0.0);
-        state.feedback_scroll_target = state
-            .feedback_scroll_target
-            .clamp(0.0, state.feedback_max_scroll);
-        state.feedback_scroll_anim = state.feedback_scroll_anim.clamp(0.0, state.feedback_max_scroll);
-        let scroll = state.feedback_scroll_anim;
+        state.feedback_scroll.max = (total_h - page.h).max(0.0);
+        state.feedback_scroll.target = state
+            .feedback_scroll.target
+            .clamp(0.0, state.feedback_scroll.max);
+        state.feedback_scroll.anim = state.feedback_scroll.anim.clamp(0.0, state.feedback_scroll.max);
+        let scroll = state.feedback_scroll.anim;
 
         let mut cur_y = page.y - scroll;
 
         let hit_start = state.hit_regions.len();
-        let res = r.scroll_fade_v(page, scroll, state.feedback_max_scroll, || -> Result<()> {
+        let res = r.scroll_fade_v(page, scroll, state.feedback_scroll.max, || -> Result<()> {
             // 1. Unread developer reply, with the acknowledgement after the
             // complete message so long replies can be read before dismissing.
             if let Some((key, report, reply, summary)) = &unread {

@@ -611,17 +611,9 @@ impl AppState {
 
         // Smooth momentum scrolling
         let k_scroll = 1.0 - (-22.0 * dt).exp();
-        let scroll_step = |anim: &mut f32, target: f32| -> bool {
-            let prev = *anim;
-            *anim += (target - *anim) * k_scroll;
-            if (*anim - target).abs() <= 0.25 {
-                *anim = target;
-            }
-            (*anim - prev).abs() > 0.01
-        };
-        any_moved |= scroll_step(&mut self.picker_scroll_anim, self.picker_scroll_target);
-        any_moved |= scroll_step(&mut self.audio_out_scroll_anim, self.audio_out_scroll_target);
-        any_moved |= scroll_step(&mut self.audio_in_scroll_anim, self.audio_in_scroll_target);
+        any_moved |= self.picker_scroll.step(k_scroll);
+        any_moved |= self.audio_out_scroll.step(k_scroll);
+        any_moved |= self.audio_in_scroll.step(k_scroll);
 
         // Animate Audio & Devices sliding active highlights and per-device tint/checkmarks.
         if self.controls_view == ControlsSubView::AudioPicker || self.audio_picker_is_animating() {
@@ -675,12 +667,12 @@ impl AppState {
                 });
             }
         }
-        any_moved |= scroll_step(&mut self.clip_scroll_anim, self.clip_scroll_target);
-        any_moved |= scroll_step(&mut self.feedback_scroll_anim, self.feedback_scroll_target);
-        any_moved |= scroll_step(&mut self.behavior_scroll_anim, self.behavior_scroll_target);
-        any_moved |= scroll_step(&mut self.todo_scroll_anim, self.todo_scroll_target);
-        any_moved |= scroll_step(&mut self.apps_scroll_anim, self.apps_scroll_target);
-        any_moved |= scroll_step(&mut self.shelf_scroll_anim, self.shelf_scroll_target);
+        any_moved |= self.clip_scroll.step(k_scroll);
+        any_moved |= self.feedback_scroll.step(k_scroll);
+        any_moved |= self.behavior_scroll.step(k_scroll);
+        any_moved |= self.todo_scroll.step(k_scroll);
+        any_moved |= self.apps_scroll.step(k_scroll);
+        any_moved |= self.shelf_scroll.step(k_scroll);
 
         // Smooth damped spring for the 3D wallpaper wheel (in slot units)
         if let Some(snap_at) = self.wp_snap_at {

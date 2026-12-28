@@ -3162,9 +3162,9 @@ fn draw_today_main(
     );
 
     if todos.is_empty() {
-        state.todo_max_scroll = 0.0;
-        state.todo_scroll_target = 0.0;
-        state.todo_scroll_anim = 0.0;
+        state.todo_scroll.max = 0.0;
+        state.todo_scroll.target = 0.0;
+        state.todo_scroll.anim = 0.0;
         renderer.draw_text(
             "No tasks yet — add one above",
             &renderer.font_small,
@@ -3180,11 +3180,11 @@ fn draw_today_main(
     let total = todos.len();
     let total_h = total as f32 * row_h + (total.saturating_sub(1) as f32) * gap;
     let max_scroll = (total_h - list_rect.h).max(0.0);
-    state.todo_max_scroll = max_scroll;
-    state.todo_scroll_target = state.todo_scroll_target.clamp(0.0, max_scroll);
-    state.todo_scroll_anim = state.todo_scroll_anim.clamp(0.0, max_scroll);
+    state.todo_scroll.max = max_scroll;
+    state.todo_scroll.target = state.todo_scroll.target.clamp(0.0, max_scroll);
+    state.todo_scroll.anim = state.todo_scroll.anim.clamp(0.0, max_scroll);
 
-    let scroll = state.todo_scroll_anim;
+    let scroll = state.todo_scroll.anim;
     let row_w = list_rect.w - if max_scroll > 0.5 { 8.0 } else { 0.0 };
 
     let items_snapshot: Vec<(u64, String, bool)> =

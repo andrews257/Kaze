@@ -155,9 +155,9 @@ pub fn draw_shelf_tab(
     );
 
     if items.is_empty() {
-        state.shelf_max_scroll = 0.0;
-        state.shelf_scroll_target = 0.0;
-        state.shelf_scroll_anim = 0.0;
+        state.shelf_scroll.max = 0.0;
+        state.shelf_scroll.target = 0.0;
+        state.shelf_scroll.anim = 0.0;
         let pulse = if state.shelf_drag_hover {
             0.55 + 0.45 * (state.pulse_phase.sin() * 0.5 + 0.5)
         } else {
@@ -215,11 +215,11 @@ pub fn draw_shelf_tab(
     let total_h = rows as f32 * tile_h + (rows.saturating_sub(1) as f32) * gap;
     let max_scroll = (total_h - zone_rect.h).max(0.0);
 
-    state.shelf_max_scroll = max_scroll;
-    state.shelf_scroll_target = state.shelf_scroll_target.clamp(0.0, max_scroll);
-    state.shelf_scroll_anim = state.shelf_scroll_anim.clamp(0.0, max_scroll);
+    state.shelf_scroll.max = max_scroll;
+    state.shelf_scroll.target = state.shelf_scroll.target.clamp(0.0, max_scroll);
+    state.shelf_scroll.anim = state.shelf_scroll.anim.clamp(0.0, max_scroll);
 
-    let scroll = state.shelf_scroll_anim;
+    let scroll = state.shelf_scroll.anim;
     let usable_w = zone_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
     let tile_w = (usable_w - gap * (cols as f32 - 1.0)) / cols as f32;
 

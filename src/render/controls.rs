@@ -1220,7 +1220,7 @@ fn draw_wifi_picker(
 
     if !wifi_on {
         if interactive {
-            state.picker_max_scroll = 0.0;
+            state.picker_scroll.max = 0.0;
         }
         draw_picker_empty(renderer, tokens, list_rect, "Wi-Fi is turned off")?;
         return draw_picker_empty(
@@ -1232,7 +1232,7 @@ fn draw_wifi_picker(
     }
     if state.live.wifi_networks.is_empty() {
         if interactive {
-            state.picker_max_scroll = 0.0;
+            state.picker_scroll.max = 0.0;
         }
         draw_picker_empty(
             renderer,
@@ -1280,12 +1280,12 @@ fn draw_wifi_picker(
     let max_scroll = (total_h - list_rect.h).max(0.0);
 
     if interactive {
-        state.picker_max_scroll = max_scroll;
-        state.picker_scroll_target = state.picker_scroll_target.clamp(0.0, max_scroll);
-        state.picker_scroll_anim = state.picker_scroll_anim.clamp(0.0, max_scroll);
+        state.picker_scroll.max = max_scroll;
+        state.picker_scroll.target = state.picker_scroll.target.clamp(0.0, max_scroll);
+        state.picker_scroll.anim = state.picker_scroll.anim.clamp(0.0, max_scroll);
     }
 
-    let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
+    let scroll = state.picker_scroll.anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
     renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
@@ -1683,7 +1683,7 @@ fn draw_bt_picker(
 
     if !bt_on {
         if interactive {
-            state.picker_max_scroll = 0.0;
+            state.picker_scroll.max = 0.0;
         }
         draw_picker_empty(renderer, tokens, list_rect, "Bluetooth is turned off")?;
         return draw_picker_empty(
@@ -1695,7 +1695,7 @@ fn draw_bt_picker(
     }
     if state.live.bt_devices.is_empty() {
         if interactive {
-            state.picker_max_scroll = 0.0;
+            state.picker_scroll.max = 0.0;
         }
         draw_picker_empty(
             renderer,
@@ -1746,12 +1746,12 @@ fn draw_bt_picker(
     let max_scroll = (total_h - list_rect.h).max(0.0);
 
     if interactive {
-        state.picker_max_scroll = max_scroll;
-        state.picker_scroll_target = state.picker_scroll_target.clamp(0.0, max_scroll);
-        state.picker_scroll_anim = state.picker_scroll_anim.clamp(0.0, max_scroll);
+        state.picker_scroll.max = max_scroll;
+        state.picker_scroll.target = state.picker_scroll.target.clamp(0.0, max_scroll);
+        state.picker_scroll.anim = state.picker_scroll.anim.clamp(0.0, max_scroll);
     }
 
-    let scroll = state.picker_scroll_anim.clamp(0.0, max_scroll);
+    let scroll = state.picker_scroll.anim.clamp(0.0, max_scroll);
     let row_w = list_rect.w - if max_scroll > 0.5 { 10.0 } else { 0.0 };
 
     renderer.scroll_fade_v(list_rect, scroll, max_scroll, || {
@@ -2153,14 +2153,14 @@ fn draw_audio_picker(
         out_active_idx.is_some(),
         out_pill_span,
         false,
-        state.audio_out_scroll_anim,
+        state.audio_out_scroll.anim,
         "No active output devices",
         interactive,
     )?;
     if interactive {
-        state.audio_out_max_scroll = out_max;
-        state.audio_out_scroll_target = state.audio_out_scroll_target.clamp(0.0, out_max);
-        state.audio_out_scroll_anim = out_scroll;
+        state.audio_out_scroll.max = out_max;
+        state.audio_out_scroll.target = state.audio_out_scroll.target.clamp(0.0, out_max);
+        state.audio_out_scroll.anim = out_scroll;
     }
 
     let (in_max, in_scroll) = draw_audio_device_column(
@@ -2172,14 +2172,14 @@ fn draw_audio_picker(
         in_active_idx.is_some(),
         in_pill_span,
         true,
-        state.audio_in_scroll_anim,
+        state.audio_in_scroll.anim,
         "No active microphones",
         interactive,
     )?;
     if interactive {
-        state.audio_in_max_scroll = in_max;
-        state.audio_in_scroll_target = state.audio_in_scroll_target.clamp(0.0, in_max);
-        state.audio_in_scroll_anim = in_scroll;
+        state.audio_in_scroll.max = in_max;
+        state.audio_in_scroll.target = state.audio_in_scroll.target.clamp(0.0, in_max);
+        state.audio_in_scroll.anim = in_scroll;
     }
 
     Ok(())

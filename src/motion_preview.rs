@@ -454,14 +454,14 @@ unsafe fn preview_feedback_replies(hwnd: HWND, renderer: &mut GlassRenderer, mon
         ).unwrap();
         let card_h = 42.0 + long.height + 12.0 + summary.height.max(26.0) + 14.0;
         let page_h = state.panel_size().1 - crate::theme::metrics::NAV_BAR_HEIGHT - 22.0 - 48.0;
-        state.feedback_scroll_target = (card_h - page_h + 10.0).max(0.0);
-        state.feedback_scroll_anim = state.feedback_scroll_target;
+        state.feedback_scroll.target = (card_h - page_h + 10.0).max(0.0);
+        state.feedback_scroll.anim = state.feedback_scroll.target;
         renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
         let _ = DwmFlush();
         assert!(state.hit_regions.iter().any(|r| r.action == HitAction::DismissFeedbackReply(key)));
         assert!(state.feedback_store.mark_reply_seen(key));
-        state.feedback_scroll_target = 0.0;
-        state.feedback_scroll_anim = 0.0;
+        state.feedback_scroll.target = 0.0;
+        state.feedback_scroll.anim = 0.0;
         renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
 
         let key = state.feedback_store.unread_reply_report().unwrap().reply_key().unwrap();
@@ -470,17 +470,17 @@ unsafe fn preview_feedback_replies(hwnd: HWND, renderer: &mut GlassRenderer, mon
         assert!(state.feedback_store.mark_reply_seen(key));
         assert!(!state.feedback_store.has_unread_reply());
 
-        state.feedback_scroll_target = 318.0;
-        state.feedback_scroll_anim = 318.0;
+        state.feedback_scroll.target = 318.0;
+        state.feedback_scroll.anim = 318.0;
         renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
         let _ = DwmFlush();
         assert!(!state.hit_regions.iter().any(|r| matches!(r.action, HitAction::DismissFeedbackReply(_))));
-        assert!(state.feedback_max_scroll > page_h);
+        assert!(state.feedback_scroll.max > page_h);
         println!("Feedback reply rendered in {:?} history", mode);
         hold_preview_frame();
 
-        state.feedback_scroll_target = state.feedback_max_scroll;
-        state.feedback_scroll_anim = state.feedback_max_scroll;
+        state.feedback_scroll.target = state.feedback_scroll.max;
+        state.feedback_scroll.anim = state.feedback_scroll.max;
         renderer.render_and_present(hwnd, &mut state, monitor, scale).unwrap();
         assert!(state.hit_regions.iter().any(|r| r.action == HitAction::ToggleSaveFeedbackReport(2)));
     }

@@ -895,8 +895,8 @@ unsafe extern "system" fn wnd_proc(
                         let changed = rt.state.feedback_store.apply_replies(&replies);
                         if changed {
                             rt.state.feedback_store.save();
-                            rt.state.feedback_scroll_target = 0.0;
-                            rt.state.feedback_scroll_anim = 0.0;
+                            rt.state.feedback_scroll.target = 0.0;
+                            rt.state.feedback_scroll.anim = 0.0;
                             if !rt.state.expanded {
                                 rt.state.trigger_dev_msg_banner(3800);
                             }
@@ -1035,16 +1035,16 @@ unsafe extern "system" fn wnd_proc(
                         (pos, rt.state.audio_in_list_rect),
                         (Some((mx, my)), Some(r)) if r.contains(mx, my)
                     );
-                    if over_out && rt.state.audio_out_max_scroll > 0.5 {
-                        rt.state.audio_out_scroll_target = (rt.state.audio_out_scroll_target
+                    if over_out && rt.state.audio_out_scroll.max > 0.5 {
+                        rt.state.audio_out_scroll.target = (rt.state.audio_out_scroll.target
                             + notches * 52.0)
-                            .clamp(0.0, rt.state.audio_out_max_scroll);
+                            .clamp(0.0, rt.state.audio_out_scroll.max);
                         rt.state.dirty = true;
                         ensure_anim_timer(rt);
-                    } else if over_in && rt.state.audio_in_max_scroll > 0.5 {
-                        rt.state.audio_in_scroll_target = (rt.state.audio_in_scroll_target
+                    } else if over_in && rt.state.audio_in_scroll.max > 0.5 {
+                        rt.state.audio_in_scroll.target = (rt.state.audio_in_scroll.target
                             + notches * 52.0)
-                            .clamp(0.0, rt.state.audio_in_max_scroll);
+                            .clamp(0.0, rt.state.audio_in_scroll.max);
                         rt.state.dirty = true;
                         ensure_anim_timer(rt);
                     }
@@ -1052,40 +1052,40 @@ unsafe extern "system" fn wnd_proc(
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Controls
                     && rt.state.controls_view != ControlsSubView::Main
-                    && rt.state.picker_max_scroll > 0.5
+                    && rt.state.picker_scroll.max > 0.5
                 {
-                    rt.state.picker_scroll_target = (rt.state.picker_scroll_target
+                    rt.state.picker_scroll.target = (rt.state.picker_scroll.target
                         + notches * 52.0)
-                        .clamp(0.0, rt.state.picker_max_scroll);
+                        .clamp(0.0, rt.state.picker_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Clipboard
-                    && rt.state.clip_max_scroll > 0.5
+                    && rt.state.clip_scroll.max > 0.5
                 {
-                    rt.state.clip_scroll_target = (rt.state.clip_scroll_target + notches * 56.0)
-                        .clamp(0.0, rt.state.clip_max_scroll);
+                    rt.state.clip_scroll.target = (rt.state.clip_scroll.target + notches * 56.0)
+                        .clamp(0.0, rt.state.clip_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
                     && rt.state.settings_open
                     && rt.state.settings_section == SettingsSection::Feedback
-                    && rt.state.feedback_max_scroll > 0.5
+                    && rt.state.feedback_scroll.max > 0.5
                 {
-                    rt.state.feedback_scroll_target = (rt.state.feedback_scroll_target
+                    rt.state.feedback_scroll.target = (rt.state.feedback_scroll.target
                         + notches * 48.0)
-                        .clamp(0.0, rt.state.feedback_max_scroll);
+                        .clamp(0.0, rt.state.feedback_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
                     && rt.state.settings_open
                     && rt.state.settings_section == SettingsSection::Behavior
-                    && rt.state.behavior_max_scroll > 0.5
+                    && rt.state.behavior_scroll.max > 0.5
                 {
-                    rt.state.behavior_scroll_target = (rt.state.behavior_scroll_target
+                    rt.state.behavior_scroll.target = (rt.state.behavior_scroll.target
                         + notches * 48.0)
-                        .clamp(0.0, rt.state.behavior_max_scroll);
+                        .clamp(0.0, rt.state.behavior_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
@@ -1136,19 +1136,19 @@ unsafe extern "system" fn wnd_proc(
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Today
                     && rt.state.today_view == TodaySubView::Main
-                    && rt.state.todo_max_scroll > 0.5
+                    && rt.state.todo_scroll.max > 0.5
                 {
-                    rt.state.todo_scroll_target = (rt.state.todo_scroll_target + notches * 42.0)
-                        .clamp(0.0, rt.state.todo_max_scroll);
+                    rt.state.todo_scroll.target = (rt.state.todo_scroll.target + notches * 42.0)
+                        .clamp(0.0, rt.state.todo_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Apps
-                    && rt.state.apps_max_scroll > 0.5
+                    && rt.state.apps_scroll.max > 0.5
                 {
-                    rt.state.apps_scroll_target = (rt.state.apps_scroll_target + notches * 64.0)
-                        .clamp(0.0, rt.state.apps_max_scroll);
+                    rt.state.apps_scroll.target = (rt.state.apps_scroll.target + notches * 64.0)
+                        .clamp(0.0, rt.state.apps_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
@@ -1167,10 +1167,10 @@ unsafe extern "system" fn wnd_proc(
                 } else if rt.state.expanded
                     && !rt.state.settings_open
                     && rt.state.active_tab == TabId::Shelf
-                    && rt.state.shelf_max_scroll > 0.5
+                    && rt.state.shelf_scroll.max > 0.5
                 {
-                    rt.state.shelf_scroll_target = (rt.state.shelf_scroll_target + notches * 64.0)
-                        .clamp(0.0, rt.state.shelf_max_scroll);
+                    rt.state.shelf_scroll.target = (rt.state.shelf_scroll.target + notches * 64.0)
+                        .clamp(0.0, rt.state.shelf_scroll.max);
                     rt.state.dirty = true;
                     ensure_anim_timer(rt);
                 } else if rt.state.expanded
@@ -1553,8 +1553,8 @@ unsafe extern "system" fn wnd_proc(
                         }
                         5 => {
                             if rt.state.text_edit.insert_str(&mut rt.state.clip_search, s, 64) {
-                                rt.state.clip_scroll_target = 0.0;
-                                rt.state.clip_scroll_anim = 0.0;
+                                rt.state.clip_scroll.target = 0.0;
+                                rt.state.clip_scroll.anim = 0.0;
                                 rt.state.dirty = true;
                             }
                         }
@@ -1565,8 +1565,8 @@ unsafe extern "system" fn wnd_proc(
                         }
                         7 => {
                             if rt.state.text_edit.insert_str(&mut rt.state.apps_search, s, 48) {
-                                rt.state.apps_scroll_target = 0.0;
-                                rt.state.apps_scroll_anim = 0.0;
+                                rt.state.apps_scroll.target = 0.0;
+                                rt.state.apps_scroll.anim = 0.0;
                                 rt.state.dirty = true;
                             }
                         }
@@ -1687,8 +1687,8 @@ unsafe extern "system" fn wnd_proc(
                         let text = std::mem::take(&mut rt.state.todo_buffer);
                         rt.state.text_edit.reset_to(0);
                         if !text.trim().is_empty() {
-                            rt.state.todo_scroll_target = 0.0;
-                            rt.state.todo_scroll_anim = 0.0;
+                            rt.state.todo_scroll.target = 0.0;
+                            rt.state.todo_scroll.anim = 0.0;
                             let _ = rt.worker.tx.send(SystemCommand::AddTodo(text));
                         }
                         rt.state.dirty = true;
@@ -2764,12 +2764,12 @@ fn handle_common_text_keydown(
                 schedule_city_search(rt);
             }
             5 => {
-                rt.state.clip_scroll_target = 0.0;
-                rt.state.clip_scroll_anim = 0.0;
+                rt.state.clip_scroll.target = 0.0;
+                rt.state.clip_scroll.anim = 0.0;
             }
             7 => {
-                rt.state.apps_scroll_target = 0.0;
-                rt.state.apps_scroll_anim = 0.0;
+                rt.state.apps_scroll.target = 0.0;
+                rt.state.apps_scroll.anim = 0.0;
             }
             _ => {}
         }
@@ -3163,8 +3163,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::SelectSettingsSection(section) => {
             rt.state.select_settings_section(section);
             if section == SettingsSection::Feedback {
-                rt.state.feedback_scroll_target = 0.0;
-                rt.state.feedback_scroll_anim = 0.0;
+                rt.state.feedback_scroll.target = 0.0;
+                rt.state.feedback_scroll.anim = 0.0;
                 maybe_check_feedback_replies(rt, true);
             } else if section == SettingsSection::Integrations {
                 rt.state.refresh_integration_status();
@@ -3197,8 +3197,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             if rt.state.feedback_store.mark_reply_seen(key) {
                 rt.state.feedback_store.save();
             }
-            rt.state.feedback_scroll_target = 0.0;
-            rt.state.feedback_scroll_anim = 0.0;
+            rt.state.feedback_scroll.target = 0.0;
+            rt.state.feedback_scroll.anim = 0.0;
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -3648,8 +3648,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.begin_view_change();
                 rt.state.controls_view = ControlsSubView::WifiPicker;
             }
-            rt.state.picker_scroll_target = 0.0;
-            rt.state.picker_scroll_anim = 0.0;
+            rt.state.picker_scroll.target = 0.0;
+            rt.state.picker_scroll.anim = 0.0;
             rt.state.selected_wifi_ssid = None;
             rt.state.wifi_password.clear();
             rt.state.wifi_password_active = false;
@@ -3667,8 +3667,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.begin_view_change();
                 rt.state.controls_view = ControlsSubView::BluetoothPicker;
             }
-            rt.state.picker_scroll_target = 0.0;
-            rt.state.picker_scroll_anim = 0.0;
+            rt.state.picker_scroll.target = 0.0;
+            rt.state.picker_scroll.anim = 0.0;
             rt.state.selected_bluetooth_address = None;
             rt.state.spring_picker_detail.set(0.0);
             rt.state.live.picker_scanning = true;
@@ -3682,12 +3682,12 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.begin_view_change();
                 rt.state.controls_view = ControlsSubView::AudioPicker;
             }
-            rt.state.picker_scroll_target = 0.0;
-            rt.state.picker_scroll_anim = 0.0;
-            rt.state.audio_out_scroll_target = 0.0;
-            rt.state.audio_out_scroll_anim = 0.0;
-            rt.state.audio_in_scroll_target = 0.0;
-            rt.state.audio_in_scroll_anim = 0.0;
+            rt.state.picker_scroll.target = 0.0;
+            rt.state.picker_scroll.anim = 0.0;
+            rt.state.audio_out_scroll.target = 0.0;
+            rt.state.audio_out_scroll.anim = 0.0;
+            rt.state.audio_in_scroll.target = 0.0;
+            rt.state.audio_in_scroll.anim = 0.0;
             rt.state.audio_out_pill_init = false;
             rt.state.audio_in_pill_init = false;
             rt.state.live.picker_scanning = true;
@@ -3701,9 +3701,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 rt.state.begin_view_change();
                 rt.state.controls_view = ControlsSubView::Main;
             }
-            rt.state.picker_scroll_target = 0.0;
-            rt.state.audio_out_scroll_target = 0.0;
-            rt.state.audio_in_scroll_target = 0.0;
+            rt.state.picker_scroll.target = 0.0;
+            rt.state.audio_out_scroll.target = 0.0;
+            rt.state.audio_in_scroll.target = 0.0;
             rt.state.wifi_password.clear();
             rt.state.wifi_password_active = false;
             rt.state.wifi_password_visible = false;
@@ -4085,24 +4085,24 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::ClearClipSearch => {
             rt.state.clip_search.clear();
-            rt.state.clip_scroll_target = 0.0;
-            rt.state.clip_scroll_anim = 0.0;
+            rt.state.clip_scroll.target = 0.0;
+            rt.state.clip_scroll.anim = 0.0;
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
         HitAction::SetClipFilter(filter) => {
             rt.state.clip_filter = filter;
             rt.state.clip_search_active = false;
-            rt.state.clip_scroll_target = 0.0;
-            rt.state.clip_scroll_anim = 0.0;
+            rt.state.clip_scroll.target = 0.0;
+            rt.state.clip_scroll.anim = 0.0;
             set_no_activate(rt.hwnd, true);
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
         HitAction::ClearUnpinnedClips => {
             rt.state.clip_search_active = false;
-            rt.state.clip_scroll_target = 0.0;
-            rt.state.clip_scroll_anim = 0.0;
+            rt.state.clip_scroll.target = 0.0;
+            rt.state.clip_scroll.anim = 0.0;
             set_no_activate(rt.hwnd, true);
             let _ = rt.worker.tx.send(SystemCommand::ClearUnpinnedClips);
         }
@@ -4237,8 +4237,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             let _ = rt.worker.tx.send(SystemCommand::DeleteTodo(id));
         }
         HitAction::ClearDoneTodos => {
-            rt.state.todo_scroll_target = 0.0;
-            rt.state.todo_scroll_anim = 0.0;
+            rt.state.todo_scroll.target = 0.0;
+            rt.state.todo_scroll.anim = 0.0;
             let _ = rt.worker.tx.send(SystemCommand::ClearDoneTodos);
         }
         HitAction::FocusAppsSearch => {
@@ -4252,8 +4252,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::ClearAppsSearch => {
             rt.state.apps_search.clear();
-            rt.state.apps_scroll_target = 0.0;
-            rt.state.apps_scroll_anim = 0.0;
+            rt.state.apps_scroll.target = 0.0;
+            rt.state.apps_scroll.anim = 0.0;
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
@@ -4403,8 +4403,8 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         HitAction::ClearShelf => {
             rt.shelf_drag_pending = None;
             rt.state.shelf_selected.clear();
-            rt.state.shelf_scroll_target = 0.0;
-            rt.state.shelf_scroll_anim = 0.0;
+            rt.state.shelf_scroll.target = 0.0;
+            rt.state.shelf_scroll.anim = 0.0;
             let _ = rt.worker.tx.send(SystemCommand::ClearShelf);
         }
     }

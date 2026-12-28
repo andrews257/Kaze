@@ -202,3 +202,30 @@ impl FluidSliderState {
         moving
     }
 }
+
+/// Smoothly damped pixel scroll offset for a scrollable list or panel.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollState {
+    pub target: f32,
+    pub anim: f32,
+    pub max: f32,
+}
+
+impl ScrollState {
+    pub const fn new() -> Self {
+        Self {
+            target: 0.0,
+            anim: 0.0,
+            max: 0.0,
+        }
+    }
+
+    pub fn step(&mut self, factor: f32) -> bool {
+        let prev = self.anim;
+        self.anim += (self.target - self.anim) * factor;
+        if (self.anim - self.target).abs() <= 0.25 {
+            self.anim = self.target;
+        }
+        (self.anim - prev).abs() > 0.01
+    }
+}

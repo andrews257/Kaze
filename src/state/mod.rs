@@ -158,12 +158,8 @@ pub struct AppState {
     pub feedback_store: crate::sys::feedback::FeedbackStore,
     pub feedback_submit_slot: crate::sys::feedback::SubmitSlot,
     pub feedback_replies_slot: crate::sys::feedback::RepliesSlot,
-    pub feedback_scroll_target: f32,
-    pub feedback_scroll_anim: f32,
-    pub feedback_max_scroll: f32,
-    pub behavior_scroll_target: f32,
-    pub behavior_scroll_anim: f32,
-    pub behavior_max_scroll: f32,
+    pub feedback_scroll: ScrollState,
+    pub behavior_scroll: ScrollState,
     pub is_christmas_window: bool,
     pub dev_msg_banner_started: Option<Instant>,
     pub dev_msg_banner_until: Option<Instant>,
@@ -188,16 +184,10 @@ pub struct AppState {
     // Live hardware/media state synced from background SystemWorker
     pub live: LiveSnapshot,
     pub controls_view: ControlsSubView,
-    pub picker_scroll_target: f32,
-    pub picker_scroll_anim: f32,
-    pub picker_max_scroll: f32,
-    pub audio_out_scroll_target: f32,
-    pub audio_out_scroll_anim: f32,
-    pub audio_out_max_scroll: f32,
+    pub picker_scroll: ScrollState,
+    pub audio_out_scroll: ScrollState,
     pub audio_out_list_rect: Option<RectF>,
-    pub audio_in_scroll_target: f32,
-    pub audio_in_scroll_anim: f32,
-    pub audio_in_max_scroll: f32,
+    pub audio_in_scroll: ScrollState,
     pub audio_in_list_rect: Option<RectF>,
     pub audio_out_pill: StretchyPill,
     pub audio_out_pill_init: bool,
@@ -300,9 +290,7 @@ pub struct AppState {
     pub clip_filter_pill: StretchyPill,
     pub clip_search: String,
     pub clip_search_active: bool,
-    pub clip_scroll_target: f32,
-    pub clip_scroll_anim: f32,
-    pub clip_max_scroll: f32,
+    pub clip_scroll: ScrollState,
     pub clip_copied_flash: Option<(u64, Instant)>,
 
     // Section 6: Today (Focus Timer & Quick To-Dos)
@@ -417,16 +405,12 @@ pub struct AppState {
     pub weather_spin_angle: f32,
     pub caret_started: Instant,
     pub todo_buffer: String,
-    pub todo_scroll_target: f32,
-    pub todo_scroll_anim: f32,
-    pub todo_max_scroll: f32,
+    pub todo_scroll: ScrollState,
 
     // Section 7: Apps launcher
     pub apps_search: String,
     pub apps_search_active: bool,
-    pub apps_scroll_target: f32,
-    pub apps_scroll_anim: f32,
-    pub apps_max_scroll: f32,
+    pub apps_scroll: ScrollState,
 
     // Section 8: Wallpaper carousel (slot units: integer = centered card index)
     pub wp_selected_id: Option<u64>,
@@ -448,9 +432,7 @@ pub struct AppState {
     // Section 9: Shelf (Dropshelf)
     pub shelf_drag_hover: bool,
     pub shelf_selected: HashSet<u64>,
-    pub shelf_scroll_target: f32,
-    pub shelf_scroll_anim: f32,
-    pub shelf_max_scroll: f32,
+    pub shelf_scroll: ScrollState,
 
     // Custom hex & manual city input mode inside Settings
     pub hex_input_active: bool,
@@ -565,12 +547,8 @@ impl AppState {
             feedback_store: crate::sys::feedback::FeedbackStore::default(),
             feedback_submit_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             feedback_replies_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            feedback_scroll_target: 0.0,
-            feedback_scroll_anim: 0.0,
-            feedback_max_scroll: 0.0,
-            behavior_scroll_target: 0.0,
-            behavior_scroll_anim: 0.0,
-            behavior_max_scroll: 0.0,
+            feedback_scroll: ScrollState::new(),
+            behavior_scroll: ScrollState::new(),
             is_christmas_window: crate::sys::today::is_christmas_window(),
             dev_msg_banner_started: None,
             dev_msg_banner_until: None,
@@ -593,16 +571,10 @@ impl AppState {
             last_notice_id: 0,
             live: LiveSnapshot::default(),
             controls_view: ControlsSubView::Main,
-            picker_scroll_target: 0.0,
-            picker_scroll_anim: 0.0,
-            picker_max_scroll: 0.0,
-            audio_out_scroll_target: 0.0,
-            audio_out_scroll_anim: 0.0,
-            audio_out_max_scroll: 0.0,
+            picker_scroll: ScrollState::new(),
+            audio_out_scroll: ScrollState::new(),
             audio_out_list_rect: None,
-            audio_in_scroll_target: 0.0,
-            audio_in_scroll_anim: 0.0,
-            audio_in_max_scroll: 0.0,
+            audio_in_scroll: ScrollState::new(),
             audio_in_list_rect: None,
             audio_out_pill: StretchyPill::new(0.0, 1.0),
             audio_out_pill_init: false,
@@ -686,9 +658,7 @@ impl AppState {
             clip_filter_pill: StretchyPill::new(0.0, 1.0),
             clip_search: String::new(),
             clip_search_active: false,
-            clip_scroll_target: 0.0,
-            clip_scroll_anim: 0.0,
-            clip_max_scroll: 0.0,
+            clip_scroll: ScrollState::new(),
             clip_copied_flash: None,
             today_view: TodaySubView::Main,
             focus_duration_secs: 25 * 60,
@@ -800,14 +770,10 @@ impl AppState {
             weather_spin_angle: 0.0,
             caret_started: Instant::now(),
             todo_buffer: String::new(),
-            todo_scroll_target: 0.0,
-            todo_scroll_anim: 0.0,
-            todo_max_scroll: 0.0,
+            todo_scroll: ScrollState::new(),
             apps_search: String::new(),
             apps_search_active: false,
-            apps_scroll_target: 0.0,
-            apps_scroll_anim: 0.0,
-            apps_max_scroll: 0.0,
+            apps_scroll: ScrollState::new(),
             wp_selected_id: None,
             wp_scroll_target: 0.0,
             wp_scroll_anim: 0.0,
@@ -825,9 +791,7 @@ impl AppState {
             wp_del_border_anim: HashMap::new(),
             shelf_drag_hover: false,
             shelf_selected: HashSet::new(),
-            shelf_scroll_target: 0.0,
-            shelf_scroll_anim: 0.0,
-            shelf_max_scroll: 0.0,
+            shelf_scroll: ScrollState::new(),
             hex_input_active: false,
             hex_buffer: String::new(),
             hex_error: false,
@@ -1584,8 +1548,8 @@ impl AppState {
         self.release_notice_active = false;
         if feedback {
             self.select_settings_section(SettingsSection::Feedback);
-            self.feedback_scroll_target = 0.0;
-            self.feedback_scroll_anim = 0.0;
+            self.feedback_scroll.target = 0.0;
+            self.feedback_scroll.anim = 0.0;
             self.settings_open = true;
         }
         self.dirty = true;
@@ -1728,8 +1692,8 @@ impl AppState {
         self.settings_open = false;
         self.controls_view = ControlsSubView::Main;
         self.today_view = TodaySubView::Main;
-        self.picker_scroll_target = 0.0;
-        self.picker_scroll_anim = 0.0;
+        self.picker_scroll.target = 0.0;
+        self.picker_scroll.anim = 0.0;
         self.wp_carousel_rect = None;
         self.weather_info_open = false;
         self.update_confirm_open = false;
@@ -2162,8 +2126,8 @@ impl AppState {
         if tab != TabId::Today {
             self.today_view = TodaySubView::Main;
         }
-        self.picker_scroll_target = 0.0;
-        self.picker_scroll_anim = 0.0;
+        self.picker_scroll.target = 0.0;
+        self.picker_scroll.anim = 0.0;
         self.pending_power = None;
         self.clip_search_active = false;
         self.todo_input_active = false;
@@ -2671,21 +2635,21 @@ impl AppState {
             || self.shelf_drag_hover
             || self.clip_copied_flash.is_some()
             || self.focus_finished_flash.is_some()
-            || (self.picker_scroll_anim - self.picker_scroll_target).abs() > 0.25
-            || (self.audio_out_scroll_anim - self.audio_out_scroll_target).abs() > 0.25
-            || (self.audio_in_scroll_anim - self.audio_in_scroll_target).abs() > 0.25
+            || (self.picker_scroll.anim - self.picker_scroll.target).abs() > 0.25
+            || (self.audio_out_scroll.anim - self.audio_out_scroll.target).abs() > 0.25
+            || (self.audio_in_scroll.anim - self.audio_in_scroll.target).abs() > 0.25
             || self.audio_picker_is_animating()
             || self.media_seek_is_animating()
-            || (self.clip_scroll_anim - self.clip_scroll_target).abs() > 0.25
-            || (self.feedback_scroll_anim - self.feedback_scroll_target).abs() > 0.25
-            || (self.behavior_scroll_anim - self.behavior_scroll_target).abs() > 0.25
-            || (self.todo_scroll_anim - self.todo_scroll_target).abs() > 0.25
-            || (self.apps_scroll_anim - self.apps_scroll_target).abs() > 0.25
+            || (self.clip_scroll.anim - self.clip_scroll.target).abs() > 0.25
+            || (self.feedback_scroll.anim - self.feedback_scroll.target).abs() > 0.25
+            || (self.behavior_scroll.anim - self.behavior_scroll.target).abs() > 0.25
+            || (self.todo_scroll.anim - self.todo_scroll.target).abs() > 0.25
+            || (self.apps_scroll.anim - self.apps_scroll.target).abs() > 0.25
             || (self.wp_scroll_anim - self.wp_scroll_target).abs() > 0.001
             || self.wp_scroll_vel.abs() > 0.002
             || self.wp_snap_at.is_some()
             || self.wp_glow_is_moving()
-            || (self.shelf_scroll_anim - self.shelf_scroll_target).abs() > 0.25
+            || (self.shelf_scroll.anim - self.shelf_scroll.target).abs() > 0.25
             || weather_loading
             || picker_scanning
     }
