@@ -864,6 +864,22 @@ fn hook_event_name(parsed: &serde_json::Value, event_hint: Option<&str>) -> Stri
     }).unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// These calls can require structured input or scoped grants that the binary hook
+/// response cannot express. Let Codex present its native controls.
+pub fn codex_native_input_tool(tool: &str) -> bool {
+    let name = tool.rsplit("__").next().unwrap_or(tool).to_ascii_lowercase();
+    matches!(name.as_str(), "request_permissions" | "request_user_input" | "request_user_input_async" | "exit_plan_mode" | "request_user_confirmation")
+}
+
+fn native_approval_id(session: &str, parsed: &serde_json::Value, tool: &str) -> String {
+    let key = parsed.get("tool_use_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(tool);
+    format!("{session}:approval:native:{key}")
+}
+
+fn codex_native_input_action() -> IpcAction {
+    IpcAction { id: "open_codex".into(), label: "Open Codex".into(), primary: false, destructive: false }
+}
+
 fn permission_hook_reply(source: LiveSource, event: &str, expected_id: &str, raw_reply: &str) -> Option<String> {
     if !matches!(source, LiveSource::Codex | LiveSource::Claude) || !event.eq_ignore_ascii_case("permissionrequest") { return None; }
     let reply: IpcReply = serde_json::from_str(raw_reply).ok()?;
@@ -927,6 +943,18 @@ pub fn parse_hook_stdin_messages(
         .or_else(|| parsed.get("telemetry").and_then(|v| v.get("session")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()));
     let act_id = crate::sys::agents::hook_activity_id(source, session);
     let event_name = hook_event_name(&parsed, event_hint);
+    let codex_native_tool = (source == LiveSource::Codex).then(|| parsed.get("tool_name").and_then(|v| v.as_str()).filter(|tool| codex_native_input_tool(tool))).flatten();
+
+    if let Some(tool) = codex_native_tool.filter(|_| matches!(event_name.as_str(), "pretooluse" | "permissionrequest")) {
+        return vec![IpcMessage::Activity {
+            telemetry: AgentTelemetry { session: session.map(str::to_string), hook_event: Some(event_name.clone()), tool: Some(tool.to_string()), ..AgentTelemetry::default() },
+            observed_ms,
+            id: native_approval_id(&act_id, &parsed, tool),
+            source: Some(src_id.to_string()), state: Some("waiting".into()), title,
+            detail: Some(if tool.ends_with("request_permissions") { "Review requested permissions in Codex" } else { "Respond in Codex" }.into()),
+            progress: None, actions: vec![codex_native_input_action()], hwnd: None, url: None, wait_reply: false,
+        }];
+    }
 
     // Stop / finish -> clear active card & any passive card, then pop done banner
     if matches!(
@@ -1268,7 +1296,7 @@ pub fn parse_hook_stdin_messages(
             telemetry.secondary_limit_reset = reported.secondary_limit_reset;
         }
     }
-    vec![IpcMessage::Activity {
+    let activity = IpcMessage::Activity {
         telemetry,
         observed_ms,
         id: act_id,
@@ -1281,7 +1309,15 @@ pub fn parse_hook_stdin_messages(
         hwnd: None,
         url: None,
         wait_reply: false,
-    }]
+    };
+    if let Some(tool) = codex_native_tool.filter(|_| matches!(event_name.as_str(), "posttooluse" | "posttoolusefailure")) {
+        let id = native_approval_id(&act_id, &parsed, tool);
+        let fallback = format!("{act_id}:approval:native:{tool}");
+        let mut messages = vec![IpcMessage::Clear { id: id.clone() }];
+        if id != fallback { messages.push(IpcMessage::Clear { id: fallback }); }
+        messages.push(activity);
+        messages
+    } else { vec![activity] }
 }
 
 #[cfg(test)]

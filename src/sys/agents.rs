@@ -419,7 +419,12 @@ pub fn discover_running_agent_windows() -> HashMap<LiveSource, (String, Option<i
                                 .entry(src)
                                 .or_insert_with(|| (surface.to_string(), None));
                         } else if name.contains("chatgpt") {
-                            chatgpt_pids.insert(entry.th32ProcessID);
+                            if crate::sys::integrations::is_codex_package_process(entry.th32ProcessID) {
+                                pid_to_source.insert(entry.th32ProcessID, LiveSource::Codex);
+                                found.entry(LiveSource::Codex).or_insert_with(|| ("ChatGPT App".to_string(), None));
+                            } else {
+                                chatgpt_pids.insert(entry.th32ProcessID);
+                            }
                         }
                     }
                     if Process32NextW(snap, &mut entry).is_err() {

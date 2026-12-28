@@ -69,6 +69,52 @@ pub fn kaze_exe_path() -> String {
         .unwrap_or_else(|_| "kaze.exe".to_string())
 }
 
+const CODEX_PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+const CODEX_EVENTS: [&str; 7] = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "Interrupt", "SessionEnd"];
+
+/// Resolve the registered Store package without relying on a versioned WindowsApps path or PATH.
+fn codex_package_cli() -> Option<PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
+    let family: Vec<u16> = CODEX_PACKAGE_FAMILY.encode_utf16().chain(Some(0)).collect();
+    let mut count = 0;
+    let mut len = 0;
+    unsafe {
+        let result = GetPackagesByPackageFamily(PCWSTR(family.as_ptr()), &mut count, None, &mut len, PWSTR::null());
+        if result != ERROR_INSUFFICIENT_BUFFER || count == 0 || len == 0 { return None; }
+        let mut names = vec![PWSTR::null(); count as usize];
+        let mut buffer = vec![0u16; len as usize];
+        if GetPackagesByPackageFamily(PCWSTR(family.as_ptr()), &mut count, Some(names.as_mut_ptr()), &mut len, PWSTR(buffer.as_mut_ptr())) != ERROR_SUCCESS { return None; }
+        for name in names.into_iter().take(count as usize) {
+            let mut path_len = 0;
+            if GetPackagePathByFullName(PCWSTR(name.0), &mut path_len, PWSTR::null()) != ERROR_INSUFFICIENT_BUFFER || path_len == 0 { continue; }
+            let mut path = vec![0u16; path_len as usize];
+            if GetPackagePathByFullName(PCWSTR(name.0), &mut path_len, PWSTR(path.as_mut_ptr())) == ERROR_SUCCESS {
+                let root = String::from_utf16_lossy(&path[..path_len.saturating_sub(1) as usize]);
+                let cli = PathBuf::from(root).join("app").join("resources").join("codex.exe");
+                if cli.is_file() { return Some(cli); }
+            }
+        }
+    }
+    None
+}
+
+pub fn is_codex_package_process(pid: u32) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+    use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false; };
+        let mut family = [0u16; 256];
+        let mut len = family.len() as u32;
+        let result = GetPackageFamilyName(process, &mut len, PWSTR(family.as_mut_ptr()));
+        let _ = CloseHandle(process);
+        result == ERROR_SUCCESS && String::from_utf16_lossy(&family[..len.saturating_sub(1) as usize]).eq_ignore_ascii_case(CODEX_PACKAGE_FAMILY)
+    }
+}
+
 /// Plain-English, accurate step-by-step setup instructions for every supported agent.
 pub fn agent_setup_steps(source: LiveSource) -> &'static str {
     match source {
@@ -126,6 +172,7 @@ pub fn next_step_hint(source: LiveSource, connected: bool, verified: bool, stale
 pub fn codex_cli_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
+        if codex_package_cli().is_some() { return true; }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         std::process::Command::new("where.exe")
@@ -148,8 +195,14 @@ pub fn open_codex_review_terminal() -> Result<(), String> {
     }
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x00000010;
-    std::process::Command::new("cmd.exe")
-        .args(["/k", "codex"])
+    let mut command = if let Some(cli) = codex_package_cli() {
+        std::process::Command::new(cli)
+    } else {
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/k", "codex"]);
+        command
+    };
+    command
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
         .map(|_| ())
@@ -158,6 +211,7 @@ pub fn open_codex_review_terminal() -> Result<(), String> {
 
 /// Best-effort installation detection. Configuration files alone are not evidence of installation.
 pub fn agent_install_detected(source: LiveSource) -> bool {
+    if source == LiveSource::Codex && (codex_package_cli().is_some() || crate::sys::agents::discover_running_agent_windows().contains_key(&source)) { return true; }
     if detect_running_agent_apps().contains(&source) { return true; }
     let names: &[&str] = match source {
         LiveSource::Claude => &["claude"],
@@ -304,6 +358,91 @@ fn json_contains_kaze_hook(root: &Value, marker: &str) -> bool {
     false
 }
 
+fn codex_kaze_handler(handler: &Value) -> bool {
+    handler.get("type").and_then(Value::as_str) == Some("command")
+        && (handler.get("_kaze").and_then(Value::as_str) == Some("kaze-hook")
+            || ["command", "commandWindows"].iter().any(|key| handler.get(key).and_then(Value::as_str).is_some_and(|s| s.contains("--hook-stdin") && s.contains("--source codex") && s.to_ascii_lowercase().contains("kaze.exe"))))
+}
+
+fn codex_hook_target(handler: &Value, event: &str) -> Option<PathBuf> {
+    if !codex_kaze_handler(handler) { return None; }
+    let command = handler.get("commandWindows").or_else(|| handler.get("command"))?.as_str()?;
+    let args = format!("--hook-stdin --source codex --hook-event {event}");
+    let trimmed = command.trim().trim_start_matches('&').trim();
+    let path = if let Some(rest) = trimmed.strip_prefix('"') {
+        let (path, suffix) = rest.split_once('"')?;
+        if suffix.trim() != args { return None; }
+        path.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let (path, suffix) = rest.split_once('\'')?;
+        if suffix.trim() != args { return None; }
+        path.to_string()
+    } else {
+        // Older Windows integrations used a ProcessStartInfo wrapper to forward raw streams.
+        let rest = trimmed.strip_prefix("$info = New-Object System.Diagnostics.ProcessStartInfo; $info.FileName = '")?;
+        let (path, suffix) = rest.split_once("'; $info.Arguments = '")?;
+        if !suffix.starts_with(&format!("{args}';")) { return None; }
+        path.replace("''", "'")
+    };
+    let path = PathBuf::from(path);
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("kaze.exe")).then_some(path)
+}
+
+fn codex_hook_healthy(group: &Value, handler: &Value, event: &str) -> bool {
+    let matcher = group.get("matcher").and_then(Value::as_str).unwrap_or("");
+    matches!(matcher, "" | "*" | ".*") && codex_hook_target(handler, event).is_some_and(|path| path.is_file())
+}
+
+fn codex_hooks_healthy(root: &Value) -> bool {
+    CODEX_EVENTS.iter().all(|event| {
+        let Some(groups) = root.get("hooks").and_then(|hooks| hooks.get(*event)).and_then(Value::as_array) else { return false; };
+        let mut handlers = groups.iter().flat_map(|group| group.get("hooks").and_then(Value::as_array).into_iter().flatten().map(move |handler| (group, handler))).filter(|(_, handler)| codex_kaze_handler(handler));
+        handlers.next().is_some_and(|(group, handler)| codex_hook_healthy(group, handler, event)) && handlers.next().is_none()
+    })
+}
+
+fn codex_hook_entry(exe: &str, event: &str) -> Value {
+    let timeout = match event { "PermissionRequest" => crate::sys::ipc::PERMISSION_HOOK_TIMEOUT_SECS, "Interrupt" | "SessionEnd" => 3, _ => 5 };
+    let args = format!("--hook-stdin --source codex --hook-event {event}");
+    let ps_exe = exe.replace('\'', "''");
+    json!({
+        "type": "command",
+        "command": format!("\"{exe}\" {args}"),
+        "commandWindows": format!("$info = New-Object System.Diagnostics.ProcessStartInfo; $info.FileName = '{ps_exe}'; $info.Arguments = '{args}'; $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $p = [System.Diagnostics.Process]::Start($info); $output = $p.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput()); [Console]::OpenStandardInput().CopyTo($p.StandardInput.BaseStream); $p.StandardInput.Close(); $p.WaitForExit(); $output.GetAwaiter().GetResult(); exit $p.ExitCode"),
+        "timeout": timeout
+    })
+}
+
+fn merge_codex_hooks(root: &mut Value, exe: &str) -> Result<(), String> {
+    let hooks = root.as_object_mut().ok_or("Invalid Codex configuration")?.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = hooks.as_object_mut().ok_or("Invalid hooks object. File left unchanged.")?;
+    // Retain an existing location across development and installed builds. A rebuild at the
+    // same path or launching a different Kaze copy must not invalidate Codex's trust hash.
+    let target = CODEX_EVENTS.iter().filter_map(|event| hooks.get(*event).and_then(Value::as_array).map(|groups| (*event, groups)))
+        .flat_map(|(event, groups)| groups.iter().flat_map(move |group| group.get("hooks").and_then(Value::as_array).into_iter().flatten().filter_map(move |handler| codex_hook_target(handler, event))))
+        .find(|path| path.is_file());
+    let target = target.as_deref().and_then(|path| path.to_str()).unwrap_or(exe);
+    for event in CODEX_EVENTS {
+        let groups = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut().ok_or_else(|| format!("Invalid {event} hooks. File left unchanged."))?;
+        let mut installed = false;
+        for group in groups.iter_mut() {
+            let wildcard = matches!(group.get("matcher").and_then(Value::as_str).unwrap_or(""), "" | "*" | ".*");
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else { continue; };
+            handlers.retain_mut(|handler| {
+                if !codex_kaze_handler(handler) { return true; }
+                if installed || !wildcard { return false; }
+                if !codex_hook_target(handler, event).is_some_and(|path| path.is_file()) {
+                    *handler = codex_hook_entry(target, event);
+                }
+                installed = true;
+                true
+            });
+        }
+        if !installed { groups.push(json!({"hooks": [codex_hook_entry(target, event)]})); }
+    }
+    Ok(())
+}
+
 /// Extracts quoted executable paths from Kaze hook commands and checks if they exist on disk.
 pub fn has_stale_hook_exe(source: LiveSource) -> bool {
     let Some(path) = config_path_for(source) else {
@@ -315,6 +454,7 @@ pub fn has_stale_hook_exe(source: LiveSource) -> bool {
     let Ok(root) = serde_json::from_str::<Value>(&raw) else {
         return false;
     };
+    if source == LiveSource::Codex { return !codex_hooks_healthy(&root); }
     let cur = kaze_exe_path().to_ascii_lowercase();
     let mut found_cmd = false;
     let mut check_str = |s: &str| {
@@ -468,35 +608,10 @@ pub fn connect_agent(source: LiveSource) -> Result<String, String> {
         LiveSource::Codex => {
             let path = codex_hooks_path().ok_or("USERPROFILE not found")?;
             let mut root = read_json_object(&path)?;
-            let hooks = root
-                .as_object_mut()
-                .unwrap()
-                .entry("hooks")
-                .or_insert_with(|| json!({}));
-            if !hooks.is_object() {
-                return Err("Invalid hooks object. File left unchanged.".to_string());
-            }
-            let hooks_obj = hooks.as_object_mut().unwrap();
-            for event_name in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "Interrupt", "SessionEnd"] {
-                let timeout = match event_name { "PermissionRequest" => crate::sys::ipc::PERMISSION_HOOK_TIMEOUT_SECS, "Interrupt" | "SessionEnd" => 3, _ => 5 };
-                let entry = json!({
-                    "matcher": "",
-                    "hooks": [{
-                        "type": "command",
-                        "command": hook_cmd("codex", event_name),
-                        "commandWindows": format!("& '{}' --hook-stdin --source codex --hook-event {event_name}", exe.replace('\'', "''")),
-                        "timeout": timeout,
-                        "_kaze": "kaze-hook"
-                    }]
-                });
-                let arr = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
-                if let Some(list) = arr.as_array_mut() {
-                    list.retain(|item| !is_kaze_hook_item(item, "--source codex"));
-                    list.push(entry);
-                }
-            }
-            write_json(&path, &root)?;
-            Ok("Configured Codex hooks. In Codex Desktop: Settings → Coding → Hooks → Trust all.".to_string())
+            let original = root.clone();
+            merge_codex_hooks(&mut root, &exe)?;
+            if root != original { write_json(&path, &root)?; }
+            Ok("Codex hooks configured. Review Kaze hooks in Codex Settings → Hooks.".to_string())
         }
         LiveSource::Antigravity => {
             let path = antigravity_hooks_path().ok_or("USERPROFILE not found")?;
