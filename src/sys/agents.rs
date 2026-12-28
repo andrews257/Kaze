@@ -142,6 +142,18 @@ fn session_history_path() -> Option<PathBuf> {
     Some(kaze_data_dir()?.join("agent_sessions.json"))
 }
 
+/// Approval transport diagnostics contain no prompts, arguments or permission decisions.
+pub fn log_approval_transport(stage: &str, error: Option<i32>) {
+    let Some(path) = kaze_data_dir().map(|dir| dir.join("approval_transport.jsonl")) else { return; };
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 128 * 1024) {
+        let _ = std::fs::rename(&path, path.with_extension("previous.jsonl"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", serde_json::json!({"ts_ms": now_unix_ms(), "stage": stage, "os_error": error}));
+    }
+}
+
 pub fn source_key(source: LiveSource) -> &'static str {
     match source {
         LiveSource::Antigravity => "antigravity",
@@ -523,11 +535,42 @@ struct LogScanResult {
     latest_active_id: String,
     completed_sessions: HashMap<String, u64>,
     native_sessions: HashSet<String>,
+    native_requests: Vec<DiscoveredAgentHint>,
     latest_detail: Option<String>,
     latest_had_tool_call: bool,
     active_files: usize,
     primary_limit: Option<RateLimitWindow>,
     secondary_limit: Option<RateLimitWindow>,
+}
+
+/// Recover explicit input calls that do not receive their own approval hook. A matching
+/// response or newer turn boundary retires the request. Ordinary tool calls are excluded.
+fn codex_pending_input_calls(tail: &str, session: &str, now_ms: u64) -> Vec<DiscoveredAgentHint> {
+    let mut resolved = HashSet::new();
+    let mut pending = Vec::new();
+    for line in tail.lines().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else { continue; };
+        let Some(payload) = record.get("payload") else { continue; };
+        let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "turn_completed" | "turn_complete" | "task_complete" | "turn_aborted" | "turn_cancelled" | "turn_failed" | "task_started" | "user_message") { break; }
+        let Some(call_id) = payload.get("call_id").and_then(Value::as_str) else { continue; };
+        if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+            resolved.insert(call_id.to_string());
+        } else if matches!(kind, "function_call" | "custom_tool_call") && !resolved.contains(call_id) {
+            let tool = payload.get("name").and_then(Value::as_str).unwrap_or("");
+            if !crate::sys::ipc::codex_native_input_tool(tool) { continue; }
+            let Some(observed_ms) = record_timestamp_ms(&record) else { continue; };
+            if now_ms.saturating_sub(observed_ms) > 10 * 60 * 1000 { continue; }
+            pending.push(DiscoveredAgentHint {
+                id: format!("{session}:approval:native:{call_id}"), source: LiveSource::Codex,
+                state: LiveItemState::Waiting, title: "Codex".into(),
+                detail: if tool.ends_with("request_permissions") { "Review requested permissions in Codex".into() } else { "Respond in Codex".into() },
+                tokens: 0, target_hwnd: None, hook_id: session.to_string(), observed_ms,
+            });
+            resolved.insert(call_id.to_string());
+        }
+    }
+    pending
 }
 
 fn window_minutes_label(mins: u64) -> String {
@@ -778,6 +821,9 @@ fn scan_jsonl_dir(dir: &Path, max_depth: u8, source: LiveSource) -> LogScanResul
         if session_id.is_some() {
             res.native_sessions.insert(hook_activity_id(source, session_id));
         }
+        if source == LiveSource::Codex && session_id.is_some() && *mtime >= now.saturating_sub(10 * 60) {
+            res.native_requests.extend(codex_pending_input_calls(&tail, &hook_activity_id(source, session_id), now * 1000));
+        }
         // In each file the newest lifecycle event wins; older turns cannot revive a completed session.
         for line in tail.lines().rev() {
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
@@ -873,6 +919,9 @@ pub fn discover_agent_snapshot() -> AgentDiscoverySnapshot {
                 continue;
             }
             let scan = scan_jsonl_dir(&dir, depth, src);
+            if let Some((_, Some(hwnd))) = running.get(&src) {
+                hints.extend(scan.native_requests.iter().cloned().map(|mut hint| { hint.target_hwnd = Some(*hwnd); hint }));
+            }
             if !scan.native_sessions.is_empty() {
                 native_sources.insert(src);
                 native_sessions.extend(scan.native_sessions.iter().cloned());
@@ -980,6 +1029,18 @@ pub fn discover_agent_snapshot() -> AgentDiscoverySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_native_input_recovery_tracks_unanswered_calls_only() {
+        let call = |id: &str, name: &str| serde_json::json!({"timestamp":"2026-12-28T00:00:00Z", "payload":{"type":"function_call","name":name,"call_id":id}}).to_string();
+        let response = serde_json::json!({"timestamp":"2026-12-28T00:00:01Z", "payload":{"type":"function_call_output","call_id":"answered"}}).to_string();
+        let now = record_timestamp_ms(&serde_json::json!({"timestamp":"2026-12-28T00:00:02Z"})).unwrap();
+        let tail = [call("answered", "request_permissions"), response, call("pending", "request_user_input"), call("ordinary", "exec_command")].join("\n");
+        let pending = codex_pending_input_calls(&tail, "hook:codex:t", now);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "hook:codex:t:approval:native:pending");
+        assert!(codex_pending_input_calls(&format!("{tail}\n{{\"payload\":{{\"type\":\"turn_completed\"}}}}"), "hook:codex:t", now).is_empty());
+    }
 
     #[test]
     fn readable_session_name_is_deterministic_and_short() {

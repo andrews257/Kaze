@@ -1085,10 +1085,63 @@
         }
     }
 
+    fn live_agents_state() -> AppState {
+        AppState::new(AppConfig { live_agents_enabled: true, ..Default::default() })
+    }
+
+    #[test]
+    fn disabled_live_agents_ignore_agent_notch_events_and_activities() {
+        use super::{LiveEvent, LiveItemState, LiveSource};
+        let mut st = AppState::new(AppConfig::default());
+        assert!(!st.config.live_agents_enabled);
+
+        st.upsert_live_activity(make_activity("ag-1", LiveSource::Claude, LiveItemState::Waiting, "Claude"));
+        st.push_live_event(LiveEvent {
+            id: "agent-ev".into(),
+            source: LiveSource::Codex,
+            state: LiveItemState::Done,
+            title: "Codex".into(),
+            detail: Some("Finished".into()),
+            progress: None,
+            priority: 10,
+            started: Instant::now(),
+            until: Some(Instant::now() + Duration::from_secs(10)),
+            sticky: false,
+            paused_remaining: None,
+            actions: Vec::new(),
+            target_hwnd: None,
+            target_url: None,
+            system_icon: None,
+        });
+        assert!(st.live_activities.is_empty());
+        assert!(st.active_live_event().is_none());
+        assert!(st.recent_live_events.is_empty());
+
+        // Non-agent system events still appear on the idle notch.
+        st.push_live_event(LiveEvent {
+            id: "sys-ev".into(),
+            source: LiveSource::System,
+            state: LiveItemState::Info,
+            title: "Wi-Fi".into(),
+            detail: Some("Connected".into()),
+            progress: None,
+            priority: 5,
+            started: Instant::now(),
+            until: Some(Instant::now() + Duration::from_secs(10)),
+            sticky: false,
+            paused_remaining: None,
+            actions: Vec::new(),
+            target_hwnd: None,
+            target_url: None,
+            system_icon: None,
+        });
+        assert_eq!(st.active_live_event().map(|e| e.id.as_str()), Some("sys-ev"));
+    }
+
     #[test]
     fn compact_pages_cycle_across_media_focus_and_multiple_activities() {
         use super::{LiveItemState, LiveSource};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         assert_eq!(st.compact_page(), CompactPage::Idle);
         assert!(!st.has_compact_pages());
 
@@ -1125,7 +1178,7 @@
     #[test]
     fn live_activity_upsert_updates_in_place_and_smart_expand_routes_to_today() {
         use super::{LiveItemState, LiveSource};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         st.upsert_live_activity(make_activity("ag-1", LiveSource::Antigravity, LiveItemState::Working, "Antigravity"));
         assert_eq!(st.live_activities.len(), 1);
         assert_eq!(st.compact_page(), CompactPage::Activity(0));
@@ -1154,7 +1207,7 @@
     fn agent_notices_temporarily_reveal_auto_hidden_notch_and_pin_keeps_it_visible() {
         use super::{LiveItemState, LiveSource};
         use crate::config::VisibilityMode;
-        let mut st = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, ..Default::default() });
+        let mut st = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, live_agents_enabled: true, ..Default::default() });
         assert!(st.should_hide());
         st.upsert_live_activity(make_activity("codex", LiveSource::Codex, LiveItemState::Working, "Codex"));
         assert!(!st.should_hide());
@@ -1192,7 +1245,7 @@
     fn completed_hook_reconciles_only_the_matching_turn_and_blocks_stale_passive_work() {
         use super::{LiveItemState, LiveSource};
         use crate::sys::agents::{AgentDiscoverySnapshot, DiscoveredAgentHint, hook_activity_id, now_unix_ms};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         let finished = hook_activity_id(LiveSource::Codex, Some("one"));
         let active = hook_activity_id(LiveSource::Codex, Some("two"));
         st.upsert_live_activity(make_activity(&finished, LiveSource::Codex, LiveItemState::Working, "Codex"));
@@ -1228,7 +1281,7 @@
     fn codex_prompt_without_a_session_does_not_leave_a_working_card() {
         use super::{LiveItemState, LiveSource};
         use crate::sys::agents::{AgentDiscoverySnapshot, hook_activity_id};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         let id = hook_activity_id(LiveSource::Codex, Some("internal"));
         st.live.agents = std::sync::Arc::new(AgentDiscoverySnapshot {
             native_sources: [LiveSource::Codex].into_iter().collect(),
@@ -1255,7 +1308,7 @@
     fn pending_approval_remains_visible_and_resets_live_page_until_resolved() {
         use super::{LiveAction, LiveItemState, LiveSource};
         use crate::config::VisibilityMode;
-        let mut st = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, ..Default::default() });
+        let mut st = AppState::new(AppConfig { visibility_mode: VisibilityMode::AutoHideTopHover, live_agents_enabled: true, ..Default::default() });
         st.live.media.active = true;
         st.agent_session_page = 3;
         st.selected_agent_activity = Some("old-details".into());
@@ -1282,7 +1335,7 @@
     #[test]
     fn approval_requests_share_the_session_card_and_keep_independent_actions() {
         use super::{LiveAction, LiveItemState, LiveSource};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         st.expanded = true;
         st.active_tab = TabId::Today;
         st.today_activity_view = true;
@@ -1342,17 +1395,36 @@
         st.expanded = true;
         st.active_tab = TabId::Today;
         st.today_activity_view = true;
-        assert!(st.has_live_animation());
+        // Disabled by default: Today and Integrations stay completely quiet (0 FPS).
+        assert!(!st.has_live_animation());
+        assert_eq!(st.ambient_anim_interval_ms(), None);
         st.settings_open = true;
         st.settings_section = super::SettingsSection::Integrations;
+        assert!(!st.has_live_animation());
+
+        // When enabled: calm sleeping blobs pace at ~10 FPS (100 ms).
+        st.config.live_agents_enabled = true;
         assert!(st.has_live_animation());
+        assert_eq!(st.ambient_anim_interval_ms(), Some(100));
+        st.settings_open = false;
+        assert!(st.has_live_animation());
+        assert_eq!(st.ambient_anim_interval_ms(), Some(100));
+
+        // Active working agent bumps Today back to ~30 FPS (33 ms).
+        st.upsert_live_activity(make_activity(
+            "hook:codex:active",
+            super::LiveSource::Codex,
+            super::LiveItemState::Working,
+            "Codex",
+        ));
+        assert_eq!(st.ambient_anim_interval_ms(), Some(33));
     }
 
     #[test]
     fn completion_timestamp_preceding_new_turn_does_not_clear_it() {
         use super::{LiveItemState, LiveSource};
         use crate::sys::agents::AgentDiscoverySnapshot;
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         let id = "hook:codex:one";
         let mut activity = make_activity(id, LiveSource::Codex, LiveItemState::Working, "Codex");
         let completed = activity.started_unix_ms.saturating_sub(1);
@@ -1375,7 +1447,7 @@
     #[test]
     fn approval_from_later_agent_jumps_to_page_one_and_sorts_first() {
         use super::{LiveAction, LiveItemState, LiveSource};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         st.active_tab = super::TabId::Today;
         st.today_activity_view = true;
         st.upsert_live_activity(make_activity("hook:codex:1", LiveSource::Codex, LiveItemState::Working, "Codex"));
@@ -1414,7 +1486,7 @@
     fn details_panel_height_adapts_to_available_agent_telemetry() {
         use super::LiveItemState;
         use super::LiveSource;
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         st.active_tab = super::TabId::Today;
         st.today_activity_view = true;
 
@@ -1449,7 +1521,7 @@
     fn completing_a_session_removes_only_its_approval_cards() {
         use super::{LiveItemState, LiveSource};
         use crate::sys::agents::hook_activity_id;
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         let first = hook_activity_id(LiveSource::Codex, Some("first"));
         let other = hook_activity_id(LiveSource::Codex, Some("other"));
         for id in [first.clone(), format!("{first}:approval:1"), format!("{first}:approval:2"), format!("{other}:approval:3")] {
@@ -1463,7 +1535,7 @@
     #[test]
     fn live_events_respect_priority_sticky_dismiss_and_recent_cap() {
         use super::{LiveEvent, LiveItemState, LiveSource, MAX_RECENT_LIVE_EVENTS};
-        let mut st = AppState::new(AppConfig::default());
+        let mut st = live_agents_state();
         let now = Instant::now();
         st.push_live_event(LiveEvent {
             id: "low".into(),

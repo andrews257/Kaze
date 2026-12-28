@@ -36,7 +36,7 @@ impl AppState {
         let now = Instant::now();
         self.live_events
             .iter()
-            .filter(|e| !e.is_expired(now))
+            .filter(|e| !e.is_expired(now) && (self.config.live_agents_enabled || !e.source.is_agent()))
             .max_by_key(|e| (e.priority, e.started))
     }
 
@@ -45,12 +45,15 @@ impl AppState {
     }
 
     pub fn push_live_event(&mut self, event: LiveEvent) {
+        if event.source.is_agent() && !self.config.live_agents_enabled {
+            return;
+        }
         if event.state == LiveItemState::Done && event.source.is_agent() {
             if let Some(id) = event.id.strip_suffix(":done").filter(|id| id.starts_with("hook:")) {
                 self.finish_hook_activity(id, event.source, crate::sys::agents::now_unix_ms());
             }
         }
-        if event.id.starts_with("hook:") {
+        if event.id.starts_with("hook:") && !event.id.contains(":approval:native:") {
             self.last_agent_hook.insert(event.source, Instant::now());
         }
         if event.state == LiveItemState::Done && event.source != LiveSource::System {
@@ -149,10 +152,13 @@ impl AppState {
     }
 
     pub fn upsert_live_activity(&mut self, mut activity: LiveActivity) {
+        if activity.source.is_agent() && !self.config.live_agents_enabled {
+            return;
+        }
         let was_pending = self.live_activities.iter().any(|existing| {
-            existing.id == activity.id && existing.is_pending_agent_approval()
+            existing.id == activity.id && existing.is_unresolved_agent_approval()
         });
-        if activity.is_pending_agent_approval() && !was_pending {
+        if activity.is_unresolved_agent_approval() && !was_pending {
             // A new or newly-requested pending approval must be discoverable even if Live was on a later page or details view.
             self.agent_session_page = 0;
             self.selected_agent_activity = None;
@@ -235,7 +241,7 @@ impl AppState {
                 if entries.len() > 40 { entries.remove(0); }
             }
         }
-        if activity.id.starts_with("hook:") {
+        if activity.id.starts_with("hook:") && activity.telemetry.hook_event.as_deref() != Some("native_log") {
             self.last_agent_hook.insert(activity.source, Instant::now());
         }
         if let Some(pos) = self.live_activities.iter().position(|a| a.id == activity.id) {
@@ -318,13 +324,52 @@ impl AppState {
         false
     }
 
-    pub fn has_live_animation(&self) -> bool {
-        self.is_live_event_banner_active()
-            || (!self.expanded && self.pending_agent_approval().is_some())
-            || (!self.expanded && matches!(self.compact_page(), CompactPage::Activity(_)))
+    /// Desired ambient repaint interval in milliseconds, or `None` when nothing ambient needs ticking.
+    /// Active working/waiting/error blobs & banners tick at ~30 FPS (`33 ms`); calm/sleeping blobs tick
+    /// at ~10 FPS (`100 ms`) to cut idle full-panel repaints with no visible loss.
+    pub fn ambient_anim_interval_ms(&self) -> Option<u32> {
+        if self.is_live_event_banner_active()
+            || (!self.expanded && self.config.live_agents_enabled && self.pending_agent_approval().is_some())
             || (self.expanded && self.release_notice_active)
-            || (self.expanded && !self.settings_open && self.active_tab == TabId::Today)
-            || (self.expanded && self.settings_open && self.settings_section == SettingsSection::Integrations)
+        {
+            return Some(33);
+        }
+        if !self.expanded && matches!(self.compact_page(), CompactPage::Activity(_)) {
+            if !self.config.live_agents_enabled {
+                return None;
+            }
+            let active = self.live_activities.iter().any(|a| {
+                matches!(
+                    a.state,
+                    LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error
+                )
+            });
+            return Some(if active { 33 } else { 100 });
+        }
+        if self.expanded && !self.settings_open && self.active_tab == TabId::Today {
+            if !self.config.live_agents_enabled {
+                return None;
+            }
+            let active = self.visible_activity_indices().iter().any(|&i| {
+                matches!(
+                    self.live_activities[i].state,
+                    LiveItemState::Working | LiveItemState::Waiting | LiveItemState::Error
+                )
+            });
+            return Some(if active { 33 } else { 100 });
+        }
+        if self.expanded && self.settings_open && self.settings_section == SettingsSection::Integrations {
+            if !self.config.live_agents_enabled {
+                return None;
+            }
+            let connected = self.is_integration_connected(self.selected_integration_agent);
+            return Some(if connected { 50 } else { 100 });
+        }
+        None
+    }
+
+    pub fn has_live_animation(&self) -> bool {
+        self.ambient_anim_interval_ms().is_some()
     }
 
     pub fn refresh_integration_status(&mut self) {
@@ -593,6 +638,21 @@ impl AppState {
         self.pending_agent_prompts.retain(|_, activity| now.saturating_duration_since(activity.started) < Duration::from_secs(15));
 
         for hint in &snap.hints {
+            if hint.id.contains(":approval:native:") {
+                if self.agent_completion_times.get(&hint.hook_id).is_some_and(|completed| *completed >= hint.observed_ms) { continue; }
+                keep_passive_ids.insert(hint.id.clone());
+                if !self.live_activities.iter().any(|a| a.id == hint.id) {
+                    self.upsert_live_activity(LiveActivity {
+                        id: hint.id.clone(), source: hint.source, state: hint.state, title: hint.title.clone(), detail: Some(hint.detail.clone()),
+                        progress: None, started: now, updated: now, started_unix_ms: hint.observed_ms,
+                        actions: vec![LiveAction { id: "open_codex".into(), label: "Open Codex".into(), is_primary: false, is_destructive: false }],
+                        target_hwnd: hint.target_hwnd, target_url: None,
+                        telemetry: AgentTelemetry { hook_event: Some("native_log".into()), ..Default::default() },
+                    });
+                    changed = true;
+                }
+                continue;
+            }
             // Only truly active/waiting/errored sessions become working cards; idle apps stay resting.
             if !matches!(
                 hint.state,
@@ -653,7 +713,7 @@ impl AppState {
         }
 
         let finished: Vec<_> = self.live_activities.iter()
-            .filter(|a| a.id.ends_with("-passive") && !keep_passive_ids.contains(&a.id))
+            .filter(|a| (a.id.ends_with("-passive") || a.telemetry.hook_event.as_deref() == Some("native_log")) && !keep_passive_ids.contains(&a.id))
             .map(|a| (a.id.clone(), a.source)).collect();
         for (id, source) in finished {
             self.remove_live_activity(&id);

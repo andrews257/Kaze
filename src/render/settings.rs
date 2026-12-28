@@ -474,17 +474,31 @@ impl SettingsView<'_> {
         let x = page.x + INSET;
         let w = page.w - 2.0 * INSET;
 
+        // 0. Master toggle for coding agent features (keeps normal users' Today & CPU quiet)
+        let enable_h = 54.0;
+        let enable_card = RectF::new(page.x, page.y, page.w, enable_h);
+        self.panel(enable_card)?;
+        self.toggle(
+            state,
+            RectF::new(x, page.y + 4.0, w, 46.0),
+            HitAction::ToggleLiveAgentsEnabled,
+            "Live coding agents",
+            Some("Show agent status on Today and check local sessions."),
+            state.config.live_agents_enabled,
+        )?;
+
         // 1. Agent selector grid (2 rows x 4 columns) with live Fluid Kaze-Blobs
+        let grid_y = page.y + enable_h + GAP;
         let grid_h = 148.0;
-        let grid_card = RectF::new(page.x, page.y, page.w, grid_h);
+        let grid_card = RectF::new(page.x, grid_y, page.w, grid_h);
         self.panel(grid_card)?;
-        self.label("Choose an agent", RectF::new(x, page.y + 8.0, w, 20.0))?;
+        self.label("Choose an agent", RectF::new(x, grid_y + 8.0, w, 20.0))?;
 
         let cols = 4;
         let chip_gap = 8.0;
         let chip_w = (w - chip_gap * (cols - 1) as f32) / cols as f32;
         let chip_h = 50.0;
-        let start_y = page.y + 34.0;
+        let start_y = grid_y + 34.0;
         let selected = state.selected_integration_agent;
 
         for (i, &agent) in integrations::INTEGRATIONS_AGENTS.iter().enumerate() {
@@ -565,8 +579,8 @@ impl SettingsView<'_> {
         }
 
         // 2. Selected agent setup card (spring fade + lift on switch)
-        let detail_y = page.y + grid_h + GAP;
-        let detail_h = (page.h - grid_h - GAP).max(190.0);
+        let detail_y = grid_y + grid_h + GAP;
+        let detail_h = (page.y + page.h - detail_y).max(190.0);
         let detail_card = RectF::new(page.x, detail_y, page.w, detail_h);
         self.panel(detail_card)?;
 

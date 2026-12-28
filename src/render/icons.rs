@@ -1796,6 +1796,244 @@ pub fn draw_clipboard_icon(
 
 
 
+/// Applies a local `(sx, sy)` scale followed by `(tx, ty)` translation on top of the current
+/// render-target transform, always restoring the previous transform (even on error).
+fn with_scale_translate<T>(
+    renderer: &GlassRenderer,
+    tx: f32,
+    ty: f32,
+    sx: f32,
+    sy: f32,
+    draw: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+    unsafe {
+        renderer.rt.GetTransform(&mut prev);
+        let next = windows::Foundation::Numerics::Matrix3x2 {
+            M11: sx * prev.M11,
+            M12: sx * prev.M12,
+            M21: sy * prev.M21,
+            M22: sy * prev.M22,
+            M31: tx * prev.M11 + ty * prev.M21 + prev.M31,
+            M32: tx * prev.M12 + ty * prev.M22 + prev.M32,
+        };
+        renderer.rt.SetTransform(&next);
+    }
+    let res = draw();
+    renderer.restore_transform(prev);
+    res
+}
+
+fn build_unit_blob_geometry(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    pts: &[D2D_POINT_2F; 8],
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    const N: usize = 8;
+    let tangent = |idx: usize| -> (f32, f32) {
+        let prev = pts[(idx + N - 1) % N];
+        let next = pts[(idx + 1) % N];
+        ((next.x - prev.x) / 6.0, (next.y - prev.y) / 6.0)
+    };
+    unsafe {
+        let geom = factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        for i in 0..N {
+            let j = (i + 1) % N;
+            let (tx1, ty1) = tangent(i);
+            let (tx2, ty2) = tangent(j);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: pts[i].x + tx1,
+                    y: pts[i].y + ty1,
+                },
+                point2: D2D_POINT_2F {
+                    x: pts[j].x - tx2,
+                    y: pts[j].y - ty2,
+                },
+                point3: pts[j],
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geom)
+    }
+}
+
+#[derive(Default)]
+struct BlobGeomCache {
+    agent_bodies: std::collections::HashMap<(bool, i8, u16), windows::Win32::Graphics::Direct2D::ID2D1PathGeometry>,
+    sleeping_bodies: std::collections::HashMap<u8, windows::Win32::Graphics::Direct2D::ID2D1PathGeometry>,
+    codex_band: Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry>,
+    cursor_ears: Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry>,
+    gemini_sparkle: Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry>,
+}
+
+thread_local! {
+    static BLOB_GEOM_CACHE: std::cell::RefCell<BlobGeomCache> =
+        std::cell::RefCell::new(BlobGeomCache::default());
+}
+
+fn cached_agent_body_geom(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    is_claude: bool,
+    tilt: f32,
+    phase: f32,
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    use std::f32::consts::TAU;
+    let tilt_q = (tilt * 40.0).round().clamp(-120.0, 120.0) as i8;
+    let phase_wrapped = phase.rem_euclid(TAU * 2.0);
+    let phase_q = (phase_wrapped * 12.0).round() as u16;
+    let key = (is_claude, tilt_q, phase_q);
+    BLOB_GEOM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(geom) = cache.agent_bodies.get(&key) {
+            return Ok(geom.clone());
+        }
+        if cache.agent_bodies.len() > 160 {
+            cache.agent_bodies.clear();
+        }
+        let tilt_v = tilt_q as f32 / 40.0;
+        let phase_v = phase_q as f32 / 12.0;
+        const N: usize = 8;
+        let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; N];
+        for i in 0..N {
+            let a = (i as f32 / N as f32) * TAU + tilt_v * 0.35;
+            let ripple = 1.0
+                + 0.085 * (a * 2.0 + phase_v * 1.5).sin()
+                + 0.055 * (a * 3.0 - phase_v * 1.1).cos();
+            let claude_nub = if is_claude && a.sin() > 0.35 {
+                0.14 * (a * 4.0 + phase_v * 2.2).sin().abs()
+            } else {
+                0.0
+            };
+            let drop_widen = 1.0 + a.sin().max(0.0) * 0.10 - (-a.sin()).max(0.0) * 0.04;
+            let rr = ripple + claude_nub;
+            pts[i] = D2D_POINT_2F {
+                x: a.cos() * rr * drop_widen,
+                y: a.sin() * rr,
+            };
+        }
+        let geom = build_unit_blob_geometry(factory, &pts)?;
+        cache.agent_bodies.insert(key, geom.clone());
+        Ok(geom)
+    })
+}
+
+fn cached_sleeping_body_geom(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    phase: f32,
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    use std::f32::consts::TAU;
+    const STEPS: u8 = 32;
+    let t = (phase * 0.7).rem_euclid(TAU) / TAU;
+    let step = ((t * STEPS as f32).round() as u8) % STEPS;
+    BLOB_GEOM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(geom) = cache.sleeping_bodies.get(&step) {
+            return Ok(geom.clone());
+        }
+        let phase_arg = (step as f32 / STEPS as f32) * TAU;
+        const N: usize = 8;
+        let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; N];
+        for i in 0..N {
+            let a = (i as f32 / N as f32) * TAU;
+            let ripple = 1.0 + 0.045 * (a * 2.0 + phase_arg).sin();
+            let drop_widen = 1.0 + a.sin().max(0.0) * 0.14 - (-a.sin()).max(0.0) * 0.06;
+            pts[i] = D2D_POINT_2F {
+                x: a.cos() * ripple * drop_widen,
+                y: a.sin() * ripple,
+            };
+        }
+        let geom = build_unit_blob_geometry(factory, &pts)?;
+        cache.sleeping_bodies.insert(step, geom.clone());
+        Ok(geom)
+    })
+}
+
+fn cached_codex_band_geom(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    BLOB_GEOM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(geom) = cache.codex_band.as_ref() {
+            return Ok(geom.clone());
+        }
+        unsafe {
+            let band = factory.CreatePathGeometry()?;
+            let bs = band.Open()?;
+            bs.BeginFigure(
+                D2D_POINT_2F { x: -0.98, y: -0.04 },
+                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            bs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: -0.98, y: -1.40 },
+                point2: D2D_POINT_2F { x: 0.98, y: -1.40 },
+                point3: D2D_POINT_2F { x: 0.98, y: -0.04 },
+            });
+            bs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            bs.Close()?;
+            cache.codex_band = Some(band.clone());
+            Ok(band)
+        }
+    })
+}
+
+fn cached_cursor_ears_geom(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    BLOB_GEOM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(geom) = cache.cursor_ears.as_ref() {
+            return Ok(geom.clone());
+        }
+        unsafe {
+            let ear_geom = factory.CreatePathGeometry()?;
+            let es = ear_geom.Open()?;
+            for side in [-1.0f32, 1.0] {
+                es.BeginFigure(
+                    D2D_POINT_2F { x: side * 0.28, y: -0.72 },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                es.AddLine(D2D_POINT_2F { x: side * 0.72, y: -1.18 });
+                es.AddLine(D2D_POINT_2F { x: side * 0.68, y: -0.56 });
+                es.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            es.Close()?;
+            cache.cursor_ears = Some(ear_geom.clone());
+            Ok(ear_geom)
+        }
+    })
+}
+
+fn cached_gemini_sparkle_geom(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    BLOB_GEOM_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(geom) = cache.gemini_sparkle.as_ref() {
+            return Ok(geom.clone());
+        }
+        unsafe {
+            let sp = factory.CreatePathGeometry()?;
+            let s = sp.Open()?;
+            let ir = 0.30;
+            s.BeginFigure(D2D_POINT_2F { x: 0.0, y: -1.0 }, D2D1_FIGURE_BEGIN_FILLED);
+            s.AddLine(D2D_POINT_2F { x: ir, y: -ir });
+            s.AddLine(D2D_POINT_2F { x: 1.0, y: 0.0 });
+            s.AddLine(D2D_POINT_2F { x: ir, y: ir });
+            s.AddLine(D2D_POINT_2F { x: 0.0, y: 1.0 });
+            s.AddLine(D2D_POINT_2F { x: -ir, y: ir });
+            s.AddLine(D2D_POINT_2F { x: -1.0, y: 0.0 });
+            s.AddLine(D2D_POINT_2F { x: -ir, y: -ir });
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            s.Close()?;
+            cache.gemini_sparkle = Some(sp.clone());
+            Ok(sp)
+        }
+    })
+}
+
 /// Draws the animated "Living Fluid Kaze-Blob" agent mascot in Direct2D.
 /// Uses an organic 8-point rippling cubic Bézier loop, state-driven bounce/squash,
 /// a subtle liquid-glass highlight crescent, parallax expressive eyes, and a minimal
@@ -1872,29 +2110,6 @@ pub fn draw_agent_blob(
     let rx = radius * sx;
     let ry = radius * sy;
 
-    // Periodic gentle organic ripple around 8 evenly spaced angles
-    const N: usize = 8;
-    let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; N];
-    for i in 0..N {
-        let a = (i as f32 / N as f32) * TAU + tilt * 0.35;
-        let ripple = 1.0
-            + 0.085 * (a * 2.0 + phase * 1.5).sin()
-            + 0.055 * (a * 3.0 - phase * 1.1).cos();
-        // Claude gets subtle rippling tentacle nubs along the bottom arc
-        let claude_nub = if source == LiveSource::Claude && a.sin() > 0.35 {
-            0.14 * (a * 4.0 + phase * 2.2).sin().abs()
-        } else {
-            0.0
-        };
-        // Slight wider lower silhouette gives a wind-droplet feel
-        let drop_widen = 1.0 + a.sin().max(0.0) * 0.10 - (-a.sin()).max(0.0) * 0.04;
-        let rr = ripple + claude_nub;
-        pts[i] = D2D_POINT_2F {
-            x: bx + a.cos() * rx * rr * drop_widen,
-            y: by + a.sin() * ry * rr,
-        };
-    }
-
     // Back-layer accessory: Antigravity orbital halo behind upper edge
     if source == LiveSource::Antigravity {
         unsafe {
@@ -1917,38 +2132,14 @@ pub fn draw_agent_blob(
         }
     }
 
-    // Build smooth closed cubic Bézier curve via Catmull-Rom tangents
-    let tangent = |idx: usize| -> (f32, f32) {
-        let prev = pts[(idx + N - 1) % N];
-        let next = pts[(idx + 1) % N];
-        ((next.x - prev.x) / 6.0, (next.y - prev.y) / 6.0)
-    };
+    let geom = cached_agent_body_geom(&renderer.d2d_factory, source == LiveSource::Claude, tilt, phase)?;
 
     unsafe {
-        let geom = renderer.d2d_factory.CreatePathGeometry()?;
-        let sink = geom.Open()?;
-        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-        for i in 0..N {
-            let j = (i + 1) % N;
-            let (tx1, ty1) = tangent(i);
-            let (tx2, ty2) = tangent(j);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F {
-                    x: pts[i].x + tx1,
-                    y: pts[i].y + ty1,
-                },
-                point2: D2D_POINT_2F {
-                    x: pts[j].x - tx2,
-                    y: pts[j].y - ty2,
-                },
-                point3: pts[j],
-            });
-        }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-
         let body_brush = renderer.solid_brush(base_color)?;
-        renderer.rt.FillGeometry(&geom, &body_brush, None);
+        with_scale_translate(renderer, bx, by, rx, ry, || {
+            renderer.rt.FillGeometry(&geom, &body_brush, None);
+            Ok(())
+        })?;
 
         // Soft top-left liquid-glass glossy crescent highlight
         let highlight = D2D1_COLOR_F {
@@ -1970,6 +2161,95 @@ pub fn draw_agent_blob(
 
         // Per-agent top/side accessories
         match source {
+            LiveSource::Claude => {
+                // Mini Claude Code octopus hat: darker terracotta/burnt sienna dome with
+                // stubby tentacle-brim curls and a soft peach-cream rim highlight.
+                let cap_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.68,
+                    g: 0.28,
+                    b: 0.16,
+                    a: base_color.a * 0.98,
+                })?;
+                let brim_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 0.56,
+                    g: 0.21,
+                    b: 0.12,
+                    a: base_color.a * 0.98,
+                })?;
+                let rim_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.84,
+                    b: 0.72,
+                    a: base_color.a * 0.90,
+                })?;
+
+                let sway = (phase * 1.3).sin() * radius * 0.03 + tilt * radius * 0.35;
+                let hat_cx = bx + sway;
+                let hat_base_y = by - ry * 0.72;
+                let hat_w = rx * 0.62;
+                let hat_h = ry * 0.44;
+
+                // Dome cap
+                let dome = renderer.d2d_factory.CreatePathGeometry()?;
+                let ds = dome.Open()?;
+                ds.BeginFigure(
+                    D2D_POINT_2F { x: hat_cx - hat_w, y: hat_base_y },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                ds.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: hat_cx - hat_w * 0.95, y: hat_base_y - hat_h * 1.25 },
+                    point2: D2D_POINT_2F { x: hat_cx + hat_w * 0.95, y: hat_base_y - hat_h * 1.25 },
+                    point3: D2D_POINT_2F { x: hat_cx + hat_w, y: hat_base_y },
+                });
+                ds.EndFigure(D2D1_FIGURE_END_CLOSED);
+                ds.Close()?;
+                renderer.rt.FillGeometry(&dome, &cap_brush, None);
+
+                // Peach-cream highlight arc along top-left edge of the dome
+                let hl_arc = renderer.d2d_factory.CreatePathGeometry()?;
+                let hs = hl_arc.Open()?;
+                hs.BeginFigure(
+                    D2D_POINT_2F { x: hat_cx - hat_w * 0.68, y: hat_base_y - hat_h * 0.28 },
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                hs.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F { x: hat_cx - hat_w * 0.56, y: hat_base_y - hat_h * 0.88 },
+                    point2: D2D_POINT_2F { x: hat_cx + hat_w * 0.08, y: hat_base_y - hat_h * 0.96 },
+                    point3: D2D_POINT_2F { x: hat_cx + hat_w * 0.28, y: hat_base_y - hat_h * 0.72 },
+                });
+                hs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                hs.Close()?;
+                renderer.rt.DrawGeometry(
+                    &hl_arc,
+                    &rim_brush,
+                    (radius * 0.085).max(0.85),
+                    Some(&renderer.round_stroke),
+                );
+
+                // 3 stubby rounded tentacle-brim curls along the hat rim
+                let nub_r = (radius * 0.14).max(1.25);
+                for (ox, flare) in [(-0.82f32, -0.10f32), (0.0, 0.0), (0.82, 0.10)] {
+                    let nx = hat_cx + ox * hat_w;
+                    let ny = hat_base_y + (phase * 2.2 + ox * 2.0).sin() * radius * 0.02 + flare.abs() * radius * 0.05;
+                    renderer.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: nx, y: ny },
+                            radiusX: nub_r * 1.15,
+                            radiusY: nub_r * 0.78,
+                        },
+                        &brim_brush,
+                    );
+                }
+
+                // Subtle rim band separating the hat from the blob body
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F { x: hat_cx - hat_w * 0.98, y: hat_base_y },
+                    D2D_POINT_2F { x: hat_cx + hat_w * 0.98, y: hat_base_y },
+                    &rim_brush,
+                    (radius * 0.075).max(0.8),
+                    Some(&renderer.round_stroke),
+                );
+            }
             LiveSource::Codex => {
                 // High-contrast emerald-mint headphones (stays crisp on OLED black, dark glass, and cool-grey body)
                 let band_brush = renderer.solid_brush(D2D1_COLOR_F {
@@ -1990,39 +2270,19 @@ pub fn draw_agent_blob(
                     b: 0.56,
                     a: base_color.a * 0.98,
                 })?;
-                let band = renderer.d2d_factory.CreatePathGeometry()?;
-                let bs = band.Open()?;
+                let band = cached_codex_band_geom(&renderer.d2d_factory)?;
                 let band_w = rx * 0.98;
                 let cup_y = by - ry * 0.04;
-                bs.BeginFigure(
-                    D2D_POINT_2F {
-                        x: bx - band_w,
-                        y: cup_y,
-                    },
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
-                );
-                bs.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
-                    point1: D2D_POINT_2F {
-                        x: bx - band_w,
-                        y: by - ry * 1.40,
-                    },
-                    point2: D2D_POINT_2F {
-                        x: bx + band_w,
-                        y: by - ry * 1.40,
-                    },
-                    point3: D2D_POINT_2F {
-                        x: bx + band_w,
-                        y: cup_y,
-                    },
-                });
-                bs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
-                bs.Close()?;
-                renderer.rt.DrawGeometry(
-                    &band,
-                    &band_brush,
-                    (radius * 0.15).max(1.4),
-                    Some(&renderer.round_stroke),
-                );
+                let stroke_unit = ((radius * 0.15).max(1.4) / radius.max(1.0)).max(0.05);
+                with_scale_translate(renderer, bx, by, rx, ry, || {
+                    renderer.rt.DrawGeometry(
+                        &band,
+                        &band_brush,
+                        stroke_unit,
+                        Some(&renderer.round_stroke),
+                    );
+                    Ok(())
+                })?;
                 let cup_rx = (radius * 0.19).max(1.4);
                 let cup_ry = (radius * 0.30).max(2.1);
                 for side in [-1.0f32, 1.0] {
@@ -2047,29 +2307,12 @@ pub fn draw_agent_blob(
                 }
             }
             LiveSource::Cursor => {
-                // Crisp tiny pointed ear-tufts
-                let ear_geom = renderer.d2d_factory.CreatePathGeometry()?;
-                let es = ear_geom.Open()?;
-                for side in [-1.0f32, 1.0] {
-                    es.BeginFigure(
-                        D2D_POINT_2F {
-                            x: bx + side * rx * 0.28,
-                            y: by - ry * 0.72,
-                        },
-                        D2D1_FIGURE_BEGIN_FILLED,
-                    );
-                    es.AddLine(D2D_POINT_2F {
-                        x: bx + side * rx * 0.72,
-                        y: by - ry * 1.18,
-                    });
-                    es.AddLine(D2D_POINT_2F {
-                        x: bx + side * rx * 0.68,
-                        y: by - ry * 0.56,
-                    });
-                    es.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
-                es.Close()?;
-                renderer.rt.FillGeometry(&ear_geom, &body_brush, None);
+                // Crisp tiny pointed ear-tufts (cached unit geometry)
+                let ear_geom = cached_cursor_ears_geom(&renderer.d2d_factory)?;
+                with_scale_translate(renderer, bx, by, rx, ry, || {
+                    renderer.rt.FillGeometry(&ear_geom, &body_brush, None);
+                    Ok(())
+                })?;
             }
             LiveSource::Windsurf => {
                 // Sweeping little wave-curl crest on top
@@ -2094,7 +2337,7 @@ pub fn draw_agent_blob(
                 );
             }
             LiveSource::Gemini => {
-                // Floating 4-point sparkle beside upper-right edge
+                // Floating 4-point sparkle beside upper-right edge (cached unit geometry)
                 let spx = bx + rx * 0.92;
                 let spy = by - ry * 0.78 + (phase * 2.5).sin() * radius * 0.08;
                 let sr = radius * (0.28 + 0.05 * (phase * 3.0).sin());
@@ -2104,20 +2347,11 @@ pub fn draw_agent_blob(
                     b: 1.0,
                     a: base_color.a * 0.95,
                 })?;
-                let sp = renderer.d2d_factory.CreatePathGeometry()?;
-                let s = sp.Open()?;
-                let ir = sr * 0.30;
-                s.BeginFigure(D2D_POINT_2F { x: spx, y: spy - sr }, D2D1_FIGURE_BEGIN_FILLED);
-                s.AddLine(D2D_POINT_2F { x: spx + ir, y: spy - ir });
-                s.AddLine(D2D_POINT_2F { x: spx + sr, y: spy });
-                s.AddLine(D2D_POINT_2F { x: spx + ir, y: spy + ir });
-                s.AddLine(D2D_POINT_2F { x: spx, y: spy + sr });
-                s.AddLine(D2D_POINT_2F { x: spx - ir, y: spy + ir });
-                s.AddLine(D2D_POINT_2F { x: spx - sr, y: spy });
-                s.AddLine(D2D_POINT_2F { x: spx - ir, y: spy - ir });
-                s.EndFigure(D2D1_FIGURE_END_CLOSED);
-                s.Close()?;
-                renderer.rt.FillGeometry(&sp, &sparkle_brush, None);
+                let sp = cached_gemini_sparkle_geom(&renderer.d2d_factory)?;
+                with_scale_translate(renderer, spx, spy, sr, sr, || {
+                    renderer.rt.FillGeometry(&sp, &sparkle_brush, None);
+                    Ok(())
+                })?;
             }
             LiveSource::Terminal => {
                 // Tiny glowing mini antenna
@@ -2340,49 +2574,15 @@ pub fn draw_sleeping_blob(
     phase: f32,
     accent: D2D1_COLOR_F,
 ) -> Result<()> {
-    use std::f32::consts::TAU;
-
     let breath = (phase * 0.85).sin();
     let rx = radius * (1.0 + breath * 0.055);
     let ry = radius * (0.94 - breath * 0.045);
     let bx = cx;
     let by = cy + breath * radius * 0.04;
 
-    const N: usize = 8;
-    let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; N];
-    for i in 0..N {
-        let a = (i as f32 / N as f32) * TAU;
-        let ripple = 1.0 + 0.045 * (a * 2.0 + phase * 0.7).sin();
-        let drop_widen = 1.0 + a.sin().max(0.0) * 0.14 - (-a.sin()).max(0.0) * 0.06;
-        pts[i] = D2D_POINT_2F {
-            x: bx + a.cos() * rx * ripple * drop_widen,
-            y: by + a.sin() * ry * ripple,
-        };
-    }
-
-    let tangent = |idx: usize| -> (f32, f32) {
-        let prev = pts[(idx + N - 1) % N];
-        let next = pts[(idx + 1) % N];
-        ((next.x - prev.x) / 6.0, (next.y - prev.y) / 6.0)
-    };
+    let geom = cached_sleeping_body_geom(&renderer.d2d_factory, phase)?;
 
     unsafe {
-        let geom = renderer.d2d_factory.CreatePathGeometry()?;
-        let sink = geom.Open()?;
-        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-        for i in 0..N {
-            let j = (i + 1) % N;
-            let (tx1, ty1) = tangent(i);
-            let (tx2, ty2) = tangent(j);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D_POINT_2F { x: pts[i].x + tx1, y: pts[i].y + ty1 },
-                point2: D2D_POINT_2F { x: pts[j].x - tx2, y: pts[j].y - ty2 },
-                point3: pts[j],
-            });
-        }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-
         // Soft calm translucent sleep tint
         let body = D2D1_COLOR_F {
             r: accent.r,
@@ -2390,7 +2590,11 @@ pub fn draw_sleeping_blob(
             b: accent.b,
             a: accent.a * 0.78,
         };
-        renderer.rt.FillGeometry(&geom, &renderer.solid_brush(body)?, None);
+        let body_brush = renderer.solid_brush(body)?;
+        with_scale_translate(renderer, bx, by, rx, ry, || {
+            renderer.rt.FillGeometry(&geom, &body_brush, None);
+            Ok(())
+        })?;
 
         // Soft glossy highlight
         let hl = D2D1_ELLIPSE {

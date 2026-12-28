@@ -659,8 +659,11 @@ fn draw_compact_pending_approval(
     let text_x = body.x + 43.0;
     let text_w = (body.w - 198.0).max(80.0);
     let pending = state.pending_approval_count(None);
+    let native = activity.actions.iter().any(|action| action.id == "open_codex");
     let title = if pending > 1 {
         format!("{} · {pending} pending approvals", activity.source.label())
+    } else if native {
+        format!("{} · Review request", activity.source.label())
     } else if activity.actions.is_empty() {
         format!("{} · Sending decision", activity.source.label())
     } else {
@@ -672,6 +675,15 @@ fn draw_compact_pending_approval(
         RectF::new(text_x, body.y + 23.0, text_w, 17.0), tokens.text_primary, TextAlign::LeftCenter)?;
     // Do not expose action hit regions until the expanded-width banner is visible.
     if body.w < 320.0 { return Ok(()); }
+    if native {
+        let rect = RectF::new(body.x + body.w - 146.0, cy - 13.0, 118.0, 26.0);
+        let hovered = state.mouse_pos.is_some_and(|(x, y)| rect.contains(x, y));
+        let mut fill = amber;
+        fill.a = if hovered { 0.35 } else { 0.16 };
+        renderer.draw_rounded_card(rect, 8.0, fill, Some(amber))?;
+        renderer.draw_text("Open Codex", &renderer.font_micro, rect, tokens.text_primary, TextAlign::Center)?;
+        state.hit_regions.push(HitRegion { rect, action: HitAction::TriggerLiveActivityAction(crate::state::live_activity_action_key(&activity.id, "open_codex")) });
+    }
     for (label, offset, color) in [("Allow", 146.0, rgba(68, 219, 138, 0.94)), ("Deny", 84.0, rgba(245, 92, 92, 0.92))] {
         let Some(action) = activity.actions.iter().find(|action| action.label == label) else { continue; };
         let rect = RectF::new(body.x + body.w - offset, cy - 13.0, 56.0, 26.0);

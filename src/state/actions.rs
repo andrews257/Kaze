@@ -284,6 +284,7 @@ pub enum HitAction {
     OpenWeatherSettings,
     ToggleClipboardEnabled,
     ToggleLyricsEnabled,
+    ToggleLiveAgentsEnabled,
     ToggleAutoUpdateChecks,
     ToggleTimerSound,
     EnableClipboardFromPrompt,

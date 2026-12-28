@@ -72,6 +72,16 @@ pub fn kaze_exe_path() -> String {
 const CODEX_PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 const CODEX_EVENTS: [&str; 7] = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "Interrupt", "SessionEnd"];
 
+fn codex_package_registered() -> bool {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
+    let family: Vec<u16> = CODEX_PACKAGE_FAMILY.encode_utf16().chain(Some(0)).collect();
+    let mut count = 0;
+    let mut len = 0;
+    unsafe { GetPackagesByPackageFamily(PCWSTR(family.as_ptr()), &mut count, None, &mut len, PWSTR::null()) == ERROR_INSUFFICIENT_BUFFER && count > 0 }
+}
+
 /// Resolve the registered Store package without relying on a versioned WindowsApps path or PATH.
 fn codex_package_cli() -> Option<PathBuf> {
     use windows::core::{PCWSTR, PWSTR};
@@ -122,7 +132,7 @@ pub fn agent_setup_steps(source: LiveSource) -> &'static str {
             "1. Click Connect.\n2. Done — Antigravity loads Kaze hooks right away (no restart or approval needed)."
         }
         LiveSource::Codex => {
-            "1. Click Connect.\n2. In ChatGPT / Codex Desktop: Settings → Coding → Hooks → Trust all (or run /hooks in Codex CLI).\n3. Run one task — Kaze switches to Verified automatically.\n\nActive status & 5h/7d limit rings work automatically from local logs even without hooks."
+            "1. Click Connect.\n2. In ChatGPT / Codex Desktop: Settings → Hooks, review and trust Kaze (or run /hooks in Codex CLI).\n3. Run one task — Kaze switches to Verified automatically.\n\nActive status & 5h/7d limit rings work automatically from local logs even without hooks."
         }
         LiveSource::Claude => {
             "1. Click Connect.\n2. Restart Claude Code or start a new session.\n3. Run a prompt — Kaze switches to Verified and shows Allow / Deny prompts.\n\nToken logs are read automatically from local session files."
@@ -149,7 +159,7 @@ pub fn agent_setup_steps(source: LiveSource) -> &'static str {
 /// Short, plain-English next-step line shown directly under the agent title.
 pub fn next_step_hint(source: LiveSource, connected: bool, verified: bool, stale_exe: bool) -> &'static str {
     if stale_exe {
-        return "Kaze moved or rebuilt — click Repair to update hook path.";
+        return "Kaze hook needs repair. Click Repair to update its configuration.";
     }
     if verified {
         return "Connected and receiving live hook events.";
@@ -159,7 +169,7 @@ pub fn next_step_hint(source: LiveSource, connected: bool, verified: bool, stale
     }
     match source {
         LiveSource::Antigravity => "Ready — run one prompt to verify.",
-        LiveSource::Codex => "Trust Kaze in Settings → Coding → Hooks → Trust all.",
+        LiveSource::Codex => "Review and trust Kaze in Codex Settings → Hooks.",
         LiveSource::Cursor | LiveSource::Windsurf => "Reload the app window once to finish.",
         LiveSource::Claude | LiveSource::Gemini | LiveSource::Copilot => {
             "Start a new session once to finish."
@@ -189,7 +199,7 @@ pub fn codex_cli_available() -> bool {
 pub fn open_codex_review_terminal() -> Result<(), String> {
     if !codex_cli_available() {
         return Err(
-            "Codex CLI not found on PATH — trust Kaze in Codex Desktop: Settings → Coding → Hooks → Trust all."
+            "Codex CLI unavailable. Review and trust Kaze in Codex Desktop Settings → Hooks."
                 .to_string(),
         );
     }
@@ -211,7 +221,7 @@ pub fn open_codex_review_terminal() -> Result<(), String> {
 
 /// Best-effort installation detection. Configuration files alone are not evidence of installation.
 pub fn agent_install_detected(source: LiveSource) -> bool {
-    if source == LiveSource::Codex && (codex_package_cli().is_some() || crate::sys::agents::discover_running_agent_windows().contains_key(&source)) { return true; }
+    if source == LiveSource::Codex && (codex_package_registered() || crate::sys::agents::discover_running_agent_windows().contains_key(&source)) { return true; }
     if detect_running_agent_apps().contains(&source) { return true; }
     let names: &[&str] = match source {
         LiveSource::Claude => &["claude"],
@@ -391,6 +401,15 @@ fn codex_hook_target(handler: &Value, event: &str) -> Option<PathBuf> {
 fn codex_hook_healthy(group: &Value, handler: &Value, event: &str) -> bool {
     let matcher = group.get("matcher").and_then(Value::as_str).unwrap_or("");
     matches!(matcher, "" | "*" | ".*") && codex_hook_target(handler, event).is_some_and(|path| path.is_file())
+        && codex_hook_transport_healthy(handler)
+}
+
+fn codex_hook_transport_healthy(handler: &Value) -> bool {
+    // PowerShell writes the Task<VoidTaskResult> return value unless explicitly discarded.
+    // This invalidates the JSON response even though Kaze returned exit code zero.
+    !handler.get("commandWindows").and_then(Value::as_str).is_some_and(|command| {
+        command.contains("$output.GetAwaiter().GetResult()") && !command.contains("[void]$output.GetAwaiter().GetResult()")
+    })
 }
 
 fn codex_hooks_healthy(root: &Value) -> bool {
@@ -408,7 +427,7 @@ fn codex_hook_entry(exe: &str, event: &str) -> Value {
     json!({
         "type": "command",
         "command": format!("\"{exe}\" {args}"),
-        "commandWindows": format!("$info = New-Object System.Diagnostics.ProcessStartInfo; $info.FileName = '{ps_exe}'; $info.Arguments = '{args}'; $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $p = [System.Diagnostics.Process]::Start($info); $output = $p.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput()); [Console]::OpenStandardInput().CopyTo($p.StandardInput.BaseStream); $p.StandardInput.Close(); $p.WaitForExit(); $output.GetAwaiter().GetResult(); exit $p.ExitCode"),
+        "commandWindows": format!("$info = New-Object System.Diagnostics.ProcessStartInfo; $info.FileName = '{ps_exe}'; $info.Arguments = '{args}'; $info.UseShellExecute = $false; $info.CreateNoWindow = $true; $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $p = [System.Diagnostics.Process]::Start($info); $output = $p.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput()); [Console]::OpenStandardInput().CopyTo($p.StandardInput.BaseStream); $p.StandardInput.Close(); $p.WaitForExit(); [void]$output.GetAwaiter().GetResult(); exit $p.ExitCode"),
         "timeout": timeout
     })
 }
@@ -432,7 +451,13 @@ fn merge_codex_hooks(root: &mut Value, exe: &str) -> Result<(), String> {
                 if !codex_kaze_handler(handler) { return true; }
                 if installed || !wildcard { return false; }
                 if !codex_hook_target(handler, event).is_some_and(|path| path.is_file()) {
-                    *handler = codex_hook_entry(target, event);
+                    let replacement = codex_hook_entry(target, event);
+                    handler["command"] = replacement["command"].clone();
+                    handler["commandWindows"] = replacement["commandWindows"].clone();
+                } else if !codex_hook_transport_healthy(handler) {
+                    if let Some(command) = handler["commandWindows"].as_str() {
+                        handler["commandWindows"] = json!(command.replace("; $output.GetAwaiter().GetResult();", "; [void]$output.GetAwaiter().GetResult();"));
+                    }
                 }
                 installed = true;
                 true
@@ -930,11 +955,42 @@ mod tests {
     }
 
     #[test]
-    fn setup_guides_mention_codex_desktop_trust_all() {
+    fn codex_repair_preserves_valid_windows_wrappers_and_unrelated_handlers() {
+        let dir = std::env::temp_dir().join(format!("kaze-codex-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("kaze.exe");
+        std::fs::write(&exe, []).unwrap();
+        let path = exe.to_str().unwrap();
+        let other = json!({"type": "command", "command": "other-hook", "timeout": 20});
+        let mut root = json!({"description":"user hooks", "hooks":{"PreToolUse":[{"matcher":"", "hooks":[other.clone(), codex_hook_entry(path, "PreToolUse")]}]}});
+        merge_codex_hooks(&mut root, path).unwrap();
+        assert!(codex_hooks_healthy(&root));
+        assert_eq!(root["hooks"]["PreToolUse"][0]["hooks"][0], other);
+        let original = root.clone();
+        merge_codex_hooks(&mut root, "C:\\a different build\\kaze.exe").unwrap();
+        assert_eq!(root, original);
+        let old_wrapper = root["hooks"]["PermissionRequest"][0]["hooks"][0]["commandWindows"].as_str().unwrap().replace("[void]$output.GetAwaiter().GetResult()", "$output.GetAwaiter().GetResult()");
+        root["hooks"]["PermissionRequest"][0]["hooks"][0]["commandWindows"] = json!(old_wrapper);
+        assert!(!codex_hooks_healthy(&root));
+        merge_codex_hooks(&mut root, path).unwrap();
+        assert_eq!(root, original);
+        root["hooks"]["Stop"][0]["hooks"][0]["command"] = json!("old non-Windows command");
+        assert!(codex_hooks_healthy(&root));
+        root["hooks"]["Stop"][0]["hooks"][0]["commandWindows"] = json!("& 'C:\\missing\\kaze.exe' --hook-stdin --source codex --hook-event Stop");
+        assert!(!codex_hooks_healthy(&root));
+        merge_codex_hooks(&mut root, path).unwrap();
+        assert!(codex_hooks_healthy(&root));
+        assert_eq!(root["hooks"]["PreToolUse"][0]["hooks"][0], other);
+        std::fs::remove_file(exe).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn setup_guides_mention_codex_desktop_hook_review() {
         let guide = agent_setup_steps(LiveSource::Codex);
-        assert!(guide.contains("Trust all"));
+        assert!(guide.contains("review and trust Kaze"));
         assert!(guide.contains("Hooks"));
-        assert!(next_step_hint(LiveSource::Codex, true, false, false).contains("Trust all"));
+        assert!(next_step_hint(LiveSource::Codex, true, false, false).contains("trust Kaze"));
         assert!(next_step_hint(LiveSource::Antigravity, true, true, false).contains("live hook"));
     }
 

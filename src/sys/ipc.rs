@@ -154,7 +154,7 @@ impl IpcBridge {
                         w!(r"\\.\pipe\kaze-ipc"),
                         PIPE_ACCESS_DUPLEX,
                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        8,
+                        32,
                         8192,
                         8192,
                         0,
@@ -282,6 +282,7 @@ fn handle_pipe_client(handle: HANDLE, hwnd_raw: isize, queue: Arc<Mutex<VecDeque
                         write_pipe_response(handle, &payload)
                     } else { false }
                 } else { false };
+                if !delivered { crate::sys::agents::log_approval_transport(if action.is_some() { "reply_delivery_failed" } else { "reply_expired_or_cancelled" }, None); }
                 enqueue_ipc_command(&queue, hwnd_raw, IpcCommand::ReplyFinished { id, action, delivered });
             }
         } else {
@@ -532,10 +533,12 @@ pub fn try_handle_cli_args() -> bool {
                 }
                 IpcMessage::Clear { .. } => {}
             }
-            if let Ok(Some(resp)) = send_to_pipe(&msg, wants_reply) {
-                if wants_reply {
-                    pipe_reply = Some(resp);
-                }
+            let approval = matches!(&msg, IpcMessage::Activity { actions, .. } if actions.iter().any(|action| matches!(action.id.as_str(), "allow" | "open_codex")));
+            match send_to_pipe(&msg, wants_reply) {
+                Ok(Some(resp)) if wants_reply => pipe_reply = Some(resp),
+                Ok(None) if wants_reply => crate::sys::agents::log_approval_transport("native_fallback_no_reply", None),
+                Err(error) if approval => crate::sys::agents::log_approval_transport("approval_ipc_failed", error.raw_os_error()),
+                _ => {}
             }
         }
         if let (Some(raw_reply), Some(expected_id)) = (pipe_reply, expected_reply_id) {
@@ -695,7 +698,7 @@ fn send_to_pipe_at(pipe_name: &str, msg: &IpcMessage, wait_reply: bool) -> std::
     let mut file = loop {
         match std::fs::OpenOptions::new().read(true).write(true).open(pipe_name) {
             Ok(file) => break file,
-            Err(error) if attempts < 4 && matches!(error.raw_os_error(), Some(2 | 231)) => {
+            Err(error) if attempts < (if wait_reply { 20 } else { 8 }) && matches!(error.raw_os_error(), Some(2 | 231)) => {
                 // The listener may still be creating its next pipe instance.
                 attempts += 1;
                 thread::sleep(Duration::from_millis(40));
@@ -1299,7 +1302,7 @@ pub fn parse_hook_stdin_messages(
     let activity = IpcMessage::Activity {
         telemetry,
         observed_ms,
-        id: act_id,
+        id: act_id.clone(),
         source: Some(src_id.to_string()),
         state: Some(state_str.to_string()),
         title,
@@ -1323,6 +1326,21 @@ pub fn parse_hook_stdin_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_structured_requests_open_native_controls_without_a_hook_decision() {
+        for tool in ["request_permissions", "request_user_input", "request_user_input_async", "exit_plan_mode"] {
+            let payload = serde_json::json!({"session_id":"thread", "tool_name": tool, "tool_use_id":"call-1"}).to_string();
+            for event in ["PreToolUse", "PermissionRequest"] {
+                let messages = parse_hook_stdin_messages(Some("codex"), Some(event), &payload);
+                assert!(matches!(&messages[0], IpcMessage::Activity { id, actions, wait_reply: false, state: Some(state), .. } if id.ends_with(":approval:native:call-1") && state == "waiting" && actions.len() == 1 && actions[0].id == "open_codex"));
+            }
+            let messages = parse_hook_stdin_messages(Some("codex"), Some("PostToolUse"), &payload);
+            assert!(matches!(&messages[0], IpcMessage::Clear { id } if id.ends_with(":approval:native:call-1")));
+            assert!(matches!(messages.last(), Some(IpcMessage::Activity { state: Some(state), .. }) if state == "working"));
+        }
+        assert_eq!(hook_stdout_reply(Some("codex"), Some("PermissionRequest")), "{}");
+    }
 
     #[test]
     fn hook_sessions_are_distinct_and_report_available_metrics() {

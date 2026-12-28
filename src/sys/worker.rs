@@ -217,6 +217,7 @@ pub enum SystemCommand {
     SearchCities(String),
     SetClipboardEnabled(bool),
     SetLyricsEnabled(bool),
+    SetLiveAgentsEnabled(bool),
     RefreshApps,
     LaunchApp(u64),
     RefreshWallpapers,
@@ -288,6 +289,7 @@ impl SystemWorker {
         init_weather: WeatherSource,
         init_clipboard_enabled: bool,
         init_lyrics_enabled: bool,
+        init_live_agents_enabled: bool,
     ) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveSnapshot::default()));
         let (tx, rx) = mpsc::channel::<SystemCommand>();
@@ -323,6 +325,7 @@ impl SystemWorker {
             let mut clip_store = ClipboardStore::load();
             let mut clipboard_enabled = init_clipboard_enabled;
             let mut lyrics_enabled = init_lyrics_enabled;
+            let mut live_agents_enabled = init_live_agents_enabled;
             let mut today_store = TodayStore::load();
             let mut weather_source = init_weather;
             let mut apps_catalog = AppsCatalog::new();
@@ -452,6 +455,9 @@ impl SystemWorker {
                             &mut clip_store,
                             &mut clipboard_enabled,
                             &mut lyrics_enabled,
+                            &mut live_agents_enabled,
+                            &mut last_agent_poll,
+                            &mut last_agents,
                             &mut today_store,
                             &mut weather_source,
                             &mut apps_catalog,
@@ -490,6 +496,9 @@ impl SystemWorker {
                                 &mut clip_store,
                                 &mut clipboard_enabled,
                                 &mut lyrics_enabled,
+                                &mut live_agents_enabled,
+                                &mut last_agent_poll,
+                                &mut last_agents,
                                 &mut today_store,
                                 &mut weather_source,
                                 &mut apps_catalog,
@@ -563,7 +572,7 @@ impl SystemWorker {
                         &mut last_wp_fp,
                         &mut active_wp_accent,
                     );
-                    if last_agent_poll.elapsed() >= Duration::from_secs(5) {
+                    if live_agents_enabled && last_agent_poll.elapsed() >= Duration::from_secs(5) {
                         last_agents = crate::sys::agents::discover_agent_snapshot();
                         last_agent_poll = Instant::now();
                         agent_updated = true;
@@ -997,6 +1006,9 @@ impl SystemWorker {
         clip_store: &mut ClipboardStore,
         clipboard_enabled: &mut bool,
         lyrics_enabled: &mut bool,
+        live_agents_enabled: &mut bool,
+        last_agent_poll: &mut Instant,
+        last_agents: &mut crate::sys::agents::AgentDiscoverySnapshot,
         today_store: &mut TodayStore,
         weather_source: &mut WeatherSource,
         apps_catalog: &mut AppsCatalog,
@@ -1568,6 +1580,17 @@ impl SystemWorker {
             }
             SystemCommand::SetLyricsEnabled(enabled) => {
                 *lyrics_enabled = enabled;
+            }
+            SystemCommand::SetLiveAgentsEnabled(enabled) => {
+                *live_agents_enabled = enabled;
+                if enabled {
+                    *last_agent_poll = Instant::now() - Duration::from_secs(20);
+                } else {
+                    *last_agents = crate::sys::agents::AgentDiscoverySnapshot::default();
+                    if let Ok(mut g) = snap.lock() {
+                        g.agents = Arc::new(last_agents.clone());
+                    }
+                }
             }
             SystemCommand::CopyClip(id) => {
                 let copied = clip_store.copy_to_system(id);

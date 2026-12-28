@@ -253,6 +253,8 @@ pub const ACCENT_PRESETS: [(&str, RgbColor); 7] = [
 #[serde(default)]
 pub struct AppConfig {
     pub visibility_mode: VisibilityMode,
+    /// Whether Kaze enables Live coding agents (Today Live card & local session/hook polling).
+    pub live_agents_enabled: bool,
     pub agent_notch_pinned: bool,
     pub posture: Posture,
     pub appearance_mode: AppearanceMode,
@@ -307,6 +309,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             visibility_mode: VisibilityMode::SmartFullscreenHide,
+            live_agents_enabled: false,
             agent_notch_pinned: false,
             posture: Posture::Notch,
             appearance_mode: AppearanceMode::LiquidGlass,
@@ -361,6 +364,12 @@ impl AppConfig {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             if val.get("monitor_mode").is_none() && cfg.preferred_monitor.is_some() {
                 cfg.monitor_mode = MonitorMode::Pinned;
+            }
+            // Profiles created before the Live agents switch already opted in by
+            // connecting an integration. Preserve that choice, including Codex approvals.
+            if val.get("live_agents_enabled").is_none() {
+                cfg.live_agents_enabled = crate::sys::integrations::INTEGRATIONS_AGENTS.iter().copied()
+                    .any(crate::sys::integrations::is_connected);
             }
         }
         cfg.glass_frost = cfg.glass_frost.clamp(0.0, 1.0);
@@ -438,6 +447,7 @@ mod tests {
             serde_json::from_str(r#"{"glass_frost": 4.5, "posture": "FloatingPill"}"#).unwrap();
         assert_eq!(partial.posture, super::Posture::FloatingPill);
         assert!(!partial.clipboard_enabled, "clipboard must default off");
+        assert!(!partial.live_agents_enabled, "live agents must default off");
         assert!(partial.lyrics_enabled, "lyrics must default on");
         assert!(partial.auto_update_checks, "auto update checks must default on");
         assert!(partial.timer_sound_enabled, "timer sound must default on");

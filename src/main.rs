@@ -182,7 +182,7 @@ struct Runtime {
     dpi_scale: f32,
     monitor_rect: RECT,
     anim_timer_active: bool,
-    ambient_timer_active: bool,
+    ambient_timer_ms: u32,
     caret_timer_active: bool,
     mouse_tracking: bool,
     prev_lbutton_down: bool,
@@ -299,8 +299,16 @@ fn main() {
                 cell.borrow_mut().as_mut().is_some_and(|rt| {
                     let moving = rt.window_visible && rt.state.is_animating();
                     let drive = moving || (rt.window_visible && rt.state.dirty);
-                    let ambient = !moving && rt.window_visible && (needs_ambient_playback_pacing(rt) || rt.state.has_live_animation());
-                    set_ambient_timer(rt, ambient);
+                    let ambient_ms = if !moving && rt.window_visible {
+                        if needs_ambient_playback_pacing(rt) {
+                            Some(33)
+                        } else {
+                            rt.state.ambient_anim_interval_ms()
+                        }
+                    } else {
+                        None
+                    };
+                    set_ambient_timer(rt, ambient_ms);
                     drive
                 })
             });
@@ -505,7 +513,7 @@ unsafe extern "system" fn wnd_proc(
                 let Some(rt) = borrow.as_mut() else {
                     return;
                 };
-                if id == TIMER_ANIM && rt.ambient_timer_active {
+                if id == TIMER_ANIM && rt.ambient_timer_ms > 0 {
                     rt.state.dirty = true;
                 } else if id == TIMER_MONITOR {
                     tick_monitor(rt);
@@ -749,6 +757,7 @@ unsafe fn msg_create(hwnd: HWND) -> LRESULT {
     let init_weather = WeatherSource::from_config(&cfg);
     let init_clip = cfg.clipboard_enabled;
     let init_lyrics = cfg.lyrics_enabled;
+    let init_live_agents = cfg.live_agents_enabled;
     let init_auto_updates = cfg.auto_update_checks;
     let mut state = AppState::new(cfg);
     if state.initialize_release_notice(config_existed, env!("CARGO_PKG_VERSION")) {
@@ -795,7 +804,7 @@ unsafe fn msg_create(hwnd: HWND) -> LRESULT {
         t.set_seasonal(state.is_christmas_window);
     }
     let taskbar_created_msg = taskbar_created_message();
-    let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
+    let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics, init_live_agents);
     let init_primary = state
         .monitors
         .iter()
@@ -863,7 +872,7 @@ unsafe fn msg_create(hwnd: HWND) -> LRESULT {
             dpi_scale,
             monitor_rect: mon,
             anim_timer_active: false,
-            ambient_timer_active: false,
+            ambient_timer_ms: 0,
             caret_timer_active: false,
             mouse_tracking: false,
             prev_lbutton_down: false,
@@ -897,6 +906,9 @@ unsafe fn msg_live_ipc() -> LRESULT {
             for cmd in cmds {
                 match cmd {
                     IpcCommand::Event { event, reply_tx } => {
+                        if event.source.is_agent() && !rt.state.config.live_agents_enabled {
+                            continue;
+                        }
                         if let Some(tx) = reply_tx {
                             rt.ipc.register_reply(event.id.clone(), tx);
                         }
@@ -909,6 +921,11 @@ unsafe fn msg_live_ipc() -> LRESULT {
                         changed = true;
                     }
                     IpcCommand::Activity { activity, reply_tx } => {
+                        if activity.source.is_agent() && !rt.state.config.live_agents_enabled {
+                            // Dropping the reply channel releases Codex to its normal prompt
+                            // when Live agents are explicitly disabled.
+                            continue;
+                        }
                         if let Some(tx) = reply_tx {
                             rt.ipc.register_reply(activity.id.clone(), tx);
                         }
@@ -2074,17 +2091,21 @@ unsafe fn handle_compact_wheel(rt: &mut Runtime, screen_pos: LPARAM, delta: f32)
     }
 }
 
-unsafe fn set_ambient_timer(rt: &mut Runtime, enabled: bool) {
-    if enabled && !rt.ambient_timer_active {
-        if !rt.anim_timer_active {
-            rt.state.reset_anim_clock();
-            rt.anim_timer_active = true;
+unsafe fn set_ambient_timer(rt: &mut Runtime, interval_ms: Option<u32>) {
+    match interval_ms {
+        Some(ms) if ms != rt.ambient_timer_ms => {
+            if !rt.anim_timer_active {
+                rt.state.reset_anim_clock();
+                rt.anim_timer_active = true;
+            }
+            let _ = SetTimer(rt.hwnd, TIMER_ANIM, ms, None);
+            rt.ambient_timer_ms = ms;
         }
-        let _ = SetTimer(rt.hwnd, TIMER_ANIM, 33, None);
-        rt.ambient_timer_active = true;
-    } else if !enabled && rt.ambient_timer_active {
-        let _ = KillTimer(rt.hwnd, TIMER_ANIM);
-        rt.ambient_timer_active = false;
+        None if rt.ambient_timer_ms > 0 => {
+            let _ = KillTimer(rt.hwnd, TIMER_ANIM);
+            rt.ambient_timer_ms = 0;
+        }
+        _ => {}
     }
 }
 
@@ -3048,7 +3069,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 })
             });
             if let Some((act_id, action_id)) = matches.next().filter(|_| matches.next().is_none()) {
-                if rt.ipc.send_reply(&act_id, &action_id) {
+                if action_id == "open_codex" {
+                    let target = rt.state.live_activities.iter().find(|a| a.id == act_id).and_then(|a| a.target_hwnd);
+                    if !crate::sys::agents::focus_agent_window(crate::state::LiveSource::Codex, target, None) {
+                        rt.state.show_toast("Open Codex to review the request", false);
+                    }
+                    rt.state.dirty = true;
+                } else if rt.ipc.send_reply(&act_id, &action_id) {
                     if let Some(activity) = rt.state.live_activities.iter_mut().find(|a| a.id == act_id) {
                         activity.actions.clear();
                         activity.detail = Some("Sending decision…".into());
@@ -3100,7 +3127,14 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
         }
         HitAction::ConnectIntegration(agent) => {
             match crate::sys::integrations::connect_agent(agent) {
-                Ok(msg) => rt.state.show_toast(msg, false),
+                Ok(msg) => {
+                    if !rt.state.config.live_agents_enabled {
+                        rt.state.config.live_agents_enabled = true;
+                        rt.state.config.save();
+                        let _ = rt.worker.tx.send(SystemCommand::SetLiveAgentsEnabled(true));
+                    }
+                    rt.state.show_toast(msg, false);
+                }
                 Err(err) => rt.state.show_toast(err, true),
             }
             rt.state.refresh_integration_status();
@@ -3619,6 +3653,27 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.config.clipboard_prompt_dismissed = true;
             rt.state.config.save();
             let _ = rt.worker.tx.send(SystemCommand::SetClipboardEnabled(next));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleLiveAgentsEnabled => {
+            let next = !rt.state.config.live_agents_enabled;
+            rt.state.config.live_agents_enabled = next;
+            rt.state.config.save();
+            if !next {
+                rt.state.today_activity_view = false;
+                rt.state.selected_agent_activity = None;
+                rt.state.live_activities.retain(|a| !a.source.is_agent());
+                rt.state.live_events.retain(|e| !e.source.is_agent());
+                rt.state.recent_live_events.retain(|e| !e.source.is_agent());
+                rt.state.pending_agent_prompts.clear();
+                rt.state.compact_activity_id = None;
+                rt.ipc.clear_orphan_hook_replies(&rt.state.live_activities);
+                rt.state.sync_compact_pages();
+            } else {
+                rt.state.refresh_integration_status();
+            }
+            let _ = rt.worker.tx.send(SystemCommand::SetLiveAgentsEnabled(next));
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }

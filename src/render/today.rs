@@ -27,7 +27,7 @@ pub fn draw_today_tab(
     let det_t = state.agent_details_spring.value.clamp(0.0, 1.0);
     let cx = content.x + content.w * 0.5;
     let cy = content.y + content.h * 0.5;
-    if state.today_activity_view {
+    if state.config.live_agents_enabled && state.today_activity_view {
         if state.selected_agent_activity.is_some() {
             let enter = det_t.min(if live_t < 0.999 { live_t } else { 1.0 });
             let dy = (1.0 - enter) * 10.0;
@@ -3055,9 +3055,9 @@ fn draw_today_main(
     let bar_track = RectF::new(foc_card.x + 14.0, foc_card.y + foc_card.h - 16.0, foc_card.w - 28.0, 10.0);
     focus::draw_segmented_focus_bar(renderer, state, tokens, bar_track, false)?;
 
-    // 4. Right Column: Quick To-Dos Card (slightly shorter to make room for thin Live card below)
-    let live_h = 58.0;
-    let live_gap = 10.0;
+    // 4. Right Column: Quick To-Dos Card (expands to full height when Live agents are disabled)
+    let show_live_card = state.config.live_agents_enabled;
+    let (live_h, live_gap) = if show_live_card { (58.0, 10.0) } else { (0.0, 0.0) };
     let todo_h = (content.h - live_h - live_gap).max(140.0);
     let todo_card = RectF::new(right_x, content.y, right_w, todo_h);
     renderer.draw_glass_card(
@@ -3172,7 +3172,10 @@ fn draw_today_main(
             tokens.text_muted,
             TextAlign::Center,
         )?;
-        return draw_today_live_card(renderer, state, tokens, RectF::new(right_x, content.y + todo_h + live_gap, right_w, live_h));
+        if show_live_card {
+            return draw_today_live_card(renderer, state, tokens, RectF::new(right_x, content.y + todo_h + live_gap, right_w, live_h));
+        }
+        return Ok(());
     }
 
     let row_h = 34.0;
@@ -3314,7 +3317,11 @@ fn draw_today_main(
         Ok(())
     })?;
 
-    draw_today_live_card(renderer, state, tokens, RectF::new(right_x, content.y + todo_h + live_gap, right_w, live_h))
+    if show_live_card {
+        draw_today_live_card(renderer, state, tokens, RectF::new(right_x, content.y + todo_h + live_gap, right_w, live_h))
+    } else {
+        Ok(())
+    }
 }
 
 fn draw_today_live_card(
