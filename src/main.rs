@@ -398,156 +398,7 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_CREATE => {
-            let (cfg, config_existed) = AppConfig::load_with_meta();
-            feedback::send_version_ping_if_needed(
-                hwnd,
-                cfg.last_reported_version.as_deref(),
-                config_existed,
-            );
-            sync_startup_registration(cfg.launch_on_startup);
-            let init_weather = WeatherSource::from_config(&cfg);
-            let init_clip = cfg.clipboard_enabled;
-            let init_lyrics = cfg.lyrics_enabled;
-            let init_auto_updates = cfg.auto_update_checks;
-            let mut state = AppState::new(cfg);
-            if state.initialize_release_notice(config_existed, env!("CARGO_PKG_VERSION")) {
-                state.config.save();
-            }
-            state.lyric_offsets = LyricOffsetStore::load_default();
-            state.load_focus_timer_state();
-            state.feedback_store = feedback::FeedbackStore::load();
-            let mut last_reply_check = None;
-            if feedback::configured() && state.feedback_store.has_reports() {
-                let pairs = state.feedback_store.query_pairs();
-                if !pairs.is_empty() {
-                    let _ = feedback::fetch_replies(
-                        hwnd,
-                        pairs,
-                        Arc::clone(&state.feedback_replies_slot),
-                    );
-                    last_reply_check = Some(Instant::now());
-                }
-            }
-            state.spectrum = AudioSpectrum::spawn();
-            let init_power = read_power_status();
-            let _ = state.sync_power_events(&init_power);
-            state.live.power = init_power;
-            let (init_cw, init_ch) = state.compact_target_size();
-            state.anim_w = init_cw;
-            state.anim_h = init_ch;
-            state.spring_w.set(init_cw);
-            state.spring_h.set(init_ch);
-            let (target_hmon, mon, dpi_scale) = resolve_initial_monitor(hwnd, &state.config);
-            state.monitors = list_monitors();
-            state.active_monitor_device =
-                device_name_for_hmon(target_hmon).unwrap_or_default();
-            let monitor_slot = state.preferred_monitor_slot();
-            state.monitor_pill.set(monitor_slot, monitor_slot + 1.0);
-
-            let (init_w, init_h) = GlassRenderer::surface_size(dpi_scale);
-            let Some(mut renderer) = create_renderer_with_retry(hwnd, init_w, init_h) else {
-                PostQuitMessage(1);
-                return LRESULT(-1);
-            };
-            let mut tray = Some(TrayIcon::new(hwnd));
-            if let Some(t) = tray.as_mut() {
-                t.set_seasonal(state.is_christmas_window);
-            }
-            let taskbar_created_msg = taskbar_created_message();
-            let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
-            let init_primary = state
-                .monitors
-                .iter()
-                .find(|m| m.device_name.eq_ignore_ascii_case(&state.active_monitor_device))
-                .is_some_and(|m| m.is_primary);
-            let _ = worker.tx.send(SystemCommand::SetTargetMonitor {
-                hmon_raw: target_hmon.0 as isize,
-                is_primary: init_primary,
-            });
-            let probe_list: Vec<(String, isize, bool)> = state
-                .monitors
-                .iter()
-                .filter_map(|m| {
-                    hmon_for_device(&m.device_name)
-                        .map(|h| (m.device_name.clone(), h.0 as isize, m.is_primary))
-                })
-                .collect();
-            let _ = worker
-                .tx
-                .send(SystemCommand::ProbeBrightnessMonitors(probe_list));
-            let updater = UpdateService::start(hwnd, init_auto_updates);
-            let _ = AddClipboardFormatListener(hwnd);
-
-            let shelf_dragging_out = Arc::new(AtomicBool::new(false));
-            let wp_add_drop_active = Arc::new(AtomicBool::new(false));
-            let drop_target: IDropTarget = KazeDropTarget::new(
-                hwnd,
-                worker.tx.clone(),
-                Arc::clone(&shelf_dragging_out),
-                Arc::clone(&wp_add_drop_active),
-            )
-            .into();
-            let _ = RegisterDragDrop(hwnd, &drop_target);
-
-            state.fullscreen_active = is_fullscreen_app_active(hwnd, target_hmon);
-            let mut window_visible = true;
-            if state.should_hide() {
-                state.hide_progress = 1.0;
-                state.spring_hide.set(1.0);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                window_visible = false;
-            } else {
-                let _ = renderer.render_and_present(hwnd, &mut state, mon, dpi_scale);
-            }
-            worker.window_visible.store(window_visible, Ordering::Relaxed);
-
-            let _ = SetTimer(hwnd, TIMER_MONITOR, 90, None);
-
-            sync_global_hotkey(hwnd, &mut state);
-            sync_adjustment_hotkeys(hwnd, &mut state);
-            state.trackpad_registration_error = state.config.trackpad_edge_shortcuts && !TouchpadInput::register(hwnd, true);
-            let ipc_bridge = IpcBridge::new();
-            ipc_bridge.spawn_listener(hwnd);
-            RUNTIME.with(|cell| {
-                *cell.borrow_mut() = Some(Runtime {
-                    hwnd,
-                    state,
-                    renderer,
-                    tray,
-                    taskbar_created_msg,
-                    worker,
-                    updater,
-                    target_hmon,
-                    pending_monitor: None,
-                    dpi_scale,
-                    monitor_rect: mon,
-                    anim_timer_active: false,
-                    ambient_timer_active: false,
-                    caret_timer_active: false,
-                    mouse_tracking: false,
-                    prev_lbutton_down: false,
-                    window_visible,
-                    last_brightness_sent: None,
-                    last_volume_sent: -1.0,
-                    last_mic_volume_sent: -1.0,
-                    shelf_dragging_out,
-                    wp_add_drop_active,
-                    shelf_drag_pending: None,
-                    render_retry_after: None,
-                    hwheel_gate: WheelSwipeGate::new(),
-                    compact_wheel_gate: WheelSwipeGate::new(),
-                    touchpad: TouchpadInput::default(),
-                    adjustments: AdjustmentDispatch::default(),
-                    last_feedback_cooldown_shown: 0,
-                    last_reply_check,
-                    last_seasonal_check: Instant::now(),
-                    last_downloads_check: Instant::now(),
-                    ipc: ipc_bridge,
-                });
-            });
-            LRESULT(0)
-        }
+        WM_CREATE => msg_create(hwnd),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -564,91 +415,7 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_LIVE_IPC => {
-            RUNTIME.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    let cmds = rt.ipc.drain();
-                    let mut changed = false;
-                    for cmd in cmds {
-                        match cmd {
-                            IpcCommand::Event { event, reply_tx } => {
-                                if let Some(tx) = reply_tx {
-                                    rt.ipc.register_reply(event.id.clone(), tx);
-                                }
-                                if event.state == crate::state::LiveItemState::Done {
-                                    if let Some(id) = event.id.strip_suffix(":done").filter(|id| id.starts_with("hook:")) {
-                                        rt.ipc.clear_hook_replies(id);
-                                    }
-                                }
-                                rt.state.push_live_event(event);
-                                changed = true;
-                            }
-                            IpcCommand::Activity { activity, reply_tx } => {
-                                if let Some(tx) = reply_tx {
-                                    rt.ipc.register_reply(activity.id.clone(), tx);
-                                }
-                                rt.state.upsert_live_activity(activity);
-                                changed = true;
-                            }
-                            IpcCommand::ReplyFinished { id, action, delivered } => {
-                                rt.ipc.clear_reply(&id);
-                                if id.contains(":approval:") {
-                                    rt.state.resolve_approval_notice(&id, action.as_deref(), delivered);
-                                }
-                                let removed = rt.state.remove_live_activity(&id);
-                                if let Some(action) = action {
-                                    let message = if delivered {
-                                        if action == "allow" { "Approval sent to agent" } else { "Denial sent to agent" }
-                                    } else { "Agent did not receive the decision. Use its permission prompt." };
-                                    let live_recent_visible = rt.state.expanded && !rt.state.settings_open
-                                        && rt.state.active_tab == TabId::Today && rt.state.today_activity_view
-                                        && rt.state.selected_agent_activity.is_none()
-                                        && rt.state.recent_live_events.iter().take(3).any(|event| event.id == format!("{id}:notice"));
-                                    if !delivered || !live_recent_visible {
-                                        rt.state.show_toast(message, !delivered);
-                                    }
-                                } else if removed && id.contains(":approval:") {
-                                    rt.state.show_toast("Agent approval expired or was cancelled", true);
-                                }
-                                changed = true;
-                            }
-                            IpcCommand::Clear { id } => {
-                                if id.starts_with("hook:") && crate::sys::agents::hook_session_id(&id) == id {
-                                    rt.ipc.clear_hook_replies(&id);
-                                } else {
-                                    rt.ipc.clear_reply(&id);
-                                }
-                                if id == "all" {
-                                    rt.state.live_events.clear();
-                                    rt.state.live_activities.clear();
-                                    rt.state.pending_agent_prompts.clear();
-                                    rt.state.compact_activity_id = None;
-                                    rt.state.sync_compact_pages();
-                                    rt.state.dirty = true;
-                                    changed = true;
-                                } else {
-                                    let ev_prev = rt.state.live_events.len();
-                                    rt.state.live_events.retain(|e| e.id != id);
-                                    if rt.state.live_events.len() != ev_prev {
-                                        rt.state.dirty = true;
-                                        changed = true;
-                                    }
-                                    if rt.state.remove_live_activity(&id) {
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if changed {
-                        ensure_visible(rt);
-                        sync_window_visibility(rt);
-                        ensure_anim_timer(rt);
-                    }
-                }
-            });
-            LRESULT(0)
-        }
+        WM_LIVE_IPC => msg_live_ipc(),
         WM_CLIP_COPY_RESULT => {
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
@@ -664,132 +431,7 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_SYSTEM_UPDATE => {
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                let prev_media_active = rt.state.live.media.active;
-                let prev_media_playing = rt.state.live.media.playing;
-                let prev_art_key = rt.state.live.media.art_key.clone();
-                let prev_art_rev = rt.state.live.media.art_rev;
-                let prev_wp_accent = rt.state.live.active_wallpaper_accent;
-                let prev_dur_bucket =
-                    LyricOffsetStore::duration_bucket(rt.state.live.media.duration_secs);
-                let prev_has_lyrics = rt.state.has_synced_lyrics();
-                let prev_lyrics_sticky = rt.state.is_lyrics_sticky();
-                let prev_should_hide = rt.state.should_hide();
-                if let Ok(snap) = rt.worker.snapshot.lock() {
-                    let mut next = snap.clone();
-                    // Preserve smooth drag feedback while user is actively dragging sliders
-                    if rt.state.active_drag == Some(ActiveDrag::Volume) {
-                        next.audio.volume = rt.state.live.audio.volume;
-                        next.audio.muted = rt.state.live.audio.muted;
-                    }
-                    if rt.state.active_drag == Some(ActiveDrag::MicVolume) {
-                        next.audio.mic_volume = rt.state.live.audio.mic_volume;
-                        next.audio.mic_muted = rt.state.live.audio.mic_muted;
-                    }
-                    if rt.state.active_drag == Some(ActiveDrag::Brightness) {
-                        next.controls.brightness = rt.state.live.controls.brightness;
-                    }
-                    reconcile_shortcut_levels(&mut rt.adjustments, &mut rt.state, &mut next);
-                    next.power = read_power_status();
-                    if let Some(notice) = next.notice.clone() {
-                        if notice.id > rt.state.last_notice_id {
-                            rt.state.last_notice_id = notice.id;
-                            let added_wp = !notice.is_error && notice.message.starts_with("Added ");
-                            rt.state.show_toast(notice.message, notice.is_error);
-                            if added_wp && rt.state.wp_add_mode {
-                                rt.state.wp_add_mode = false;
-                                rt.state.wp_add_drag_hover = false;
-                                rt.wp_add_drop_active.store(false, Ordering::Release);
-                            }
-                        }
-                    }
-                    if next.city_search.seq != rt.state.city_search_seq_seen {
-                        rt.state.city_search_seq_seen = next.city_search.seq;
-                        rt.state.city_highlight_idx = 0;
-                        if next
-                            .city_search
-                            .query
-                            .eq_ignore_ascii_case(rt.state.city_buffer.trim())
-                        {
-                            rt.state.city_search_loading = false;
-                        }
-                    }
-                    rt.state.live = next;
-                }
-                let agents_changed = rt.state.sync_discovered_agents();
-                rt.state.sync_compact_pages();
-                let power_banner_triggered = {
-                    let info = rt.state.live.power.clone();
-                    rt.state.sync_power_events(&info)
-                };
-                let fp_event_triggered = rt.state.sync_first_party_live_events();
-                if agents_changed {
-                    rt.ipc.clear_orphan_hook_replies(&rt.state.live_activities);
-                    rt.state.dirty = true;
-                }
-                if !rt.state.wallpaper_accent_seeded
-                    && rt.state.live.active_wallpaper_accent.is_some()
-                {
-                    rt.state.wallpaper_accent_seeded = true;
-                    if rt.state.config.accent_from_wallpaper && !rt.state.live.media.active {
-                        let target = rt.state.target_accent_rgb();
-                        rt.state.accent_rgb = [target.r as f32, target.g as f32, target.b as f32];
-                    }
-                }
-                rt.state
-                    .sync_media_clock(&prev_art_key, prev_media_playing);
-                rt.state
-                    .sync_lyric_offset(&prev_art_key, prev_dur_bucket);
-                if rt.state.live.media.art_key != prev_art_key {
-                    rt.state.active_lyric_idx = None;
-                    rt.state.lyric_scroll_pos = -1.0;
-                    rt.state.lyric_scroll_vel = 0.0;
-                    rt.state.lyric_returning = false;
-                    rt.state.lyric_manual_scroll = None;
-                    rt.state.previous_lyric = None;
-                    rt.state.spring_lyric.set(0.0);
-                    if rt.state.lyrics_mode
-                        && rt.state.live.media.active
-                        && (prev_lyrics_sticky || !prev_should_hide)
-                    {
-                        rt.state.arm_lyrics_hold();
-                    }
-                }
-                if !rt.state.live.media.active || rt.state.has_synced_lyrics() {
-                    rt.state.lyrics_hold_until = None;
-                }
-                if !prev_has_lyrics && rt.state.has_synced_lyrics() {
-                    rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
-                }
-                rt.state.dirty = true;
-
-                if rt.state.live.media.active != prev_media_active
-                    || rt.state.live.media.playing != prev_media_playing
-                    || rt.state.live.media.art_key != prev_art_key
-                    || rt.state.live.media.art_rev != prev_art_rev
-                    || rt.state.live.active_wallpaper_accent != prev_wp_accent
-                    || rt.state.has_synced_lyrics() != prev_has_lyrics
-                    || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
-                    || power_banner_triggered
-                    || fp_event_triggered
-                    || agents_changed
-                    || rt.state.is_battery_banner_active()
-                    || rt.state.live.media.playing
-                    || rt.state.is_animating()
-                {
-                    if !rt.state.should_hide() {
-                        ensure_visible(rt);
-                    }
-                    ensure_anim_timer(rt);
-                }
-            });
-            LRESULT(0)
-        }
+        WM_SYSTEM_UPDATE => msg_system_update(),
         WM_UPDATE_STATE => {
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
@@ -814,61 +456,7 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_FEEDBACK_RESULT => {
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                if let Some(rt) = borrow.as_mut() {
-                    if rt.state.feedback_status == FeedbackStatus::Sending {
-                        let outcome = rt
-                            .state
-                            .feedback_submit_slot
-                            .lock()
-                            .ok()
-                            .and_then(|mut slot| slot.take());
-                        let status = outcome.as_ref().map(|o| o.status).unwrap_or(wparam.0 as u32);
-                        rt.state.feedback_status = match status {
-                            201 | 204 => {
-                                let sent_text = std::mem::take(&mut rt.state.feedback_last_sent_text);
-                                if let Some(o) = outcome.as_ref() {
-                                    if let (Some(id), Some(token)) =
-                                        (o.id.clone(), o.token.clone())
-                                    {
-                                        rt.state.feedback_store.record_sent(
-                                            id,
-                                            token,
-                                            rt.state.feedback_kind,
-                                            &sent_text,
-                                            crate::sys::today::now_unix(),
-                                        );
-                                        rt.state.feedback_store.save();
-                                    }
-                                }
-                                rt.state.feedback_message.clear();
-                                rt.state.feedback_cooldown_until = Some(feedback::cooldown_instant(
-                                    feedback::SEND_COOLDOWN_SECS,
-                                ));
-                                FeedbackStatus::Sent
-                            }
-                            429 => {
-                                let secs = outcome
-                                    .as_ref()
-                                    .map(|o| o.retry_after_secs)
-                                    .unwrap_or(feedback::SEND_COOLDOWN_SECS);
-                                rt.state.feedback_cooldown_until =
-                                    Some(feedback::cooldown_instant(secs));
-                                FeedbackStatus::RateLimited
-                            }
-                            _ => FeedbackStatus::Failed,
-                        };
-                        rt.state.dirty = true;
-                        if rt.window_visible {
-                            ensure_anim_timer(rt);
-                        }
-                    }
-                }
-            });
-            LRESULT(0)
-        }
+        WM_FEEDBACK_RESULT => msg_feedback_result(wparam),
         WM_VERSION_PING_DONE => {
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
@@ -927,67 +515,7 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut pending_ole_drag: Option<(Vec<String>, Arc<AtomicBool>)> = None;
-            let mut release_capture = false;
-
-            RUNTIME.with(|cell| {
-                let Ok(mut borrow) = cell.try_borrow_mut() else {
-                    return;
-                };
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if !rt.mouse_tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        rt.mouse_tracking = true;
-                    }
-                }
-                let dip_x = rt.renderer.content_x(x);
-                let dip_y = y / rt.dpi_scale;
-
-                if let Some((_, (sx, sy))) = rt.shelf_drag_pending {
-                    let lbutton_held =
-                        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
-                    if !lbutton_held {
-                        rt.shelf_drag_pending = None;
-                        release_capture = true;
-                    } else if (dip_x - sx).hypot(dip_y - sy) > 5.0 {
-                        if let Some((paths, _)) = rt.shelf_drag_pending.take() {
-                            release_capture = true;
-                            pending_ole_drag =
-                                Some((paths, Arc::clone(&rt.shelf_dragging_out)));
-                        }
-                        return;
-                    }
-                }
-
-                if let Some(drag) = rt.state.active_drag {
-                    handle_drag_move(rt, drag, dip_x, dip_y);
-                    return;
-                }
-
-                if rt.state.update_hover(Some((dip_x, dip_y))) {
-                    ensure_anim_timer(rt);
-                }
-            });
-
-            if release_capture {
-                let _ = ReleaseCapture();
-            }
-            if let Some((paths, flag)) = pending_ole_drag {
-                let _ = start_ole_drag_out(&paths, &flag);
-            }
-            LRESULT(0)
-        }
+        WM_MOUSEMOVE => msg_mouse_move(hwnd, lparam),
         WM_INPUT => {
             RUNTIME.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else { return; };
@@ -1010,251 +538,8 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if !rt.state.expanded {
-                    handle_compact_wheel(rt, lparam, -f32::from(delta));
-                    return;
-                }
-                let notches = -(delta as f32 / 120.0);
-                if !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Controls
-                    && rt.state.controls_view == ControlsSubView::AudioPicker
-                {
-                    let pos = rt.state.mouse_pos;
-                    let over_out = matches!(
-                        (pos, rt.state.audio_out_list_rect),
-                        (Some((mx, my)), Some(r)) if r.contains(mx, my)
-                    );
-                    let over_in = matches!(
-                        (pos, rt.state.audio_in_list_rect),
-                        (Some((mx, my)), Some(r)) if r.contains(mx, my)
-                    );
-                    if over_out && rt.state.audio_out_scroll.max > 0.5 {
-                        rt.state.audio_out_scroll.target = (rt.state.audio_out_scroll.target
-                            + notches * 52.0)
-                            .clamp(0.0, rt.state.audio_out_scroll.max);
-                        rt.state.dirty = true;
-                        ensure_anim_timer(rt);
-                    } else if over_in && rt.state.audio_in_scroll.max > 0.5 {
-                        rt.state.audio_in_scroll.target = (rt.state.audio_in_scroll.target
-                            + notches * 52.0)
-                            .clamp(0.0, rt.state.audio_in_scroll.max);
-                        rt.state.dirty = true;
-                        ensure_anim_timer(rt);
-                    }
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Controls
-                    && rt.state.controls_view != ControlsSubView::Main
-                    && rt.state.picker_scroll.max > 0.5
-                {
-                    rt.state.picker_scroll.target = (rt.state.picker_scroll.target
-                        + notches * 52.0)
-                        .clamp(0.0, rt.state.picker_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Clipboard
-                    && rt.state.clip_scroll.max > 0.5
-                {
-                    rt.state.clip_scroll.target = (rt.state.clip_scroll.target + notches * 56.0)
-                        .clamp(0.0, rt.state.clip_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && rt.state.settings_open
-                    && rt.state.settings_section == SettingsSection::Feedback
-                    && rt.state.feedback_scroll.max > 0.5
-                {
-                    rt.state.feedback_scroll.target = (rt.state.feedback_scroll.target
-                        + notches * 48.0)
-                        .clamp(0.0, rt.state.feedback_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && rt.state.settings_open
-                    && rt.state.settings_section == SettingsSection::Behavior
-                    && rt.state.behavior_scroll.max > 0.5
-                {
-                    rt.state.behavior_scroll.target = (rt.state.behavior_scroll.target
-                        + notches * 48.0)
-                        .clamp(0.0, rt.state.behavior_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Today
-                    && rt.state.today_view == TodaySubView::FocusTimer
-                    && !rt.state.focus_has_started
-                    && !rt.state.focus_running
-                {
-                    let over_hour = rt.state.focus_hour_wheel_rect.is_some_and(|r| {
-                        rt.state
-                            .mouse_pos
-                            .is_some_and(|(mx, my)| r.contains(mx, my))
-                    });
-                    let over_min = rt.state.focus_wheel_rect.is_some_and(|r| {
-                        rt.state
-                            .mouse_pos
-                            .is_some_and(|(mx, my)| r.contains(mx, my))
-                    });
-                    let target_hour = over_hour && !over_min;
-                    let now = Instant::now();
-                    if rt.state.focus_wheel_accum_is_hour != target_hour
-                        || now.saturating_duration_since(rt.state.focus_wheel_accum_at).as_millis() > 260
-                    {
-                        rt.state.focus_wheel_accum = 0.0;
-                    }
-                    rt.state.focus_wheel_accum_is_hour = target_hour;
-                    rt.state.focus_wheel_accum_at = now;
-                    // Accumulate precision trackpad micro-deltas so 1 full notch (120) = 1 crisp step.
-                    rt.state.focus_wheel_accum += delta as f32;
-                    let steps = (rt.state.focus_wheel_accum / 120.0).trunc() as i32;
-                    if steps != 0 {
-                        rt.state.focus_wheel_accum -= (steps * 120) as f32;
-                        let total_mins = (rt.state.focus_duration_secs as f32 / 60.0).round() as i32;
-                        let cur_h = total_mins / 60;
-                        let cur_m = total_mins % 60;
-                        if target_hour {
-                            let next_h = (cur_h - steps).clamp(0, 6) as u32;
-                            rt.state.set_focus_hours_mins(next_h, cur_m as u32);
-                        } else {
-                            let next_m = (cur_m - steps).clamp(0, 59) as u32;
-                            rt.state.set_focus_hours_mins(cur_h as u32, next_m);
-                        }
-                        rt.state.dirty = true;
-                        ensure_anim_timer(rt);
-                    }
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Today
-                    && rt.state.today_view == TodaySubView::Main
-                    && rt.state.todo_scroll.max > 0.5
-                {
-                    rt.state.todo_scroll.target = (rt.state.todo_scroll.target + notches * 42.0)
-                        .clamp(0.0, rt.state.todo_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Apps
-                    && rt.state.apps_scroll.max > 0.5
-                {
-                    rt.state.apps_scroll.target = (rt.state.apps_scroll.target + notches * 64.0)
-                        .clamp(0.0, rt.state.apps_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Wallpaper
-                    && rt.state.live.wallpapers.len() > 1
-                {
-                    let discrete = delta.unsigned_abs() >= 100;
-                    let step = if discrete {
-                        if notches > 0.0 { notches.round().max(1.0) } else { notches.round().min(-1.0) }
-                    } else {
-                        notches * 0.75
-                    };
-                    rt.state.scroll_wallpaper_by(step, discrete);
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Shelf
-                    && rt.state.shelf_scroll.max > 0.5
-                {
-                    rt.state.shelf_scroll.target = (rt.state.shelf_scroll.target + notches * 64.0)
-                        .clamp(0.0, rt.state.shelf_scroll.max);
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                } else if rt.state.expanded
-                    && !rt.state.settings_open
-                    && rt.state.active_tab == TabId::Lyrics
-                    && rt.state.has_synced_lyrics()
-                {
-                    let max_idx = rt.state.live.lyrics.lines.len().saturating_sub(1) as f32;
-                    let base = rt
-                        .state
-                        .lyric_manual_scroll
-                        .map(|(p, _)| p)
-                        .unwrap_or(rt.state.lyric_scroll_pos);
-                    let next_pos = (base + notches * 1.15).clamp(0.0, max_idx);
-                    rt.state.lyric_manual_scroll = Some((
-                        next_pos,
-                        std::time::Instant::now() + std::time::Duration::from_millis(4000),
-                    ));
-                    rt.state.dirty = true;
-                    ensure_anim_timer(rt);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_MOUSEHWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if !rt.state.expanded {
-                    handle_compact_wheel(rt, lparam, delta);
-                    return;
-                }
-                if rt.state.settings_open || rt.state.prompt_active() || rt.state.active_drag.is_some() {
-                    return;
-                }
-                // Suppress accidental horizontal/diagonal trackpad swipes from switching tabs
-                // while inside the Focus Timer subpage.
-                if rt.state.active_tab == TabId::Today
-                    && rt.state.today_view == TodaySubView::FocusTimer
-                {
-                    rt.hwheel_gate.reset();
-                    return;
-                }
-                // On Wallpaper, side-swiping over the carousel scrolls the cards instead of changing tabs.
-                let over_wp_carousel = rt.state.active_tab == TabId::Wallpaper
-                    && rt.state.wp_carousel_rect.is_some_and(|car| {
-                        rt.state
-                            .mouse_pos
-                            .is_some_and(|(mx, my)| car.contains(mx, my))
-                    });
-                if over_wp_carousel {
-                    rt.hwheel_gate.reset();
-                    if rt.state.live.wallpapers.len() > 1 {
-                        let notches = delta / 120.0;
-                        let discrete = delta.abs() >= 100.0;
-                        let step = if discrete {
-                            if notches > 0.0 { notches.round().max(1.0) } else { notches.round().min(-1.0) }
-                        } else {
-                            notches * 0.75
-                        };
-                        rt.state.scroll_wallpaper_by(step, discrete);
-                        ensure_anim_timer(rt);
-                    }
-                    return;
-                }
-                if let Some(dir) = rt.hwheel_gate.feed(delta, Instant::now()) {
-                    let tabs = rt.state.visible_tabs();
-                    if let Some(pos) = tabs.iter().position(|&t| t == rt.state.active_tab) {
-                        let next = (pos as isize + dir).clamp(0, tabs.len() as isize - 1) as usize;
-                        if next != pos {
-                            rt.state.select_tab(tabs[next]);
-                            set_no_activate(rt.hwnd, true);
-                            sync_window_visibility(rt);
-                            let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
-                            ensure_anim_timer(rt);
-                        }
-                    }
-                }
-            });
-            LRESULT(0)
-        }
+        WM_MOUSEWHEEL => msg_mouse_wheel(wparam, lparam),
+        WM_MOUSEHWHEEL => msg_mouse_hwheel(wparam, lparam),
         WM_SHELF_DRAG_OVER => {
             RUNTIME.with(|cell| {
                 let mut borrow = cell.borrow_mut();
@@ -1369,422 +654,11 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut need_capture = false;
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                let dip_x = rt.renderer.content_x(x);
-                let dip_y = y / rt.dpi_scale;
-                let _ = rt.state.update_hover(Some((dip_x, dip_y)));
-                if let Some(action) = rt.state.hover_action {
-                    if rt.state.weather_info_open && action != HitAction::ToggleWeatherInfo {
-                        rt.state.weather_info_open = false;
-                        rt.state.dirty = true;
-                    }
-                    let keeps_text_focus = matches!(
-                        action,
-                        HitAction::FocusTodoInput
-                            | HitAction::FocusClipSearch
-                            | HitAction::ClearClipSearch
-                            | HitAction::FocusAppsSearch
-                            | HitAction::ClearAppsSearch
-                            | HitAction::OpenCustomHexPrompt
-                            | HitAction::FocusCityInput
-                            | HitAction::SelectCitySuggestion(_)
-                            | HitAction::FocusFeedbackMessage
-                            | HitAction::FocusWifiPassword
-                            | HitAction::ToggleWifiPasswordVisibility
-                    );
-                    if !keeps_text_focus && rt.state.blur_text_inputs() {
-                        set_no_activate(rt.hwnd, true);
-                        sync_caret_timer(rt);
-                        rt.state.dirty = true;
-                    }
-                    rt.state.trigger_press(action);
-                    ensure_anim_timer(rt);
-                    handle_hit_action(rt, action, dip_x, dip_y);
-                    sync_caret_timer(rt);
-                    need_capture = rt.state.active_drag.is_some() || rt.shelf_drag_pending.is_some();
-                } else {
-                    if rt.state.weather_info_open {
-                        rt.state.weather_info_open = false;
-                        rt.state.dirty = true;
-                    }
-                    if rt.state.blur_text_inputs() {
-                        set_no_activate(rt.hwnd, true);
-                        sync_caret_timer(rt);
-                        rt.state.dirty = true;
-                    }
-                }
-            });
-            // Call SetCapture outside the RUNTIME borrow to avoid synchronous re-entry panics.
-            if need_capture {
-                SetCapture(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let mut release_capture = false;
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if rt.shelf_drag_pending.take().is_some() {
-                    release_capture = true;
-                }
-                if let Some(drag) = rt.state.active_drag.take() {
-                    release_capture = true;
-                    match drag {
-                        ActiveDrag::Frost => rt.state.config.save(),
-                        ActiveDrag::Volume => {
-                            let _ = rt
-                                .worker
-                                .tx
-                                .send(SystemCommand::SetVolume(rt.state.live.audio.volume));
-                        }
-                        ActiveDrag::MicVolume => {
-                            let _ = rt
-                                .worker
-                                .tx
-                                .send(SystemCommand::SetMicVolume(rt.state.live.audio.mic_volume));
-                        }
-                        ActiveDrag::Brightness => {
-                            if let Some(b) = rt.state.live.controls.brightness {
-                                let _ = rt.worker.tx.send(SystemCommand::SetBrightness(b));
-                            }
-                        }
-                        ActiveDrag::MediaSeek => {
-                            let dur = rt.state.live.media.duration_secs;
-                            rt.state.media_seek_has_dragged = false;
-                            if let Some(ratio) = rt.state.media_seek_preview_ratio.take() {
-                                if rt.state.can_seek_media() && dur > 0.5 {
-                                    let target_secs = (ratio.clamp(0.0, 1.0) as f64) * dur;
-                                    rt.state.begin_media_seek(target_secs);
-                                    ensure_anim_timer(rt);
-                                    let _ = rt
-                                        .worker
-                                        .tx
-                                        .send(SystemCommand::MediaSeek(target_secs));
-                                }
-                            }
-                        }
-                        ActiveDrag::FocusWheel => {
-                            let cur_h = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) / 60;
-                            let snapped_m = rt.state.focus_wheel_pos.round().clamp(0.0, 59.0) as u32;
-                            rt.state.set_focus_hours_mins(cur_h, snapped_m);
-                            ensure_anim_timer(rt);
-                        }
-                        ActiveDrag::FocusHourWheel => {
-                            let cur_m = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) % 60;
-                            let snapped_h = rt.state.focus_hour_wheel_pos.round().clamp(0.0, 6.0) as u32;
-                            rt.state.set_focus_hours_mins(snapped_h, cur_m);
-                            ensure_anim_timer(rt);
-                        }
-                    }
-                    rt.state.dirty = true;
-                }
-            });
-            // Call ReleaseCapture outside the RUNTIME borrow so synchronous WM_CAPTURECHANGED cannot panic.
-            if release_capture {
-                let _ = ReleaseCapture();
-            }
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            let ch = char::from_u32(wparam.0 as u32);
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if !rt.state.has_text_focus() {
-                    return;
-                }
-                rt.state.reset_caret_blink();
-                let (field_id, _) = rt.state.sync_text_edit();
-                let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 } != 0;
-                if ctrl_down {
-                    return;
-                }
-                if field_id == 1 {
-                    let unit = wparam.0 as u16;
-                    if unit == 13 {
-                        if rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &[10], FEEDBACK_LIMIT) {
-                            rt.state.feedback_status = FeedbackStatus::Idle;
-                            rt.state.dirty = true;
-                        }
-                    } else if ch.is_some_and(|c| !c.is_control()) || (0xD800..=0xDFFF).contains(&unit) {
-                        if rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &[unit], FEEDBACK_LIMIT) {
-                            rt.state.feedback_status = FeedbackStatus::Idle;
-                            rt.state.dirty = true;
-                        }
-                    }
-                } else if let Some(c) = ch {
-                    if c.is_control() {
-                        return;
-                    }
-                    let mut buf = [0u8; 4];
-                    let s = c.encode_utf8(&mut buf);
-                    match field_id {
-                        2 if c.is_ascii_hexdigit() => {
-                            let upper = c.to_ascii_uppercase().to_string();
-                            if rt.state.text_edit.insert_str(&mut rt.state.hex_buffer, &upper, 6) {
-                                rt.state.hex_error = false;
-                                rt.state.dirty = true;
-                            }
-                        }
-                        3 => {
-                            if rt.state.text_edit.insert_str(&mut rt.state.wifi_password, s, 64) {
-                                rt.state.dirty = true;
-                            }
-                        }
-                        4 => {
-                            if rt.state.text_edit.insert_str(&mut rt.state.city_buffer, s, 64) {
-                                rt.state.city_highlight_idx = 0;
-                                schedule_city_search(rt);
-                                rt.state.dirty = true;
-                            }
-                        }
-                        5 => {
-                            if rt.state.text_edit.insert_str(&mut rt.state.clip_search, s, 64) {
-                                rt.state.clip_scroll.target = 0.0;
-                                rt.state.clip_scroll.anim = 0.0;
-                                rt.state.dirty = true;
-                            }
-                        }
-                        6 => {
-                            if rt.state.text_edit.insert_str(&mut rt.state.todo_buffer, s, 96) {
-                                rt.state.dirty = true;
-                            }
-                        }
-                        7 => {
-                            if rt.state.text_edit.insert_str(&mut rt.state.apps_search, s, 48) {
-                                rt.state.apps_scroll.target = 0.0;
-                                rt.state.apps_scroll.anim = 0.0;
-                                rt.state.dirty = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u16;
-            let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 } != 0;
-            let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 } != 0;
-            RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if rt.state.has_text_focus() {
-                    rt.state.reset_caret_blink();
-                    let (field_id, len) = rt.state.sync_text_edit();
-                    if handle_common_text_keydown(rt, field_id, len, vk, ctrl, shift) {
-                        return;
-                    }
-                }
-                if rt.state.feedback_input_active {
-                    if vk == VK_ESCAPE.0 {
-                        rt.state.feedback_input_active = false;
-                        set_no_activate(rt.hwnd, true);
-                        sync_caret_timer(rt);
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.hex_input_active {
-                    if vk == VK_RETURN.0 {
-                        if let Some(color) = RgbColor::from_hex(&rt.state.hex_buffer) {
-                            rt.state.config.accent = color;
-                            rt.state.config.accent_from_wallpaper = false;
-                            rt.state.config.save();
-                            rt.state.hex_input_active = false;
-                            rt.state.hex_error = false;
-                            set_no_activate(rt.hwnd, true);
-                        } else {
-                            rt.state.hex_error = true;
-                        }
-                        rt.state.dirty = true;
-                    } else if vk == VK_ESCAPE.0 {
-                        rt.state.hex_input_active = false;
-                        rt.state.hex_error = false;
-                        set_no_activate(rt.hwnd, true);
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.wifi_password_active {
-                    if vk == VK_RETURN.0 {
-                        rt.state.wifi_password_active = false;
-                        set_no_activate(rt.hwnd, true);
-                        handle_hit_action(rt, HitAction::ConnectSelectedWifi, 0.0, 0.0);
-                    } else if vk == VK_ESCAPE.0 {
-                        rt.state.wifi_password.clear();
-                        rt.state.wifi_password_active = false;
-                        rt.state.wifi_password_visible = false;
-                        set_no_activate(rt.hwnd, true);
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.city_input_active {
-                    if vk == VK_DOWN.0 {
-                        let count = rt.state.live.city_search.results.len().min(5);
-                        if count > 0 {
-                            rt.state.city_highlight_idx = (rt.state.city_highlight_idx + 1) % count;
-                            rt.state.dirty = true;
-                        }
-                    } else if vk == VK_UP.0 {
-                        let count = rt.state.live.city_search.results.len().min(5);
-                        if count > 0 {
-                            rt.state.city_highlight_idx =
-                                (rt.state.city_highlight_idx + count - 1) % count;
-                            rt.state.dirty = true;
-                        }
-                    } else if vk == VK_RETURN.0 {
-                        let query = rt.state.city_buffer.trim().to_string();
-                        let matches = rt
-                            .state
-                            .live
-                            .city_search
-                            .query
-                            .eq_ignore_ascii_case(&query);
-                        if query.is_empty() {
-                            rt.state.city_input_active = false;
-                            rt.state.city_search_due = None;
-                            rt.state.city_search_loading = false;
-                            set_no_activate(rt.hwnd, true);
-                            sync_caret_timer(rt);
-                        } else if matches && !rt.state.live.city_search.results.is_empty() {
-                            let idx = rt
-                                .state
-                                .city_highlight_idx
-                                .min(rt.state.live.city_search.results.len().min(5) - 1);
-                            apply_city_suggestion(rt, idx);
-                        } else if query.chars().count() >= 2 {
-                            trigger_city_search_now(rt, query);
-                        }
-                        rt.state.dirty = true;
-                    } else if vk == VK_ESCAPE.0 {
-                        rt.state.city_input_active = false;
-                        rt.state.city_search_due = None;
-                        rt.state.city_search_loading = false;
-                        set_no_activate(rt.hwnd, true);
-                        sync_caret_timer(rt);
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.clip_search_active {
-                    if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
-                        rt.state.clip_search_active = false;
-                        set_no_activate(rt.hwnd, true);
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.todo_input_active {
-                    if vk == VK_RETURN.0 {
-                        let text = std::mem::take(&mut rt.state.todo_buffer);
-                        rt.state.text_edit.reset_to(0);
-                        if !text.trim().is_empty() {
-                            rt.state.todo_scroll.target = 0.0;
-                            rt.state.todo_scroll.anim = 0.0;
-                            let _ = rt.worker.tx.send(SystemCommand::AddTodo(text));
-                        }
-                        rt.state.dirty = true;
-                    } else if vk == VK_ESCAPE.0 {
-                        rt.state.todo_input_active = false;
-                        set_no_activate(rt.hwnd, true);
-                        rt.state.dirty = true;
-                    }
-                } else if rt.state.apps_search_active {
-                    if vk == VK_RETURN.0 {
-                        let q = rt.state.apps_search.trim().to_ascii_lowercase();
-                        let top_id = rt
-                            .state
-                            .live
-                            .apps
-                            .iter()
-                            .find(|a| q.is_empty() || a.name_lower.contains(&q))
-                            .map(|a| a.id);
-                        if let Some(id) = top_id {
-                            collapse_panel(rt);
-                            let _ = rt.worker.tx.send(SystemCommand::LaunchApp(id));
-                        }
-                    } else if vk == VK_ESCAPE.0 {
-                        rt.state.apps_search_active = false;
-                        set_no_activate(rt.hwnd, true);
-                        rt.state.dirty = true;
-                    }
-                } else if vk == VK_ESCAPE.0 && rt.state.update_confirm_open {
-                    rt.state.update_confirm_open = false;
-                    rt.state.dirty = true;
-                } else if vk == VK_ESCAPE.0 && rt.state.pending_power.is_some() {
-                    rt.state.pending_power = None;
-                    rt.state.dirty = true;
-                } else if vk == VK_ESCAPE.0 && rt.state.expanded {
-                    collapse_panel(rt);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_TRAY_ICON => {
-            let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP {
-                RUNTIME.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else {
-                        return;
-                    };
-                    if rt.state.expanded {
-                        collapse_panel(rt);
-                    } else {
-                        expand_panel(rt, false);
-                    }
-                });
-            } else if event == WM_RBUTTONUP {
-                static TRAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
-                if TRAY_MENU_OPEN
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let menu_args = RUNTIME.with(|cell| {
-                        let mut borrow = cell.borrow_mut();
-                        let rt = borrow.as_mut()?;
-                        rt.tray.as_ref()?;
-                        rt.state.monitors = list_monitors();
-                        Some((
-                            rt.hwnd,
-                            rt.state.config.visibility_mode,
-                            rt.state.expanded,
-                            rt.state.config.launch_on_startup,
-                            rt.state.config.monitor_mode,
-                            rt.state.config.preferred_monitor.clone(),
-                            rt.state.monitors.clone(),
-                        ))
-                    });
-                    // Drop the RUNTIME borrow before TrackPopupMenu pumps modal messages.
-                    let cmd = menu_args.and_then(
-                        |(hwnd, mode, expanded, startup, mon_mode, pref_mon, monitors)| {
-                            TrayIcon::show_context_menu_for_hwnd(
-                                hwnd,
-                                mode,
-                                expanded,
-                                startup,
-                                mon_mode,
-                                pref_mon.as_deref(),
-                                &monitors,
-                            )
-                        },
-                    );
-                    TRAY_MENU_OPEN.store(false, Ordering::Release);
-                    if let Some(cmd) = cmd {
-                        handle_tray_command(cmd);
-                    }
-                }
-            }
-            LRESULT(0)
-        }
+        WM_LBUTTONDOWN => msg_lbutton_down(hwnd, lparam),
+        WM_LBUTTONUP => msg_lbutton_up(),
+        WM_CHAR => msg_char(wparam),
+        WM_KEYDOWN => msg_keydown(wparam),
+        WM_TRAY_ICON => msg_tray_icon(lparam),
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let refresh_list = msg == WM_DISPLAYCHANGE;
             // Use try_borrow_mut: SetWindowPos can fire WM_DPICHANGED synchronously
@@ -1825,54 +699,7 @@ unsafe extern "system" fn wnd_proc(
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_HOTKEY => {
-            let id = wparam.0 as i32;
-            if let Some((_, _, kind, delta)) = LEVEL_HOTKEYS.iter().find(|(hotkey_id, _, _, _)| *hotkey_id == id) {
-                RUNTIME.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    if let Some(rt) = borrow.as_mut().filter(|rt| rt.state.config.adjustment_hotkeys.modifiers().is_some()) {
-                        adjust_level(rt, *kind, *delta);
-                    }
-                });
-            } else if id == HOTKEY_TOGGLE_ID {
-                RUNTIME.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else {
-                        return;
-                    };
-                    if rt.state.expanded {
-                        collapse_panel(rt);
-                    } else {
-                        if rt.state.config.monitor_mode == MonitorMode::FollowActive {
-                            if let Some((hmon, mon, dpi)) =
-                                cursor_monitor().or_else(|| foreground_monitor(rt.hwnd))
-                            {
-                                if hmon != rt.target_hmon {
-                                    apply_target_monitor(rt, hmon, mon, dpi);
-                                }
-                            }
-                        }
-                        if !rt.window_visible {
-                            rt.state.peeking = true;
-                            let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
-                            rt.window_visible = true;
-                            rt.worker.window_visible.store(true, Ordering::Relaxed);
-                        }
-                        expand_panel(rt, false);
-                    }
-                    ensure_anim_timer(rt);
-                });
-            } else if id == HOTKEY_CYCLE_MONITOR_ID {
-                RUNTIME.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else {
-                        return;
-                    };
-                    cycle_to_next_monitor(rt);
-                });
-            }
-            LRESULT(0)
-        }
+        WM_HOTKEY => msg_hotkey(wparam),
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
             let _ = UnregisterHotKey(hwnd, HOTKEY_CYCLE_MONITOR_ID);
@@ -1910,6 +737,1206 @@ unsafe extern "system" fn wnd_proc(
         }
     }
 }
+
+unsafe fn msg_create(hwnd: HWND) -> LRESULT {
+    let (cfg, config_existed) = AppConfig::load_with_meta();
+    feedback::send_version_ping_if_needed(
+        hwnd,
+        cfg.last_reported_version.as_deref(),
+        config_existed,
+    );
+    sync_startup_registration(cfg.launch_on_startup);
+    let init_weather = WeatherSource::from_config(&cfg);
+    let init_clip = cfg.clipboard_enabled;
+    let init_lyrics = cfg.lyrics_enabled;
+    let init_auto_updates = cfg.auto_update_checks;
+    let mut state = AppState::new(cfg);
+    if state.initialize_release_notice(config_existed, env!("CARGO_PKG_VERSION")) {
+        state.config.save();
+    }
+    state.lyric_offsets = LyricOffsetStore::load_default();
+    state.load_focus_timer_state();
+    state.feedback_store = feedback::FeedbackStore::load();
+    let mut last_reply_check = None;
+    if feedback::configured() && state.feedback_store.has_reports() {
+        let pairs = state.feedback_store.query_pairs();
+        if !pairs.is_empty() {
+            let _ = feedback::fetch_replies(
+                hwnd,
+                pairs,
+                Arc::clone(&state.feedback_replies_slot),
+            );
+            last_reply_check = Some(Instant::now());
+        }
+    }
+    state.spectrum = AudioSpectrum::spawn();
+    let init_power = read_power_status();
+    let _ = state.sync_power_events(&init_power);
+    state.live.power = init_power;
+    let (init_cw, init_ch) = state.compact_target_size();
+    state.anim_w = init_cw;
+    state.anim_h = init_ch;
+    state.spring_w.set(init_cw);
+    state.spring_h.set(init_ch);
+    let (target_hmon, mon, dpi_scale) = resolve_initial_monitor(hwnd, &state.config);
+    state.monitors = list_monitors();
+    state.active_monitor_device =
+        device_name_for_hmon(target_hmon).unwrap_or_default();
+    let monitor_slot = state.preferred_monitor_slot();
+    state.monitor_pill.set(monitor_slot, monitor_slot + 1.0);
+
+    let (init_w, init_h) = GlassRenderer::surface_size(dpi_scale);
+    let Some(mut renderer) = create_renderer_with_retry(hwnd, init_w, init_h) else {
+        PostQuitMessage(1);
+        return LRESULT(-1);
+    };
+    let mut tray = Some(TrayIcon::new(hwnd));
+    if let Some(t) = tray.as_mut() {
+        t.set_seasonal(state.is_christmas_window);
+    }
+    let taskbar_created_msg = taskbar_created_message();
+    let worker = SystemWorker::start(hwnd, init_weather, init_clip, init_lyrics);
+    let init_primary = state
+        .monitors
+        .iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(&state.active_monitor_device))
+        .is_some_and(|m| m.is_primary);
+    let _ = worker.tx.send(SystemCommand::SetTargetMonitor {
+        hmon_raw: target_hmon.0 as isize,
+        is_primary: init_primary,
+    });
+    let probe_list: Vec<(String, isize, bool)> = state
+        .monitors
+        .iter()
+        .filter_map(|m| {
+            hmon_for_device(&m.device_name)
+                .map(|h| (m.device_name.clone(), h.0 as isize, m.is_primary))
+        })
+        .collect();
+    let _ = worker
+        .tx
+        .send(SystemCommand::ProbeBrightnessMonitors(probe_list));
+    let updater = UpdateService::start(hwnd, init_auto_updates);
+    let _ = AddClipboardFormatListener(hwnd);
+
+    let shelf_dragging_out = Arc::new(AtomicBool::new(false));
+    let wp_add_drop_active = Arc::new(AtomicBool::new(false));
+    let drop_target: IDropTarget = KazeDropTarget::new(
+        hwnd,
+        worker.tx.clone(),
+        Arc::clone(&shelf_dragging_out),
+        Arc::clone(&wp_add_drop_active),
+    )
+    .into();
+    let _ = RegisterDragDrop(hwnd, &drop_target);
+
+    state.fullscreen_active = is_fullscreen_app_active(hwnd, target_hmon);
+    let mut window_visible = true;
+    if state.should_hide() {
+        state.hide_progress = 1.0;
+        state.spring_hide.set(1.0);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        window_visible = false;
+    } else {
+        let _ = renderer.render_and_present(hwnd, &mut state, mon, dpi_scale);
+    }
+    worker.window_visible.store(window_visible, Ordering::Relaxed);
+
+    let _ = SetTimer(hwnd, TIMER_MONITOR, 90, None);
+
+    sync_global_hotkey(hwnd, &mut state);
+    sync_adjustment_hotkeys(hwnd, &mut state);
+    state.trackpad_registration_error = state.config.trackpad_edge_shortcuts && !TouchpadInput::register(hwnd, true);
+    let ipc_bridge = IpcBridge::new();
+    ipc_bridge.spawn_listener(hwnd);
+    RUNTIME.with(|cell| {
+        *cell.borrow_mut() = Some(Runtime {
+            hwnd,
+            state,
+            renderer,
+            tray,
+            taskbar_created_msg,
+            worker,
+            updater,
+            target_hmon,
+            pending_monitor: None,
+            dpi_scale,
+            monitor_rect: mon,
+            anim_timer_active: false,
+            ambient_timer_active: false,
+            caret_timer_active: false,
+            mouse_tracking: false,
+            prev_lbutton_down: false,
+            window_visible,
+            last_brightness_sent: None,
+            last_volume_sent: -1.0,
+            last_mic_volume_sent: -1.0,
+            shelf_dragging_out,
+            wp_add_drop_active,
+            shelf_drag_pending: None,
+            render_retry_after: None,
+            hwheel_gate: WheelSwipeGate::new(),
+            compact_wheel_gate: WheelSwipeGate::new(),
+            touchpad: TouchpadInput::default(),
+            adjustments: AdjustmentDispatch::default(),
+            last_feedback_cooldown_shown: 0,
+            last_reply_check,
+            last_seasonal_check: Instant::now(),
+            last_downloads_check: Instant::now(),
+            ipc: ipc_bridge,
+        });
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_live_ipc() -> LRESULT {
+    RUNTIME.with(|cell| {
+        if let Some(rt) = cell.borrow_mut().as_mut() {
+            let cmds = rt.ipc.drain();
+            let mut changed = false;
+            for cmd in cmds {
+                match cmd {
+                    IpcCommand::Event { event, reply_tx } => {
+                        if let Some(tx) = reply_tx {
+                            rt.ipc.register_reply(event.id.clone(), tx);
+                        }
+                        if event.state == crate::state::LiveItemState::Done {
+                            if let Some(id) = event.id.strip_suffix(":done").filter(|id| id.starts_with("hook:")) {
+                                rt.ipc.clear_hook_replies(id);
+                            }
+                        }
+                        rt.state.push_live_event(event);
+                        changed = true;
+                    }
+                    IpcCommand::Activity { activity, reply_tx } => {
+                        if let Some(tx) = reply_tx {
+                            rt.ipc.register_reply(activity.id.clone(), tx);
+                        }
+                        rt.state.upsert_live_activity(activity);
+                        changed = true;
+                    }
+                    IpcCommand::ReplyFinished { id, action, delivered } => {
+                        rt.ipc.clear_reply(&id);
+                        if id.contains(":approval:") {
+                            rt.state.resolve_approval_notice(&id, action.as_deref(), delivered);
+                        }
+                        let removed = rt.state.remove_live_activity(&id);
+                        if let Some(action) = action {
+                            let message = if delivered {
+                                if action == "allow" { "Approval sent to agent" } else { "Denial sent to agent" }
+                            } else { "Agent did not receive the decision. Use its permission prompt." };
+                            let live_recent_visible = rt.state.expanded && !rt.state.settings_open
+                                && rt.state.active_tab == TabId::Today && rt.state.today_activity_view
+                                && rt.state.selected_agent_activity.is_none()
+                                && rt.state.recent_live_events.iter().take(3).any(|event| event.id == format!("{id}:notice"));
+                            if !delivered || !live_recent_visible {
+                                rt.state.show_toast(message, !delivered);
+                            }
+                        } else if removed && id.contains(":approval:") {
+                            rt.state.show_toast("Agent approval expired or was cancelled", true);
+                        }
+                        changed = true;
+                    }
+                    IpcCommand::Clear { id } => {
+                        if id.starts_with("hook:") && crate::sys::agents::hook_session_id(&id) == id {
+                            rt.ipc.clear_hook_replies(&id);
+                        } else {
+                            rt.ipc.clear_reply(&id);
+                        }
+                        if id == "all" {
+                            rt.state.live_events.clear();
+                            rt.state.live_activities.clear();
+                            rt.state.pending_agent_prompts.clear();
+                            rt.state.compact_activity_id = None;
+                            rt.state.sync_compact_pages();
+                            rt.state.dirty = true;
+                            changed = true;
+                        } else {
+                            let ev_prev = rt.state.live_events.len();
+                            rt.state.live_events.retain(|e| e.id != id);
+                            if rt.state.live_events.len() != ev_prev {
+                                rt.state.dirty = true;
+                                changed = true;
+                            }
+                            if rt.state.remove_live_activity(&id) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                ensure_visible(rt);
+                sync_window_visibility(rt);
+                ensure_anim_timer(rt);
+            }
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_system_update() -> LRESULT {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        let prev_media_active = rt.state.live.media.active;
+        let prev_media_playing = rt.state.live.media.playing;
+        let prev_art_key = rt.state.live.media.art_key.clone();
+        let prev_art_rev = rt.state.live.media.art_rev;
+        let prev_wp_accent = rt.state.live.active_wallpaper_accent;
+        let prev_dur_bucket =
+            LyricOffsetStore::duration_bucket(rt.state.live.media.duration_secs);
+        let prev_has_lyrics = rt.state.has_synced_lyrics();
+        let prev_lyrics_sticky = rt.state.is_lyrics_sticky();
+        let prev_should_hide = rt.state.should_hide();
+        if let Ok(snap) = rt.worker.snapshot.lock() {
+            let mut next = snap.clone();
+            // Preserve smooth drag feedback while user is actively dragging sliders
+            if rt.state.active_drag == Some(ActiveDrag::Volume) {
+                next.audio.volume = rt.state.live.audio.volume;
+                next.audio.muted = rt.state.live.audio.muted;
+            }
+            if rt.state.active_drag == Some(ActiveDrag::MicVolume) {
+                next.audio.mic_volume = rt.state.live.audio.mic_volume;
+                next.audio.mic_muted = rt.state.live.audio.mic_muted;
+            }
+            if rt.state.active_drag == Some(ActiveDrag::Brightness) {
+                next.controls.brightness = rt.state.live.controls.brightness;
+            }
+            reconcile_shortcut_levels(&mut rt.adjustments, &mut rt.state, &mut next);
+            next.power = read_power_status();
+            if let Some(notice) = next.notice.clone() {
+                if notice.id > rt.state.last_notice_id {
+                    rt.state.last_notice_id = notice.id;
+                    let added_wp = !notice.is_error && notice.message.starts_with("Added ");
+                    rt.state.show_toast(notice.message, notice.is_error);
+                    if added_wp && rt.state.wp_add_mode {
+                        rt.state.wp_add_mode = false;
+                        rt.state.wp_add_drag_hover = false;
+                        rt.wp_add_drop_active.store(false, Ordering::Release);
+                    }
+                }
+            }
+            if next.city_search.seq != rt.state.city_search_seq_seen {
+                rt.state.city_search_seq_seen = next.city_search.seq;
+                rt.state.city_highlight_idx = 0;
+                if next
+                    .city_search
+                    .query
+                    .eq_ignore_ascii_case(rt.state.city_buffer.trim())
+                {
+                    rt.state.city_search_loading = false;
+                }
+            }
+            rt.state.live = next;
+        }
+        let agents_changed = rt.state.sync_discovered_agents();
+        rt.state.sync_compact_pages();
+        let power_banner_triggered = {
+            let info = rt.state.live.power.clone();
+            rt.state.sync_power_events(&info)
+        };
+        let fp_event_triggered = rt.state.sync_first_party_live_events();
+        if agents_changed {
+            rt.ipc.clear_orphan_hook_replies(&rt.state.live_activities);
+            rt.state.dirty = true;
+        }
+        if !rt.state.wallpaper_accent_seeded
+            && rt.state.live.active_wallpaper_accent.is_some()
+        {
+            rt.state.wallpaper_accent_seeded = true;
+            if rt.state.config.accent_from_wallpaper && !rt.state.live.media.active {
+                let target = rt.state.target_accent_rgb();
+                rt.state.accent_rgb = [target.r as f32, target.g as f32, target.b as f32];
+            }
+        }
+        rt.state
+            .sync_media_clock(&prev_art_key, prev_media_playing);
+        rt.state
+            .sync_lyric_offset(&prev_art_key, prev_dur_bucket);
+        if rt.state.live.media.art_key != prev_art_key {
+            rt.state.active_lyric_idx = None;
+            rt.state.lyric_scroll_pos = -1.0;
+            rt.state.lyric_scroll_vel = 0.0;
+            rt.state.lyric_returning = false;
+            rt.state.lyric_manual_scroll = None;
+            rt.state.previous_lyric = None;
+            rt.state.spring_lyric.set(0.0);
+            if rt.state.lyrics_mode
+                && rt.state.live.media.active
+                && (prev_lyrics_sticky || !prev_should_hide)
+            {
+                rt.state.arm_lyrics_hold();
+            }
+        }
+        if !rt.state.live.media.active || rt.state.has_synced_lyrics() {
+            rt.state.lyrics_hold_until = None;
+        }
+        if !prev_has_lyrics && rt.state.has_synced_lyrics() {
+            rt.state.lyric_scroll_pos = rt.state.active_lyric_target_pos();
+        }
+        rt.state.dirty = true;
+
+        if rt.state.live.media.active != prev_media_active
+            || rt.state.live.media.playing != prev_media_playing
+            || rt.state.live.media.art_key != prev_art_key
+            || rt.state.live.media.art_rev != prev_art_rev
+            || rt.state.live.active_wallpaper_accent != prev_wp_accent
+            || rt.state.has_synced_lyrics() != prev_has_lyrics
+            || rt.state.is_lyrics_sticky() != prev_lyrics_sticky
+            || power_banner_triggered
+            || fp_event_triggered
+            || agents_changed
+            || rt.state.is_battery_banner_active()
+            || rt.state.live.media.playing
+            || rt.state.is_animating()
+        {
+            if !rt.state.should_hide() {
+                ensure_visible(rt);
+            }
+            ensure_anim_timer(rt);
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_feedback_result(wparam: WPARAM) -> LRESULT {
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(rt) = borrow.as_mut() {
+            if rt.state.feedback_status == FeedbackStatus::Sending {
+                let outcome = rt
+                    .state
+                    .feedback_submit_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                let status = outcome.as_ref().map(|o| o.status).unwrap_or(wparam.0 as u32);
+                rt.state.feedback_status = match status {
+                    201 | 204 => {
+                        let sent_text = std::mem::take(&mut rt.state.feedback_last_sent_text);
+                        if let Some(o) = outcome.as_ref() {
+                            if let (Some(id), Some(token)) =
+                                (o.id.clone(), o.token.clone())
+                            {
+                                rt.state.feedback_store.record_sent(
+                                    id,
+                                    token,
+                                    rt.state.feedback_kind,
+                                    &sent_text,
+                                    crate::sys::today::now_unix(),
+                                );
+                                rt.state.feedback_store.save();
+                            }
+                        }
+                        rt.state.feedback_message.clear();
+                        rt.state.feedback_cooldown_until = Some(feedback::cooldown_instant(
+                            feedback::SEND_COOLDOWN_SECS,
+                        ));
+                        FeedbackStatus::Sent
+                    }
+                    429 => {
+                        let secs = outcome
+                            .as_ref()
+                            .map(|o| o.retry_after_secs)
+                            .unwrap_or(feedback::SEND_COOLDOWN_SECS);
+                        rt.state.feedback_cooldown_until =
+                            Some(feedback::cooldown_instant(secs));
+                        FeedbackStatus::RateLimited
+                    }
+                    _ => FeedbackStatus::Failed,
+                };
+                rt.state.dirty = true;
+                if rt.window_visible {
+                    ensure_anim_timer(rt);
+                }
+            }
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let mut pending_ole_drag: Option<(Vec<String>, Arc<AtomicBool>)> = None;
+    let mut release_capture = false;
+
+    RUNTIME.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if !rt.mouse_tracking {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            if TrackMouseEvent(&mut tme).is_ok() {
+                rt.mouse_tracking = true;
+            }
+        }
+        let dip_x = rt.renderer.content_x(x);
+        let dip_y = y / rt.dpi_scale;
+
+        if let Some((_, (sx, sy))) = rt.shelf_drag_pending {
+            let lbutton_held =
+                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            if !lbutton_held {
+                rt.shelf_drag_pending = None;
+                release_capture = true;
+            } else if (dip_x - sx).hypot(dip_y - sy) > 5.0 {
+                if let Some((paths, _)) = rt.shelf_drag_pending.take() {
+                    release_capture = true;
+                    pending_ole_drag =
+                        Some((paths, Arc::clone(&rt.shelf_dragging_out)));
+                }
+                return;
+            }
+        }
+
+        if let Some(drag) = rt.state.active_drag {
+            handle_drag_move(rt, drag, dip_x, dip_y);
+            return;
+        }
+
+        if rt.state.update_hover(Some((dip_x, dip_y))) {
+            ensure_anim_timer(rt);
+        }
+    });
+
+    if release_capture {
+        let _ = ReleaseCapture();
+    }
+    if let Some((paths, flag)) = pending_ole_drag {
+        let _ = start_ole_drag_out(&paths, &flag);
+    }
+    LRESULT(0)
+}
+
+unsafe fn msg_mouse_wheel(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if !rt.state.expanded {
+            handle_compact_wheel(rt, lparam, -f32::from(delta));
+            return;
+        }
+        let notches = -(delta as f32 / 120.0);
+        if !rt.state.settings_open
+            && rt.state.active_tab == TabId::Controls
+            && rt.state.controls_view == ControlsSubView::AudioPicker
+        {
+            let pos = rt.state.mouse_pos;
+            let over_out = matches!(
+                (pos, rt.state.audio_out_list_rect),
+                (Some((mx, my)), Some(r)) if r.contains(mx, my)
+            );
+            let over_in = matches!(
+                (pos, rt.state.audio_in_list_rect),
+                (Some((mx, my)), Some(r)) if r.contains(mx, my)
+            );
+            if over_out && rt.state.audio_out_scroll.max > 0.5 {
+                rt.state.audio_out_scroll.target = (rt.state.audio_out_scroll.target
+                    + notches * 52.0)
+                    .clamp(0.0, rt.state.audio_out_scroll.max);
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            } else if over_in && rt.state.audio_in_scroll.max > 0.5 {
+                rt.state.audio_in_scroll.target = (rt.state.audio_in_scroll.target
+                    + notches * 52.0)
+                    .clamp(0.0, rt.state.audio_in_scroll.max);
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Controls
+            && rt.state.controls_view != ControlsSubView::Main
+            && rt.state.picker_scroll.max > 0.5
+        {
+            rt.state.picker_scroll.target = (rt.state.picker_scroll.target
+                + notches * 52.0)
+                .clamp(0.0, rt.state.picker_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Clipboard
+            && rt.state.clip_scroll.max > 0.5
+        {
+            rt.state.clip_scroll.target = (rt.state.clip_scroll.target + notches * 56.0)
+                .clamp(0.0, rt.state.clip_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && rt.state.settings_open
+            && rt.state.settings_section == SettingsSection::Feedback
+            && rt.state.feedback_scroll.max > 0.5
+        {
+            rt.state.feedback_scroll.target = (rt.state.feedback_scroll.target
+                + notches * 48.0)
+                .clamp(0.0, rt.state.feedback_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && rt.state.settings_open
+            && rt.state.settings_section == SettingsSection::Behavior
+            && rt.state.behavior_scroll.max > 0.5
+        {
+            rt.state.behavior_scroll.target = (rt.state.behavior_scroll.target
+                + notches * 48.0)
+                .clamp(0.0, rt.state.behavior_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Today
+            && rt.state.today_view == TodaySubView::FocusTimer
+            && !rt.state.focus_has_started
+            && !rt.state.focus_running
+        {
+            let over_hour = rt.state.focus_hour_wheel_rect.is_some_and(|r| {
+                rt.state
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| r.contains(mx, my))
+            });
+            let over_min = rt.state.focus_wheel_rect.is_some_and(|r| {
+                rt.state
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| r.contains(mx, my))
+            });
+            let target_hour = over_hour && !over_min;
+            let now = Instant::now();
+            if rt.state.focus_wheel_accum_is_hour != target_hour
+                || now.saturating_duration_since(rt.state.focus_wheel_accum_at).as_millis() > 260
+            {
+                rt.state.focus_wheel_accum = 0.0;
+            }
+            rt.state.focus_wheel_accum_is_hour = target_hour;
+            rt.state.focus_wheel_accum_at = now;
+            // Accumulate precision trackpad micro-deltas so 1 full notch (120) = 1 crisp step.
+            rt.state.focus_wheel_accum += delta as f32;
+            let steps = (rt.state.focus_wheel_accum / 120.0).trunc() as i32;
+            if steps != 0 {
+                rt.state.focus_wheel_accum -= (steps * 120) as f32;
+                let total_mins = (rt.state.focus_duration_secs as f32 / 60.0).round() as i32;
+                let cur_h = total_mins / 60;
+                let cur_m = total_mins % 60;
+                if target_hour {
+                    let next_h = (cur_h - steps).clamp(0, 6) as u32;
+                    rt.state.set_focus_hours_mins(next_h, cur_m as u32);
+                } else {
+                    let next_m = (cur_m - steps).clamp(0, 59) as u32;
+                    rt.state.set_focus_hours_mins(cur_h as u32, next_m);
+                }
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Today
+            && rt.state.today_view == TodaySubView::Main
+            && rt.state.todo_scroll.max > 0.5
+        {
+            rt.state.todo_scroll.target = (rt.state.todo_scroll.target + notches * 42.0)
+                .clamp(0.0, rt.state.todo_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Apps
+            && rt.state.apps_scroll.max > 0.5
+        {
+            rt.state.apps_scroll.target = (rt.state.apps_scroll.target + notches * 64.0)
+                .clamp(0.0, rt.state.apps_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Wallpaper
+            && rt.state.live.wallpapers.len() > 1
+        {
+            let discrete = delta.unsigned_abs() >= 100;
+            let step = if discrete {
+                if notches > 0.0 { notches.round().max(1.0) } else { notches.round().min(-1.0) }
+            } else {
+                notches * 0.75
+            };
+            rt.state.scroll_wallpaper_by(step, discrete);
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Shelf
+            && rt.state.shelf_scroll.max > 0.5
+        {
+            rt.state.shelf_scroll.target = (rt.state.shelf_scroll.target + notches * 64.0)
+                .clamp(0.0, rt.state.shelf_scroll.max);
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        } else if rt.state.expanded
+            && !rt.state.settings_open
+            && rt.state.active_tab == TabId::Lyrics
+            && rt.state.has_synced_lyrics()
+        {
+            let max_idx = rt.state.live.lyrics.lines.len().saturating_sub(1) as f32;
+            let base = rt
+                .state
+                .lyric_manual_scroll
+                .map(|(p, _)| p)
+                .unwrap_or(rt.state.lyric_scroll_pos);
+            let next_pos = (base + notches * 1.15).clamp(0.0, max_idx);
+            rt.state.lyric_manual_scroll = Some((
+                next_pos,
+                std::time::Instant::now() + std::time::Duration::from_millis(4000),
+            ));
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_mouse_hwheel(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if !rt.state.expanded {
+            handle_compact_wheel(rt, lparam, delta);
+            return;
+        }
+        if rt.state.settings_open || rt.state.prompt_active() || rt.state.active_drag.is_some() {
+            return;
+        }
+        // Suppress accidental horizontal/diagonal trackpad swipes from switching tabs
+        // while inside the Focus Timer subpage.
+        if rt.state.active_tab == TabId::Today
+            && rt.state.today_view == TodaySubView::FocusTimer
+        {
+            rt.hwheel_gate.reset();
+            return;
+        }
+        // On Wallpaper, side-swiping over the carousel scrolls the cards instead of changing tabs.
+        let over_wp_carousel = rt.state.active_tab == TabId::Wallpaper
+            && rt.state.wp_carousel_rect.is_some_and(|car| {
+                rt.state
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| car.contains(mx, my))
+            });
+        if over_wp_carousel {
+            rt.hwheel_gate.reset();
+            if rt.state.live.wallpapers.len() > 1 {
+                let notches = delta / 120.0;
+                let discrete = delta.abs() >= 100.0;
+                let step = if discrete {
+                    if notches > 0.0 { notches.round().max(1.0) } else { notches.round().min(-1.0) }
+                } else {
+                    notches * 0.75
+                };
+                rt.state.scroll_wallpaper_by(step, discrete);
+                ensure_anim_timer(rt);
+            }
+            return;
+        }
+        if let Some(dir) = rt.hwheel_gate.feed(delta, Instant::now()) {
+            let tabs = rt.state.visible_tabs();
+            if let Some(pos) = tabs.iter().position(|&t| t == rt.state.active_tab) {
+                let next = (pos as isize + dir).clamp(0, tabs.len() as isize - 1) as usize;
+                if next != pos {
+                    rt.state.select_tab(tabs[next]);
+                    set_no_activate(rt.hwnd, true);
+                    sync_window_visibility(rt);
+                    let _ = rt.worker.tx.send(SystemCommand::RefreshNow);
+                    ensure_anim_timer(rt);
+                }
+            }
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_lbutton_down(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let mut need_capture = false;
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        let dip_x = rt.renderer.content_x(x);
+        let dip_y = y / rt.dpi_scale;
+        let _ = rt.state.update_hover(Some((dip_x, dip_y)));
+        if let Some(action) = rt.state.hover_action {
+            if rt.state.weather_info_open && action != HitAction::ToggleWeatherInfo {
+                rt.state.weather_info_open = false;
+                rt.state.dirty = true;
+            }
+            let keeps_text_focus = matches!(
+                action,
+                HitAction::FocusTodoInput
+                    | HitAction::FocusClipSearch
+                    | HitAction::ClearClipSearch
+                    | HitAction::FocusAppsSearch
+                    | HitAction::ClearAppsSearch
+                    | HitAction::OpenCustomHexPrompt
+                    | HitAction::FocusCityInput
+                    | HitAction::SelectCitySuggestion(_)
+                    | HitAction::FocusFeedbackMessage
+                    | HitAction::FocusWifiPassword
+                    | HitAction::ToggleWifiPasswordVisibility
+            );
+            if !keeps_text_focus && rt.state.blur_text_inputs() {
+                set_no_activate(rt.hwnd, true);
+                sync_caret_timer(rt);
+                rt.state.dirty = true;
+            }
+            rt.state.trigger_press(action);
+            ensure_anim_timer(rt);
+            handle_hit_action(rt, action, dip_x, dip_y);
+            sync_caret_timer(rt);
+            need_capture = rt.state.active_drag.is_some() || rt.shelf_drag_pending.is_some();
+        } else {
+            if rt.state.weather_info_open {
+                rt.state.weather_info_open = false;
+                rt.state.dirty = true;
+            }
+            if rt.state.blur_text_inputs() {
+                set_no_activate(rt.hwnd, true);
+                sync_caret_timer(rt);
+                rt.state.dirty = true;
+            }
+        }
+    });
+    // Call SetCapture outside the RUNTIME borrow to avoid synchronous re-entry panics.
+    if need_capture {
+        SetCapture(hwnd);
+    }
+    LRESULT(0)
+}
+
+unsafe fn msg_lbutton_up() -> LRESULT {
+    let mut release_capture = false;
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if rt.shelf_drag_pending.take().is_some() {
+            release_capture = true;
+        }
+        if let Some(drag) = rt.state.active_drag.take() {
+            release_capture = true;
+            match drag {
+                ActiveDrag::Frost => rt.state.config.save(),
+                ActiveDrag::Volume => {
+                    let _ = rt
+                        .worker
+                        .tx
+                        .send(SystemCommand::SetVolume(rt.state.live.audio.volume));
+                }
+                ActiveDrag::MicVolume => {
+                    let _ = rt
+                        .worker
+                        .tx
+                        .send(SystemCommand::SetMicVolume(rt.state.live.audio.mic_volume));
+                }
+                ActiveDrag::Brightness => {
+                    if let Some(b) = rt.state.live.controls.brightness {
+                        let _ = rt.worker.tx.send(SystemCommand::SetBrightness(b));
+                    }
+                }
+                ActiveDrag::MediaSeek => {
+                    let dur = rt.state.live.media.duration_secs;
+                    rt.state.media_seek_has_dragged = false;
+                    if let Some(ratio) = rt.state.media_seek_preview_ratio.take() {
+                        if rt.state.can_seek_media() && dur > 0.5 {
+                            let target_secs = (ratio.clamp(0.0, 1.0) as f64) * dur;
+                            rt.state.begin_media_seek(target_secs);
+                            ensure_anim_timer(rt);
+                            let _ = rt
+                                .worker
+                                .tx
+                                .send(SystemCommand::MediaSeek(target_secs));
+                        }
+                    }
+                }
+                ActiveDrag::FocusWheel => {
+                    let cur_h = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) / 60;
+                    let snapped_m = rt.state.focus_wheel_pos.round().clamp(0.0, 59.0) as u32;
+                    rt.state.set_focus_hours_mins(cur_h, snapped_m);
+                    ensure_anim_timer(rt);
+                }
+                ActiveDrag::FocusHourWheel => {
+                    let cur_m = ((rt.state.focus_duration_secs as f32 / 60.0).round() as u32) % 60;
+                    let snapped_h = rt.state.focus_hour_wheel_pos.round().clamp(0.0, 6.0) as u32;
+                    rt.state.set_focus_hours_mins(snapped_h, cur_m);
+                    ensure_anim_timer(rt);
+                }
+            }
+            rt.state.dirty = true;
+        }
+    });
+    // Call ReleaseCapture outside the RUNTIME borrow so synchronous WM_CAPTURECHANGED cannot panic.
+    if release_capture {
+        let _ = ReleaseCapture();
+    }
+    LRESULT(0)
+}
+
+unsafe fn msg_char(wparam: WPARAM) -> LRESULT {
+    let ch = char::from_u32(wparam.0 as u32);
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if !rt.state.has_text_focus() {
+            return;
+        }
+        rt.state.reset_caret_blink();
+        let (field_id, _) = rt.state.sync_text_edit();
+        let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 } != 0;
+        if ctrl_down {
+            return;
+        }
+        if field_id == 1 {
+            let unit = wparam.0 as u16;
+            if unit == 13 {
+                if rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &[10], FEEDBACK_LIMIT) {
+                    rt.state.feedback_status = FeedbackStatus::Idle;
+                    rt.state.dirty = true;
+                }
+            } else if ch.is_some_and(|c| !c.is_control()) || (0xD800..=0xDFFF).contains(&unit) {
+                if rt.state.text_edit.insert_u16(&mut rt.state.feedback_message, &[unit], FEEDBACK_LIMIT) {
+                    rt.state.feedback_status = FeedbackStatus::Idle;
+                    rt.state.dirty = true;
+                }
+            }
+        } else if let Some(c) = ch {
+            if c.is_control() {
+                return;
+            }
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            match field_id {
+                2 if c.is_ascii_hexdigit() => {
+                    let upper = c.to_ascii_uppercase().to_string();
+                    if rt.state.text_edit.insert_str(&mut rt.state.hex_buffer, &upper, 6) {
+                        rt.state.hex_error = false;
+                        rt.state.dirty = true;
+                    }
+                }
+                3 => {
+                    if rt.state.text_edit.insert_str(&mut rt.state.wifi_password, s, 64) {
+                        rt.state.dirty = true;
+                    }
+                }
+                4 => {
+                    if rt.state.text_edit.insert_str(&mut rt.state.city_buffer, s, 64) {
+                        rt.state.city_highlight_idx = 0;
+                        schedule_city_search(rt);
+                        rt.state.dirty = true;
+                    }
+                }
+                5 => {
+                    if rt.state.text_edit.insert_str(&mut rt.state.clip_search, s, 64) {
+                        rt.state.clip_scroll.target = 0.0;
+                        rt.state.clip_scroll.anim = 0.0;
+                        rt.state.dirty = true;
+                    }
+                }
+                6 => {
+                    if rt.state.text_edit.insert_str(&mut rt.state.todo_buffer, s, 96) {
+                        rt.state.dirty = true;
+                    }
+                }
+                7 => {
+                    if rt.state.text_edit.insert_str(&mut rt.state.apps_search, s, 48) {
+                        rt.state.apps_scroll.target = 0.0;
+                        rt.state.apps_scroll.anim = 0.0;
+                        rt.state.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_keydown(wparam: WPARAM) -> LRESULT {
+    let vk = wparam.0 as u16;
+    let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 } != 0;
+    let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 } != 0;
+    RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if rt.state.has_text_focus() {
+            rt.state.reset_caret_blink();
+            let (field_id, len) = rt.state.sync_text_edit();
+            if handle_common_text_keydown(rt, field_id, len, vk, ctrl, shift) {
+                return;
+            }
+        }
+        if rt.state.feedback_input_active {
+            if vk == VK_ESCAPE.0 {
+                rt.state.feedback_input_active = false;
+                set_no_activate(rt.hwnd, true);
+                sync_caret_timer(rt);
+                rt.state.dirty = true;
+            }
+        } else if rt.state.hex_input_active {
+            if vk == VK_RETURN.0 {
+                if let Some(color) = RgbColor::from_hex(&rt.state.hex_buffer) {
+                    rt.state.config.accent = color;
+                    rt.state.config.accent_from_wallpaper = false;
+                    rt.state.config.save();
+                    rt.state.hex_input_active = false;
+                    rt.state.hex_error = false;
+                    set_no_activate(rt.hwnd, true);
+                } else {
+                    rt.state.hex_error = true;
+                }
+                rt.state.dirty = true;
+            } else if vk == VK_ESCAPE.0 {
+                rt.state.hex_input_active = false;
+                rt.state.hex_error = false;
+                set_no_activate(rt.hwnd, true);
+                rt.state.dirty = true;
+            }
+        } else if rt.state.wifi_password_active {
+            if vk == VK_RETURN.0 {
+                rt.state.wifi_password_active = false;
+                set_no_activate(rt.hwnd, true);
+                handle_hit_action(rt, HitAction::ConnectSelectedWifi, 0.0, 0.0);
+            } else if vk == VK_ESCAPE.0 {
+                rt.state.wifi_password.clear();
+                rt.state.wifi_password_active = false;
+                rt.state.wifi_password_visible = false;
+                set_no_activate(rt.hwnd, true);
+                rt.state.dirty = true;
+            }
+        } else if rt.state.city_input_active {
+            if vk == VK_DOWN.0 {
+                let count = rt.state.live.city_search.results.len().min(5);
+                if count > 0 {
+                    rt.state.city_highlight_idx = (rt.state.city_highlight_idx + 1) % count;
+                    rt.state.dirty = true;
+                }
+            } else if vk == VK_UP.0 {
+                let count = rt.state.live.city_search.results.len().min(5);
+                if count > 0 {
+                    rt.state.city_highlight_idx =
+                        (rt.state.city_highlight_idx + count - 1) % count;
+                    rt.state.dirty = true;
+                }
+            } else if vk == VK_RETURN.0 {
+                let query = rt.state.city_buffer.trim().to_string();
+                let matches = rt
+                    .state
+                    .live
+                    .city_search
+                    .query
+                    .eq_ignore_ascii_case(&query);
+                if query.is_empty() {
+                    rt.state.city_input_active = false;
+                    rt.state.city_search_due = None;
+                    rt.state.city_search_loading = false;
+                    set_no_activate(rt.hwnd, true);
+                    sync_caret_timer(rt);
+                } else if matches && !rt.state.live.city_search.results.is_empty() {
+                    let idx = rt
+                        .state
+                        .city_highlight_idx
+                        .min(rt.state.live.city_search.results.len().min(5) - 1);
+                    apply_city_suggestion(rt, idx);
+                } else if query.chars().count() >= 2 {
+                    trigger_city_search_now(rt, query);
+                }
+                rt.state.dirty = true;
+            } else if vk == VK_ESCAPE.0 {
+                rt.state.city_input_active = false;
+                rt.state.city_search_due = None;
+                rt.state.city_search_loading = false;
+                set_no_activate(rt.hwnd, true);
+                sync_caret_timer(rt);
+                rt.state.dirty = true;
+            }
+        } else if rt.state.clip_search_active {
+            if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                rt.state.clip_search_active = false;
+                set_no_activate(rt.hwnd, true);
+                rt.state.dirty = true;
+            }
+        } else if rt.state.todo_input_active {
+            if vk == VK_RETURN.0 {
+                let text = std::mem::take(&mut rt.state.todo_buffer);
+                rt.state.text_edit.reset_to(0);
+                if !text.trim().is_empty() {
+                    rt.state.todo_scroll.target = 0.0;
+                    rt.state.todo_scroll.anim = 0.0;
+                    let _ = rt.worker.tx.send(SystemCommand::AddTodo(text));
+                }
+                rt.state.dirty = true;
+            } else if vk == VK_ESCAPE.0 {
+                rt.state.todo_input_active = false;
+                set_no_activate(rt.hwnd, true);
+                rt.state.dirty = true;
+            }
+        } else if rt.state.apps_search_active {
+            if vk == VK_RETURN.0 {
+                let q = rt.state.apps_search.trim().to_ascii_lowercase();
+                let top_id = rt
+                    .state
+                    .live
+                    .apps
+                    .iter()
+                    .find(|a| q.is_empty() || a.name_lower.contains(&q))
+                    .map(|a| a.id);
+                if let Some(id) = top_id {
+                    collapse_panel(rt);
+                    let _ = rt.worker.tx.send(SystemCommand::LaunchApp(id));
+                }
+            } else if vk == VK_ESCAPE.0 {
+                rt.state.apps_search_active = false;
+                set_no_activate(rt.hwnd, true);
+                rt.state.dirty = true;
+            }
+        } else if vk == VK_ESCAPE.0 && rt.state.update_confirm_open {
+            rt.state.update_confirm_open = false;
+            rt.state.dirty = true;
+        } else if vk == VK_ESCAPE.0 && rt.state.pending_power.is_some() {
+            rt.state.pending_power = None;
+            rt.state.dirty = true;
+        } else if vk == VK_ESCAPE.0 && rt.state.expanded {
+            collapse_panel(rt);
+        }
+    });
+    LRESULT(0)
+}
+
+unsafe fn msg_tray_icon(lparam: LPARAM) -> LRESULT {
+    let event = (lparam.0 & 0xFFFF) as u32;
+    if event == WM_LBUTTONUP {
+        RUNTIME.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(rt) = borrow.as_mut() else {
+                return;
+            };
+            if rt.state.expanded {
+                collapse_panel(rt);
+            } else {
+                expand_panel(rt, false);
+            }
+        });
+    } else if event == WM_RBUTTONUP {
+        static TRAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+        if TRAY_MENU_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let menu_args = RUNTIME.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let rt = borrow.as_mut()?;
+                rt.tray.as_ref()?;
+                rt.state.monitors = list_monitors();
+                Some((
+                    rt.hwnd,
+                    rt.state.config.visibility_mode,
+                    rt.state.expanded,
+                    rt.state.config.launch_on_startup,
+                    rt.state.config.monitor_mode,
+                    rt.state.config.preferred_monitor.clone(),
+                    rt.state.monitors.clone(),
+                ))
+            });
+            // Drop the RUNTIME borrow before TrackPopupMenu pumps modal messages.
+            let cmd = menu_args.and_then(
+                |(hwnd, mode, expanded, startup, mon_mode, pref_mon, monitors)| {
+                    TrayIcon::show_context_menu_for_hwnd(
+                        hwnd,
+                        mode,
+                        expanded,
+                        startup,
+                        mon_mode,
+                        pref_mon.as_deref(),
+                        &monitors,
+                    )
+                },
+            );
+            TRAY_MENU_OPEN.store(false, Ordering::Release);
+            if let Some(cmd) = cmd {
+                handle_tray_command(cmd);
+            }
+        }
+    }
+    LRESULT(0)
+}
+
+unsafe fn msg_hotkey(wparam: WPARAM) -> LRESULT {
+    let id = wparam.0 as i32;
+    if let Some((_, _, kind, delta)) = LEVEL_HOTKEYS.iter().find(|(hotkey_id, _, _, _)| *hotkey_id == id) {
+        RUNTIME.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some(rt) = borrow.as_mut().filter(|rt| rt.state.config.adjustment_hotkeys.modifiers().is_some()) {
+                adjust_level(rt, *kind, *delta);
+            }
+        });
+    } else if id == HOTKEY_TOGGLE_ID {
+        RUNTIME.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(rt) = borrow.as_mut() else {
+                return;
+            };
+            if rt.state.expanded {
+                collapse_panel(rt);
+            } else {
+                if rt.state.config.monitor_mode == MonitorMode::FollowActive {
+                    if let Some((hmon, mon, dpi)) =
+                        cursor_monitor().or_else(|| foreground_monitor(rt.hwnd))
+                    {
+                        if hmon != rt.target_hmon {
+                            apply_target_monitor(rt, hmon, mon, dpi);
+                        }
+                    }
+                }
+                if !rt.window_visible {
+                    rt.state.peeking = true;
+                    let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
+                    rt.window_visible = true;
+                    rt.worker.window_visible.store(true, Ordering::Relaxed);
+                }
+                expand_panel(rt, false);
+            }
+            ensure_anim_timer(rt);
+        });
+    } else if id == HOTKEY_CYCLE_MONITOR_ID {
+        RUNTIME.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(rt) = borrow.as_mut() else {
+                return;
+            };
+            cycle_to_next_monitor(rt);
+        });
+    }
+    LRESULT(0)
+}
+
 
 unsafe fn set_no_activate(hwnd: HWND, no_activate: bool) {
     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
