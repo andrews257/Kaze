@@ -9,6 +9,9 @@ mod theme;
 #[cfg(any(test, feature = "motion-preview"))]
 mod motion_preview;
 
+#[cfg(feature = "demo-render")]
+mod demo_render;
+
 use crate::config::{AppConfig, LyricsLayout, MonitorMode, RgbColor, VisibilityMode};
 use crate::render::GlassRenderer;
 use crate::state::{
@@ -218,6 +221,11 @@ fn main() {
         motion_preview::run();
         return;
     }
+    #[cfg(feature = "demo-render")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--demo-render") {
+        demo_render::run();
+        return;
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -335,6 +343,54 @@ fn main() {
     }
 }
 
+fn log_startup_issue(message: &str) {
+    use std::io::Write;
+    let log_path = std::env::temp_dir().join("Kaze-Startup.log");
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(log, "[{ts}] {message}");
+    }
+}
+
+fn create_renderer_with_retry(hwnd: HWND, init_w: u32, init_h: u32) -> Option<GlassRenderer> {
+    const RETRY_DELAYS_MS: [u64; 7] = [250, 500, 1000, 1500, 2000, 3000, 4000];
+    match GlassRenderer::new(hwnd, init_w, init_h) {
+        Ok(renderer) => return Some(renderer),
+        Err(err) => {
+            log_startup_issue(&format!(
+                "GlassRenderer::new attempt 1 failed: {err:?} (code={:#010x})",
+                err.code().0 as u32
+            ));
+        }
+    }
+    for (idx, delay_ms) in RETRY_DELAYS_MS.iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(*delay_ms));
+        let attempt = idx + 2;
+        match GlassRenderer::new(hwnd, init_w, init_h) {
+            Ok(renderer) => {
+                log_startup_issue(&format!(
+                    "GlassRenderer::new succeeded on attempt {attempt} after {delay_ms}ms wait"
+                ));
+                return Some(renderer);
+            }
+            Err(err) => {
+                log_startup_issue(&format!(
+                    "GlassRenderer::new attempt {attempt} failed: {err:?} (code={:#010x})",
+                    err.code().0 as u32
+                ));
+            }
+        }
+    }
+    None
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -390,7 +446,7 @@ unsafe extern "system" fn wnd_proc(
             state.monitor_pill.set(monitor_slot, monitor_slot + 1.0);
 
             let (init_w, init_h) = GlassRenderer::surface_size(dpi_scale);
-            let Ok(mut renderer) = GlassRenderer::new(hwnd, init_w, init_h) else {
+            let Some(mut renderer) = create_renderer_with_retry(hwnd, init_w, init_h) else {
                 PostQuitMessage(1);
                 return LRESULT(-1);
             };

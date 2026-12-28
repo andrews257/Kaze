@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_PARAMETERS, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1Brush,
-    ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RoundedRectangleGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -73,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, RegisterClassExW, ShowWindow, SW_HIDE, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WM_NCHITTEST, HTTRANSPARENT,
 };
-use windows::core::{s, w, Result};
+use windows::core::{s, w, Interface, Result};
 
 #[repr(C)]
 struct AccentPolicy {
@@ -252,7 +252,8 @@ pub struct GlassRenderer {
     #[allow(dead_code)]
     pub d2d_factory: ID2D1Factory,
     pub dwrite_factory: IDWriteFactory,
-    pub rt: ID2D1HwndRenderTarget,
+    pub rt: ID2D1RenderTarget,
+    hwnd_rt: Option<ID2D1HwndRenderTarget>,
 
     pub font_title: IDWriteTextFormat,
     pub font_big: IDWriteTextFormat,
@@ -264,7 +265,7 @@ pub struct GlassRenderer {
     pub font_micro: IDWriteTextFormat,
     pub font_mono: IDWriteTextFormat,
 
-    backdrop: GlassBackdrop,
+    backdrop: Option<GlassBackdrop>,
     set_wca: Option<SetWindowCompositionAttributeFn>,
     cached_solid: ID2D1SolidColorBrush,
     love_rose_brush: ID2D1SolidColorBrush,
@@ -323,7 +324,7 @@ unsafe fn create_rt_resources(
     initial_w: u32,
     initial_h: u32,
 ) -> Result<(
-    ID2D1HwndRenderTarget,
+    ID2D1RenderTarget,
     ID2D1SolidColorBrush,
     ID2D1SolidColorBrush,
     Option<ID2D1BitmapBrush>,
@@ -348,7 +349,7 @@ unsafe fn create_rt_resources(
         },
         presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     };
-    let rt = d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+    let rt: ID2D1RenderTarget = d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?.cast()?;
     let cached_solid = rt.CreateSolidColorBrush(
         &D2D1_COLOR_F {
             r: 1.0,
@@ -608,10 +609,12 @@ impl GlassRenderer {
                 .and_then(|h| GetProcAddress(h, s!("SetWindowCompositionAttribute")))
                 .map(|proc| std::mem::transmute::<_, SetWindowCompositionAttributeFn>(proc));
 
+            let hwnd_rt = rt.cast::<ID2D1HwndRenderTarget>().ok();
             Ok(Self {
                 d2d_factory,
                 dwrite_factory,
                 rt,
+                hwnd_rt,
                 font_title,
                 font_big,
                 font_lyric_active,
@@ -621,7 +624,7 @@ impl GlassRenderer {
                 font_small,
                 font_micro,
                 font_mono,
-                backdrop,
+                backdrop: Some(backdrop),
                 set_wca,
                 cached_solid,
                 love_rose_brush,
@@ -669,7 +672,7 @@ impl GlassRenderer {
 
     #[cfg(any(test, feature = "motion-preview"))]
     pub fn backdrop_window(&self) -> HWND {
-        self.backdrop.hwnd
+        self.backdrop.as_ref().unwrap().hwnd
     }
 
     /// Releases expanded-panel GPU and CPU scratch caches once the shell settles back to compact.
@@ -697,7 +700,9 @@ impl GlassRenderer {
     }
 
     pub fn hide_backdrop(&mut self) {
-        self.backdrop.hide();
+        if let Some(backdrop) = self.backdrop.as_mut() {
+            backdrop.hide();
+        }
     }
 
     /// Forces window bounds, region, DWM acrylic policy, topmost z-order, and
@@ -708,7 +713,9 @@ impl GlassRenderer {
         self.last_rgn_state = None;
         self.last_bounds = (0, 0, 0, 0);
         self.topmost_applied = false;
-        self.backdrop.bounds = None;
+        if let Some(backdrop) = self.backdrop.as_mut() {
+            backdrop.bounds = None;
+        }
     }
 
     /// Recreates the Direct2D HWND render target and all RT-dependent brushes,
@@ -720,6 +727,7 @@ impl GlassRenderer {
         let (rt, cached_solid, love_rose_brush, noise_brush, frost_noise_brush) =
             unsafe { create_rt_resources(&self.d2d_factory, hwnd, w, h)? };
 
+        self.hwnd_rt = rt.cast::<ID2D1HwndRenderTarget>().ok();
         self.rt = rt;
         self.cached_solid = cached_solid;
         self.love_rose_brush = love_rose_brush;
@@ -750,7 +758,10 @@ impl GlassRenderer {
     }
 
     fn sync_frosted_glass(&mut self, glass_frost: f32, appearance_mode: AppearanceMode) {
-        let hwnd = self.backdrop.hwnd;
+        let Some(backdrop) = self.backdrop.as_ref() else {
+            return;
+        };
+        let hwnd = backdrop.hwnd;
         let (accent_state, gradient_color) = match appearance_mode {
             AppearanceMode::OledBlack => (ACCENT_DISABLED, 0),
             AppearanceMode::LiquidGlass => {
@@ -1037,10 +1048,12 @@ impl GlassRenderer {
 
             let new_px = (px_w as u32, px_h as u32);
             if new_px != self.last_px_size {
-                self.rt.Resize(&D2D_SIZE_U {
-                    width: new_px.0,
-                    height: new_px.1,
-                })?;
+                if let Some(hwnd_rt) = self.hwnd_rt.as_ref() {
+                    hwnd_rt.Resize(&D2D_SIZE_U {
+                        width: new_px.0,
+                        height: new_px.1,
+                    })?;
+                }
                 self.last_px_size = new_px;
             }
         }
@@ -1056,7 +1069,6 @@ impl GlassRenderer {
                 self.silk_track.clone_from(&state.live.media.art_key);
             }
         }
-
         let (cw, ch) = Self::canvas_size_dips(state);
         // Keep the fractional center independent of the rounded Win32 region.
         self.content_left_px = (px_w as f32 - cw * dpi_scale) * 0.5;
@@ -1117,7 +1129,9 @@ impl GlassRenderer {
             let bd_top = dst_y.max(monitor_rect.top);
             let bd_h = (dst_y + height) - bd_top;
             if effective_mode == AppearanceMode::LiquidGlass && bd_h > 0 {
-                self.backdrop.sync(hwnd, (x, bd_top, width, bd_h))?;
+                if let Some(backdrop) = self.backdrop.as_mut() {
+                    backdrop.sync(hwnd, (x, bd_top, width, bd_h))?;
+                }
             } else {
                 self.hide_backdrop();
             }
@@ -1126,6 +1140,255 @@ impl GlassRenderer {
 
         state.dirty = self.silk_needs_frame.get();
         Ok(())
+    }
+
+    #[cfg(feature = "demo-render")]
+    pub fn new_offscreen(
+        wic_bitmap: &windows::Win32::Graphics::Imaging::IWICBitmap,
+    ) -> Result<Self> {
+        unsafe {
+            let d2d_factory: ID2D1Factory = D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                Some(&D2D1_FACTORY_OPTIONS::default()),
+            )?;
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt: ID2D1RenderTarget = d2d_factory.CreateWicBitmapRenderTarget(wic_bitmap, &rt_props)?;
+            let cached_solid = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                None,
+            )?;
+            let love_rose_brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F { r: 1.0, g: 0.68, b: 0.80, a: 1.0 },
+                None,
+            )?;
+            let noise_brush = create_glass_grain_bitmap(&rt).and_then(|grain| {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_WRAP,
+                    extendModeY: D2D1_EXTEND_MODE_WRAP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
+            });
+            let frost_noise_brush = create_frost_grain_bitmap(&rt).and_then(|grain| {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_WRAP,
+                    extendModeY: D2D1_EXTEND_MODE_WRAP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                rt.CreateBitmapBrush(&grain, Some(&props), None).ok()
+            });
+            let round_stroke = d2d_factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                },
+                None,
+            )?;
+            let mk = |family: windows::core::PCWSTR, fallback: windows::core::PCWSTR, weight, size, nowrap| {
+                create_text_format(&dwrite_factory, family, weight, size, nowrap)
+                    .or_else(|_| create_text_format(&dwrite_factory, fallback, weight, size, nowrap))
+            };
+            let font_title = mk(w!("Segoe UI Variable Display"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5, true)?;
+            let font_big = mk(w!("Segoe UI Variable Display"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0, true)?;
+            let font_lyric_active = mk(w!("Segoe UI Variable Display"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.5, false)?;
+            let font_lyric_split = mk(w!("Segoe UI Variable Display"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.5, false)?;
+            let font_body = mk(w!("Segoe UI Variable Text"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_REGULAR, 12.5, false)?;
+            let font_label = mk(w!("Segoe UI Variable Text"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_MEDIUM, 12.0, true)?;
+            let font_small = mk(w!("Segoe UI Variable Text"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_REGULAR, 11.0, true)?;
+            let font_micro = mk(w!("Segoe UI Variable Text"), w!("Segoe UI"), DWRITE_FONT_WEIGHT_MEDIUM, 9.5, true)?;
+            let font_mono = create_text_format(&dwrite_factory, w!("Consolas"), DWRITE_FONT_WEIGHT_MEDIUM, 11.5, true)?;
+
+            Ok(Self {
+                d2d_factory,
+                dwrite_factory,
+                rt,
+                hwnd_rt: None,
+                font_title,
+                font_big,
+                font_lyric_active,
+                font_lyric_split,
+                font_body,
+                font_label,
+                font_small,
+                font_micro,
+                font_mono,
+                backdrop: None,
+                set_wca: None,
+                cached_solid,
+                love_rose_brush,
+                round_stroke,
+                noise_brush,
+                frost_noise_brush,
+                last_composition_policy: (u32::MAX, 0),
+                last_rgn_state: None,
+                content_left_px: 0.0,
+                last_bounds: (0, 0, 0, 0),
+                last_px_size: (1920, 1080),
+                last_dpi_scale: 1.0,
+                topmost_applied: false,
+                previous_art: None,
+                art_opacity: 1.0,
+                cached_art_key: String::new(),
+                cached_art_rev: 0,
+                cached_art_bmp: None,
+                cached_art_brush: None,
+                cached_art_glow: None,
+                cached_art_palette: None,
+                previous_palette: None,
+                cached_art_avg: None,
+                cached_clip_bmps: RefCell::new(HashMap::new()),
+                cached_clip_tick: Cell::new(0),
+                cached_lin2_brushes: RefCell::new(HashMap::with_capacity(64)),
+                cached_lin3_brushes: RefCell::new(HashMap::with_capacity(32)),
+                cached_rad2_brushes: RefCell::new(HashMap::with_capacity(32)),
+                lyrics_mesh_bmp: RefCell::new(None),
+                lyrics_mesh_buf: RefCell::new(Vec::new()),
+                silk_meshes: Default::default(),
+                silk_bitmaps: Default::default(),
+                silk_needs_frame: Cell::new(false),
+                silk_track: String::new(),
+                cached_rr_geoms: RefCell::new(HashMap::with_capacity(16)),
+                lyric_layouts: RefCell::default(),
+                feedback_layouts: RefCell::default(),
+                idle_caches_trimmed: true,
+                last_measured_lyric: String::new(),
+                last_measured_lyric_w: 136.0,
+                utf16_scratch: RefCell::new(Vec::with_capacity(128)),
+            })
+        }
+    }
+
+    /// Renders Kaze into a full-screen offscreen WIC bitmap and returns
+    /// `(shell_x_px, shell_y_px, shell_w_px, shell_h_px, corner_radius_px)`
+    /// plus the `top_offset` in DIPs used for positioning.
+    #[cfg(feature = "demo-render")]
+    pub fn render_offscreen(
+        &mut self,
+        state: &mut AppState,
+        screen_w: u32,
+        screen_h: u32,
+        dpi_scale: f32,
+    ) -> Result<(f32, f32, f32, f32, f32)> {
+        self.last_dpi_scale = dpi_scale;
+        let media = &state.live.media;
+        if media.active && (media.art_rev != self.cached_art_rev || media.art_key != self.cached_art_key) {
+            if let Some(pair) = self.cached_art_bmp.take().zip(self.cached_art_brush.take()) {
+                self.previous_art = Some(pair);
+                self.previous_palette = self.cached_art_palette;
+            }
+            if self.previous_art.is_some() || media.art.is_some() {
+                state.artwork_mix = 0.0;
+            }
+        }
+        self.sync_album_art(media);
+        self.art_opacity = smooth(0.0, 1.0, state.artwork_mix);
+        if self.art_opacity >= 1.0 || !media.active {
+            self.previous_art = None;
+            self.previous_palette = None;
+        }
+        if state.media_avg_accent != self.cached_art_avg {
+            state.media_avg_accent = self.cached_art_avg;
+        }
+        self.sync_compact_lyric_width(state);
+        self.silk_needs_frame.set(false);
+        let silk_visible = state.config.lyrics_backdrop == LyricsBackdrop::Silk
+            && state.expand_progress > 0.0
+            && (matches!(state.panel_view(), PanelView::Lyrics(_))
+                || matches!(state.previous_view, Some(PanelView::Lyrics(_))));
+        if !silk_visible || self.silk_track != state.live.media.art_key {
+            self.reset_silk();
+            if silk_visible {
+                self.silk_track.clone_from(&state.live.media.art_key);
+            }
+        }
+        let (cw, ch) = Self::canvas_size_dips(state);
+        let top_offset = Self::posture_top_bleed(state);
+        let body_rect = RectF::new(0.0, top_offset, state.anim_w, state.anim_h);
+        let radius = 8.0_f32.min(cw * 0.5).min(ch * 0.5);
+
+        let top_y_dips = -metrics::NOTCH_TOP_BLEED
+            + (metrics::NOTCH_TOP_BLEED + metrics::FLOATING_TOP_GAP) * state.posture_anim;
+        let dst_x_px = (screen_w as f32 - cw * dpi_scale) * 0.5;
+        let dst_y_px = top_y_dips * dpi_scale;
+        let _ = screen_h;
+
+        let tokens = ThemeTokens::with_transition(
+            &state.config,
+            state.current_accent(),
+            state.appearance_oled_anim,
+        );
+        state.hit_regions.clear();
+        state.frost_slider_rect = None;
+        state.volume_slider_rect = None;
+        state.mic_volume_slider_rect = None;
+        state.brightness_slider_rect = None;
+        state.media_seek_rect = None;
+
+        unsafe {
+            self.rt.BeginDraw();
+            self.rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+            self.rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+
+            let mtx = windows::Foundation::Numerics::Matrix3x2 {
+                M11: dpi_scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: dpi_scale,
+                M31: dst_x_px,
+                M32: dst_y_px,
+            };
+            self.rt.SetTransform(&mtx);
+
+            let clip_res = if let Ok(geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                radiusX: radius,
+                radiusY: radius,
+            }) {
+                self.rt.PushLayer(
+                    &D2D1_LAYER_PARAMETERS {
+                        contentBounds: D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                        geometricMask: std::mem::ManuallyDrop::new(Some(geom.cast()?)),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+                    },
+                    None,
+                );
+                let r = self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
+                    .and_then(|_| self.draw_panel(state, &tokens, body_rect));
+                self.rt.PopLayer();
+                r
+            } else {
+                Ok(())
+            };
+            let end_res = self.rt.EndDraw(None, None);
+            clip_res?;
+            end_res?;
+        }
+        let visible_y_px = (dst_y_px + top_offset * dpi_scale).max(0.0);
+        let shell_x_px = dst_x_px;
+        let shell_y_px = if state.posture_anim > 0.5 { dst_y_px } else { visible_y_px };
+        let shell_w_px = cw * dpi_scale;
+        let shell_h_px = (dst_y_px + ch * dpi_scale) - shell_y_px;
+        Ok((shell_x_px, shell_y_px, shell_w_px, shell_h_px, radius * dpi_scale))
     }
 
     fn lyrics_palette(&self, ambient: D2D1_COLOR_F) -> ArtLiquidPalette {
@@ -4630,7 +4893,7 @@ unsafe fn create_text_format(
     Ok(fmt)
 }
 
-unsafe fn create_frost_grain_bitmap(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+unsafe fn create_frost_grain_bitmap(rt: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
     const SIZE: u32 = 64;
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     let mut seed: u32 = 0x51F7_A3C1;
@@ -4672,7 +4935,7 @@ unsafe fn create_frost_grain_bitmap(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1B
     .ok()
 }
 
-unsafe fn create_glass_grain_bitmap(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+unsafe fn create_glass_grain_bitmap(rt: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
     const SIZE: u32 = 64;
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     let mut seed: u32 = 0x9E37_79B9;
