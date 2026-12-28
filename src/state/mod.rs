@@ -10,6 +10,7 @@ pub use actions::*;
 pub use animation::*;
 pub use live::*;
 pub use text_edit::*;
+#[cfg(test)]
 use focus_timer::parse_timer_snapshot;
 
 use crate::config::{
