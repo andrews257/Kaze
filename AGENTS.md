@@ -16,7 +16,7 @@ The app builds to `target\release\kaze.exe`. The installer uses `installer\build
 ## Code map
 
 - `src/main.rs` owns the HWND, message loop, focus and visibility, input routing, and renderer lifecycle.
-- `src/state.rs` owns UI state, animation, layout targets, hit actions, and the media clock.
+- `src/state/` owns UI state, animation, layout targets, hit actions, and the media clock.
 - `src/render/` draws the shell and tabs. `src/theme.rs` defines shared appearance tokens and metrics.
 - `src/sys/` handles Windows integrations and background work. `src/sys/worker.rs` receives commands and publishes state snapshots.
 - `src/config.rs` owns settings defaults and the legacy Athena data migration. Keep existing user data readable.

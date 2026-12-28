@@ -5,7 +5,7 @@ description: "Implement or diagnose Kaze's Rust and Win32 behavior. Use for rend
 
 # Kaze engineering
 
-Read [the project guide](../../../AGENTS.md) for build commands and launch side effects. Trace the affected path through [the window procedure](../../../src/main.rs), [AppState](../../../src/state.rs), and the relevant renderer or integration. For system actions, follow `HitAction` through `handle_hit_action` to `SystemCommand`, then follow `LiveSnapshot` and `WM_SYSTEM_UPDATE` back to the UI.
+Read [the project guide](../../../AGENTS.md) for build commands and launch side effects. Trace the affected path through [the window procedure](../../../src/main.rs), [AppState](../../../src/state/mod.rs), and the relevant renderer or integration. For system actions, follow `HitAction` ([actions.rs](../../../src/state/actions.rs)) through `handle_hit_action` to `SystemCommand`, then follow `LiveSnapshot` and `WM_SYSTEM_UPDATE` back to the UI.
 
 ## Rendering and input
 

@@ -82,7 +82,7 @@ Instead of embedding and decoding a full 220 KB PNG into RAM:
 3. **Vector Christmas logo + light snowfall** (`src/render/icons.rs`, `src/render/shell.rs`, `src/render/settings.rs`)
    - Draw the Santa hat + 5 tiny lights over Kaze's vector logo when `seasonal_active()` is true.
    - Draw the subtle background snowfall inside the shell clip behind foreground cards/text when `seasonal_active()` is true.
-4. **Settings toggle & runtime sync** (`src/state.rs`, `src/render/settings.rs`, `src/main.rs`)
+4. **Settings toggle & runtime sync** (`src/state/actions.rs`, `src/render/settings.rs`, `src/main.rs`)
    - Add `HitAction::ToggleSeasonalTouches`.
    - Show the toggle in **Settings → Appearance** only while `is_christmas_window` is true.
    - Update `is_christmas_window` lazily on `tick_monitor` (at most once per minute) so Dec 26 00:00 turns everything off live even if Kaze stays open overnight.
