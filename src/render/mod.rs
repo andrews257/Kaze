@@ -74,8 +74,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
 };
 use windows::core::{w, Interface, Result};
 
@@ -707,6 +707,7 @@ impl GlassRenderer {
             || d.swing_angle.value.abs() > 0.005
             || d.tether_alpha.value > 0.01
             || d.guide_alpha.value > 0.01
+            || d.center_guide_alpha.value > 0.01
     }
 
     /// Resolves exact subpixel shell left X in screen pixels along with drag/settle state.
@@ -832,7 +833,14 @@ impl GlassRenderer {
             match self.render_and_present_once(hwnd, state, monitor_rect, dpi_scale) {
                 Ok(()) => return Ok(()),
                 Err(err) if attempt == 0 && err.code() == D2DERR_RECREATE_TARGET_HR => {
-                    let (sw, sh) = Self::surface_size(dpi_scale);
+                    let (sw, sh) = if state.lyrics_fullscreen {
+                        (
+                            (monitor_rect.right - monitor_rect.left).max(4) as u32,
+                            (monitor_rect.bottom - monitor_rect.top).max(4) as u32,
+                        )
+                    } else {
+                        Self::surface_size(dpi_scale)
+                    };
                     self.recreate_target(hwnd, sw, sh)?;
                 }
                 Err(err) => return Err(err),
@@ -879,6 +887,9 @@ impl GlassRenderer {
         }
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
+        }
+        if state.lyrics_fullscreen {
+            return self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale);
         }
         self.sync_compact_lyric_width(state);
 
@@ -1109,6 +1120,103 @@ impl GlassRenderer {
         Ok(())
     }
 
+    fn render_lyrics_fullscreen_once(
+        &mut self,
+        hwnd: HWND,
+        state: &mut AppState,
+        monitor_rect: RECT,
+        dpi_scale: f32,
+    ) -> Result<()> {
+        let dst_x = monitor_rect.left;
+        let dst_y = monitor_rect.top;
+        let px_w = (monitor_rect.right - monitor_rect.left).max(4);
+        let px_h = (monitor_rect.bottom - monitor_rect.top).max(4);
+        let bounds = (dst_x, dst_y, px_w, px_h);
+
+        self.hide_backdrop();
+        unsafe {
+            let need_z_drop = self.topmost_applied;
+            if bounds != self.last_bounds || need_z_drop {
+                let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+                let z_after = if need_z_drop {
+                    self.topmost_applied = false;
+                    HWND_NOTOPMOST
+                } else {
+                    flags |= SWP_NOZORDER;
+                    HWND::default()
+                };
+                SetWindowPos(hwnd, z_after, dst_x, dst_y, px_w, px_h, flags)?;
+                self.last_bounds = bounds;
+            }
+            if self.last_rgn_state.is_some() {
+                let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), false);
+                self.last_rgn_state = None;
+            }
+            let new_px = (px_w as u32, px_h as u32);
+            if new_px != self.last_px_size {
+                if let Some(hwnd_rt) = self.hwnd_rt.as_ref() {
+                    hwnd_rt.Resize(&D2D_SIZE_U {
+                        width: new_px.0,
+                        height: new_px.1,
+                    })?;
+                }
+                self.last_px_size = new_px;
+            }
+        }
+
+        self.silk_needs_frame.set(false);
+        let silk_visible = state.config.lyrics_backdrop == LyricsBackdrop::Silk;
+        if !silk_visible || self.silk_track != state.live.media.art_key {
+            self.reset_silk();
+            if silk_visible {
+                self.silk_track.clone_from(&state.live.media.art_key);
+            }
+        }
+
+        self.content_left_px = 0.0;
+        let full = RectF::new(0.0, 0.0, px_w as f32 / dpi_scale, px_h as f32 / dpi_scale);
+        let tokens = ThemeTokens::with_transition(
+            &state.config,
+            state.current_accent(),
+            state.appearance_oled_anim,
+        );
+        state.hit_regions.clear();
+        state.frost_slider_rect = None;
+        state.volume_slider_rect = None;
+        state.mic_volume_slider_rect = None;
+        state.brightness_slider_rect = None;
+        state.media_seek_rect = None;
+
+        unsafe {
+            self.rt.BeginDraw();
+            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+            self.rt.Clear(Some(&clear));
+            let scale_mtx = windows::Foundation::Numerics::Matrix3x2 {
+                M11: dpi_scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: dpi_scale,
+                M31: 0.0,
+                M32: 0.0,
+            };
+            self.rt.SetTransform(&scale_mtx);
+            let result = lyrics::draw_fullscreen_lyrics(self, state, &tokens, full);
+            let end_res = self.rt.EndDraw(None, None);
+            if let Err(err) = end_res {
+                if err.code() == D2DERR_RECREATE_TARGET_HR {
+                    return Err(err);
+                }
+                state.dirty = true;
+                return Err(err);
+            }
+            result?;
+            let _ = ValidateRect(hwnd, None);
+        }
+
+        state.dirty = self.silk_needs_frame.get();
+        Ok(())
+    }
+
     #[cfg(feature = "demo-render")]
     pub fn new_offscreen(
         wic_bitmap: &windows::Win32::Graphics::Imaging::IWICBitmap,
@@ -1269,6 +1377,9 @@ impl GlassRenderer {
         }
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
+        }
+        if state.lyrics_fullscreen {
+            return self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale);
         }
         self.sync_compact_lyric_width(state);
         self.silk_needs_frame.set(false);

@@ -69,6 +69,28 @@ impl AppState {
         }
         self.posture_anim = self.spring_posture.value.clamp(-0.15, 1.15);
 
+        if self.lyrics_fullscreen {
+            let hud_hover = self.hover_t(HitAction::ToggleLyricsLayout) > 0.15
+                || self.hover_t(HitAction::ToggleLyricsFullscreen) > 0.15;
+            if hud_hover {
+                self.lyrics_fs_hud_last_move = now;
+            }
+            let elapsed = now.saturating_duration_since(self.lyrics_fs_hud_last_move).as_secs_f32();
+            let target_hud = if elapsed < 2.2 { 1.0 } else { 0.0 };
+            if elapsed < 2.2 {
+                // Keep animation timer alive while waiting for auto-hide deadline.
+                any_moved = true;
+            }
+            let speed = if target_hud > self.lyrics_fs_hud_alpha { 10.0 } else { 3.2 };
+            let diff = target_hud - self.lyrics_fs_hud_alpha;
+            if diff.abs() > 0.004 {
+                self.lyrics_fs_hud_alpha += diff * (1.0 - (-speed * dt).exp());
+                any_moved = true;
+            } else {
+                self.lyrics_fs_hud_alpha = target_hud;
+            }
+        }
+
         let compact_w = if self.expanded {
             self.compact_origin.0
         } else {

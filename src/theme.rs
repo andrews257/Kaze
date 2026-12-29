@@ -397,7 +397,8 @@ pub mod metrics {
     pub const EXPANDED_EDGE_PAD: f32 = 12.0;
     pub const CORNER_DETENT_PUSH: f32 = 18.0;
     pub const CORNER_DETENT_PULL: f32 = 22.0;
-    pub const CENTER_SNAP_THRESHOLD: f32 = 18.0;
+    pub const CENTER_SNAP_THRESHOLD: f32 = 22.0;
+    pub const CENTER_SNAP_RELEASE: f32 = 30.0;
     pub const CORNER_HOLD_DETENT_SECS: f32 = 0.18;
     pub const PUNCH_HOLE_DIAMETER: f32 = 24.0;
     pub const PUNCH_HOLE_TOP_PAD: f32 = 6.0;

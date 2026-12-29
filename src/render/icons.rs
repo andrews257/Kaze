@@ -1583,6 +1583,90 @@ pub fn draw_lyrics_layout(
     Ok(())
 }
 
+/// Opposing diagonal corner brackets for entering (outward) or exiting (inward) Lyrics fullscreen.
+pub fn draw_lyrics_fullscreen(
+    renderer: &GlassRenderer,
+    cx: f32,
+    cy: f32,
+    is_fullscreen: bool,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    unsafe {
+        let brush = renderer.solid_brush(color)?;
+        let stroke = Some(&renderer.round_stroke);
+        if is_fullscreen {
+            // Inward corner brackets (exit fullscreen)
+            let p = 1.6;
+            let l = 3.2;
+            // Top-right bracket pointing down-left toward center
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx + p, y: cy - p - l },
+                D2D_POINT_2F { x: cx + p, y: cy - p },
+                &brush,
+                1.35,
+                stroke,
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx + p, y: cy - p },
+                D2D_POINT_2F { x: cx + p + l, y: cy - p },
+                &brush,
+                1.35,
+                stroke,
+            );
+            // Bottom-left bracket pointing up-right toward center
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx - p, y: cy + p + l },
+                D2D_POINT_2F { x: cx - p, y: cy + p },
+                &brush,
+                1.35,
+                stroke,
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx - p, y: cy + p },
+                D2D_POINT_2F { x: cx - p - l, y: cy + p },
+                &brush,
+                1.35,
+                stroke,
+            );
+        } else {
+            // Outward corner brackets (enter fullscreen)
+            let d = 4.6;
+            let l = 3.2;
+            // Top-right corner
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx + d - l, y: cy - d },
+                D2D_POINT_2F { x: cx + d, y: cy - d },
+                &brush,
+                1.35,
+                stroke,
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx + d, y: cy - d },
+                D2D_POINT_2F { x: cx + d, y: cy - d + l },
+                &brush,
+                1.35,
+                stroke,
+            );
+            // Bottom-left corner
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx - d, y: cy + d - l },
+                D2D_POINT_2F { x: cx - d, y: cy + d },
+                &brush,
+                1.35,
+                stroke,
+            );
+            renderer.rt.DrawLine(
+                D2D_POINT_2F { x: cx - d, y: cy + d },
+                D2D_POINT_2F { x: cx - d + l, y: cy + d },
+                &brush,
+                1.35,
+                stroke,
+            );
+        }
+    }
+    Ok(())
+}
+
 
 
 pub fn draw_image_icon(renderer: &GlassRenderer, cx: f32, cy: f32, color: D2D1_COLOR_F) -> Result<()> {
@@ -2162,92 +2246,60 @@ pub fn draw_agent_blob(
         // Per-agent top/side accessories
         match source {
             LiveSource::Claude => {
-                // Mini Claude Code octopus hat: darker terracotta/burnt sienna dome with
-                // stubby tentacle-brim curls and a soft peach-cream rim highlight.
-                let cap_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.68,
-                    g: 0.28,
-                    b: 0.16,
-                    a: base_color.a * 0.98,
-                })?;
-                let brim_brush = renderer.solid_brush(D2D1_COLOR_F {
-                    r: 0.56,
-                    g: 0.21,
-                    b: 0.12,
-                    a: base_color.a * 0.98,
-                })?;
-                let rim_brush = renderer.solid_brush(D2D1_COLOR_F {
+                // Iconic Claude warm 4-point starburst pin perched cleanly on the upper-right crown
+                let sway = (phase * 1.4).sin() * radius * 0.03 + tilt * radius * 0.25;
+                let pulse = 1.0 + (phase * 2.1).sin() * 0.06;
+                let sx = bx + rx * 0.62 + sway;
+                let sy = by - ry * 0.66;
+                let outer_r = (radius * 0.42 * pulse).max(2.8);
+                let inner_r = outer_r * 0.28;
+
+                // Soft warm glow behind the starburst so it reads cleanly on dark & glass surfaces
+                let g_in = D2D1_COLOR_F {
                     r: 1.0,
-                    g: 0.84,
-                    b: 0.72,
-                    a: base_color.a * 0.90,
-                })?;
+                    g: 0.72,
+                    b: 0.44,
+                    a: base_color.a * 0.42,
+                };
+                let g_out = D2D1_COLOR_F { a: 0.0, ..g_in };
+                let _ = renderer.draw_radial_glow(sx, sy, outer_r * 1.9, outer_r * 1.9, g_in, g_out);
 
-                let sway = (phase * 1.3).sin() * radius * 0.03 + tilt * radius * 0.35;
-                let hat_cx = bx + sway;
-                let hat_base_y = by - ry * 0.72;
-                let hat_w = rx * 0.62;
-                let hat_h = ry * 0.44;
-
-                // Dome cap
-                let dome = renderer.d2d_factory.CreatePathGeometry()?;
-                let ds = dome.Open()?;
-                ds.BeginFigure(
-                    D2D_POINT_2F { x: hat_cx - hat_w, y: hat_base_y },
-                    D2D1_FIGURE_BEGIN_FILLED,
-                );
-                ds.AddBezier(&D2D1_BEZIER_SEGMENT {
-                    point1: D2D_POINT_2F { x: hat_cx - hat_w * 0.95, y: hat_base_y - hat_h * 1.25 },
-                    point2: D2D_POINT_2F { x: hat_cx + hat_w * 0.95, y: hat_base_y - hat_h * 1.25 },
-                    point3: D2D_POINT_2F { x: hat_cx + hat_w, y: hat_base_y },
-                });
-                ds.EndFigure(D2D1_FIGURE_END_CLOSED);
-                ds.Close()?;
-                renderer.rt.FillGeometry(&dome, &cap_brush, None);
-
-                // Peach-cream highlight arc along top-left edge of the dome
-                let hl_arc = renderer.d2d_factory.CreatePathGeometry()?;
-                let hs = hl_arc.Open()?;
-                hs.BeginFigure(
-                    D2D_POINT_2F { x: hat_cx - hat_w * 0.68, y: hat_base_y - hat_h * 0.28 },
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
-                );
-                hs.AddBezier(&D2D1_BEZIER_SEGMENT {
-                    point1: D2D_POINT_2F { x: hat_cx - hat_w * 0.56, y: hat_base_y - hat_h * 0.88 },
-                    point2: D2D_POINT_2F { x: hat_cx + hat_w * 0.08, y: hat_base_y - hat_h * 0.96 },
-                    point3: D2D_POINT_2F { x: hat_cx + hat_w * 0.28, y: hat_base_y - hat_h * 0.72 },
-                });
-                hs.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
-                hs.Close()?;
-                renderer.rt.DrawGeometry(
-                    &hl_arc,
-                    &rim_brush,
-                    (radius * 0.085).max(0.85),
-                    Some(&renderer.round_stroke),
-                );
-
-                // 3 stubby rounded tentacle-brim curls along the hat rim
-                let nub_r = (radius * 0.14).max(1.25);
-                for (ox, flare) in [(-0.82f32, -0.10f32), (0.0, 0.0), (0.82, 0.10)] {
-                    let nx = hat_cx + ox * hat_w;
-                    let ny = hat_base_y + (phase * 2.2 + ox * 2.0).sin() * radius * 0.02 + flare.abs() * radius * 0.05;
-                    renderer.rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: nx, y: ny },
-                            radiusX: nub_r * 1.15,
-                            radiusY: nub_r * 0.78,
-                        },
-                        &brim_brush,
-                    );
+                let star = renderer.d2d_factory.CreatePathGeometry()?;
+                let ss = star.Open()?;
+                let rot = (phase * 0.8).sin() * 0.10 - 0.18;
+                let pt = |ang: f32, r: f32| D2D_POINT_2F {
+                    x: sx + (ang + rot).cos() * r,
+                    y: sy + (ang + rot).sin() * r,
+                };
+                let step = std::f32::consts::FRAC_PI_4;
+                ss.BeginFigure(pt(0.0, outer_r), D2D1_FIGURE_BEGIN_FILLED);
+                for i in 1..8 {
+                    let r = if i % 2 == 0 { outer_r } else { inner_r };
+                    ss.AddLine(pt(i as f32 * step, r));
                 }
+                ss.EndFigure(D2D1_FIGURE_END_CLOSED);
+                ss.Close()?;
 
-                // Subtle rim band separating the hat from the blob body
-                renderer.rt.DrawLine(
-                    D2D_POINT_2F { x: hat_cx - hat_w * 0.98, y: hat_base_y },
-                    D2D_POINT_2F { x: hat_cx + hat_w * 0.98, y: hat_base_y },
-                    &rim_brush,
-                    (radius * 0.075).max(0.8),
-                    Some(&renderer.round_stroke),
+                let star_brush = renderer.solid_brush(D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.90,
+                    b: 0.74,
+                    a: base_color.a * 0.98,
+                })?;
+                renderer.rt.FillGeometry(&star, &star_brush, None);
+
+                // Tiny companion sparkle dot near top-left of the pin
+                let dot_r = (radius * 0.09).max(0.85);
+                renderer.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: sx - outer_r * 0.95,
+                            y: sy - outer_r * 0.62,
+                        },
+                        radiusX: dot_r,
+                        radiusY: dot_r,
+                    },
+                    &star_brush,
                 );
             }
             LiveSource::Codex => {

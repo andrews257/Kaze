@@ -1564,7 +1564,6 @@ fn draw_release_notice(
     tokens: &ThemeTokens,
     body: RectF,
 ) -> Result<()> {
-    use crate::state::{LiveItemState, LiveSource};
     use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 
     let alpha = crate::render::smooth(0.12, 0.90, state.expand_progress);
@@ -1576,52 +1575,46 @@ fn draw_release_notice(
     let y = body.y + 18.0;
     let w = body.w - 44.0;
 
-    // Header: mini mascot trio + bold v0.4.0 title
-    for (i, (src, item_st)) in [
-        (LiveSource::Antigravity, LiveItemState::Info),
-        (LiveSource::Claude, LiveItemState::Working),
-        (LiveSource::Codex, LiveItemState::Done),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let bx = x + 12.0 + i as f32 * 20.0;
-        let by = y + 18.0;
-        let mut g_in = src.mascot_color(t.accent);
-        g_in.a *= 0.24;
-        let mut g_out = g_in;
-        g_out.a = 0.0;
-        renderer.draw_radial_glow(bx, by, 18.0, 14.0, g_in, g_out)?;
-        icons::draw_agent_blob(
-            renderer,
-            bx,
-            by,
-            8.2,
-            src,
-            item_st,
-            state.live_anim_phase + i as f32 * 0.9,
-            t.accent,
+    // Header: Kaze logo badge + v0.4.0 title
+    let badge = RectF::new(x, y + 1.0, 40.0, 40.0);
+    let logo_cx = badge.x + badge.w * 0.5;
+    let logo_cy = badge.y + badge.h * 0.5;
+    let mut g_in = t.accent;
+    g_in.a *= 0.28;
+    let mut g_out = g_in;
+    g_out.a = 0.0;
+    renderer.draw_radial_glow(logo_cx, logo_cy, 30.0, 26.0, g_in, g_out)?;
+    if t.oled_t < 0.99 {
+        renderer.draw_glass_card(badge, 11.0, t.card_top, t.card_bottom, t.card_rim_top, t.card_rim_bottom)?;
+    }
+    if t.oled_t > 0.01 {
+        renderer.draw_rounded_card(
+            badge,
+            11.0,
+            rgba(255, 255, 255, 0.06 * t.oled_t * alpha),
+            Some(rgba(255, 255, 255, 0.14 * t.oled_t * alpha)),
         )?;
     }
+    icons::draw_kaze_logo_scaled(renderer, logo_cx, logo_cy, 1.45, t.accent, state.is_christmas_window)?;
 
-    let title_x = x + 76.0;
+    let title_x = x + 52.0;
     renderer.draw_text(
         &format!("What’s new in Kaze v{}", crate::state::RELEASE_NOTICE_VERSION),
         &renderer.font_title,
-        RectF::new(title_x, y + 1.0, w - 76.0, 22.0),
+        RectF::new(title_x, y + 1.0, w - 52.0, 22.0),
         t.text_primary,
         TextAlign::LeftCenter,
     )?;
     renderer.draw_text(
-        "Your coding agents now live right inside the notch.",
+        "Live coding agents, smoother controls, and bug fixes.",
         &renderer.font_small,
-        RectF::new(title_x, y + 22.0, w - 76.0, 18.0),
+        RectF::new(title_x, y + 22.0, w - 52.0, 18.0),
         t.text_secondary,
         TextAlign::LeftCenter,
     )?;
 
-    // Single structured feature card with 3 hairline-separated rows
-    let card = RectF::new(x, y + 54.0, w, 198.0);
+    // Single structured feature card with 4 hairline-separated rows
+    let card = RectF::new(x, y + 52.0, w, 206.0);
     if t.oled_t < 0.99 {
         renderer.draw_glass_card(card, 13.0, t.card_top, t.card_bottom, t.card_rim_top, t.card_rim_bottom)?;
     }
@@ -1634,35 +1627,33 @@ fn draw_release_notice(
         )?;
     }
 
-    let rows: [(LiveSource, LiveItemState, &str, &str); 3] = [
+    let rows: [(&str, &str); 4] = [
         (
-            LiveSource::Codex,
-            LiveItemState::Working,
-            "Working Station",
-            "Track active sessions, context, tokens, plan progress and rate limits in one clean dashboard.",
+            "Live coding agents",
+            "Track active sessions, approvals, tokens, and rate limits right inside the notch.",
         ),
         (
-            LiveSource::Claude,
-            LiveItemState::Waiting,
-            "Approvals & Details",
-            "Approvals jump straight to Page 1. Open Details for project, session ID, limits and timeline.",
+            "Toggle live agents anytime",
+            "Prefer a quieter notch? Turn off live coding agents in Settings › Integrations.",
         ),
         (
-            LiveSource::Antigravity,
-            LiveItemState::Done,
-            "Agent Integrations",
-            "Connect supported coding agents in Settings › Integrations with live status and previews.",
+            "Scrollable Controls sliders",
+            "Use your scroll wheel or trackpad right over the sliders in the Controls page.",
+        ),
+        (
+            "Bug fixes & polish",
+            "Fixed several bugs and refined animations for a smoother experience.",
         ),
     ];
 
     let row_h = card.h / rows.len() as f32;
-    for (i, (src, item_st, heading, desc)) in rows.iter().enumerate() {
+    for (i, (heading, desc)) in rows.iter().enumerate() {
         let ry = card.y + i as f32 * row_h;
         if i > 0 {
             unsafe {
                 let brush = renderer.solid_brush(rgba(255, 255, 255, 0.075 * alpha))?;
                 renderer.rt.DrawLine(
-                    D2D_POINT_2F { x: card.x + 48.0, y: ry },
+                    D2D_POINT_2F { x: card.x + 34.0, y: ry },
                     D2D_POINT_2F { x: card.x + card.w - 14.0, y: ry },
                     &brush,
                     1.0,
@@ -1670,31 +1661,33 @@ fn draw_release_notice(
                 );
             }
         }
-        let mx = card.x + 25.0;
-        let my = ry + row_h * 0.5;
-        icons::draw_agent_blob(
-            renderer,
-            mx,
-            my,
-            8.0,
-            *src,
-            *item_st,
-            state.live_anim_phase + i as f32 * 0.7,
-            t.accent,
+        let dot_r = 3.0;
+        let dot_cx = card.x + 19.0;
+        let dot_cy = ry + 18.0;
+        let dot_color = if i == 0 {
+            t.accent
+        } else {
+            lerp_color(t.accent, t.text_primary, 0.35)
+        };
+        renderer.draw_rounded_card(
+            RectF::new(dot_cx - dot_r, dot_cy - dot_r, dot_r * 2.0, dot_r * 2.0),
+            dot_r,
+            dot_color,
+            None,
         )?;
-        let tx = card.x + 48.0;
-        let tw = card.w - 64.0;
+        let tx = card.x + 34.0;
+        let tw = card.w - 48.0;
         renderer.draw_text(
             heading,
             &renderer.font_label,
-            RectF::new(tx, ry + 10.0, tw, 17.0),
+            RectF::new(tx, ry + 8.0, tw, 17.0),
             t.text_primary,
             TextAlign::LeftCenter,
         )?;
         renderer.draw_text_wrapped(
             desc,
             &renderer.font_small,
-            RectF::new(tx, ry + 28.0, tw, 34.0),
+            RectF::new(tx, ry + 26.0, tw, 22.0),
             t.text_secondary,
         )?;
     }
@@ -1703,7 +1696,7 @@ fn draw_release_notice(
     renderer.draw_text(
         "Even the smallest bug report or idea helps — share it anytime in Settings › Feedback.",
         &renderer.font_micro,
-        RectF::new(x + 2.0, card.y + card.h + 10.0, w - 4.0, 16.0),
+        RectF::new(x + 2.0, card.y + card.h + 8.0, w - 4.0, 16.0),
         t.text_muted,
         TextAlign::LeftCenter,
     )?;
@@ -2676,6 +2669,46 @@ pub fn draw_drag_fluid_shell(
                 body.h + spread + 24.0,
             );
             renderer.with_clip(clip_rect, draw_glow)?;
+        }
+    }
+
+    // Subtle vertical centerline cue when magnetically locked to exact monitor center
+    let center_a = state.notch_drag.center_guide_alpha.value.clamp(0.0, 1.0);
+    if center_a > 0.01 {
+        let cx = body.x + body.w * 0.5;
+        let tick_top = shell_top + body.h + 4.0;
+        let tick_bot = tick_top + 22.0;
+        let mut head = lerp_color(tokens.accent, rgba(255, 255, 255, 1.0), 0.35);
+        head.a = center_a * if oled > 0.5 { 0.85 } else { 0.92 };
+        let tail = D2D1_COLOR_F { a: 0.0, ..head };
+        if let Ok(tick_brush) = renderer.vertical_gradient_brush(tick_top, tick_bot, head, tail) {
+            unsafe {
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: tick_top },
+                    D2D_POINT_2F { x: cx, y: tick_bot },
+                    &tick_brush,
+                    1.5,
+                    Some(&renderer.round_stroke),
+                );
+            }
+        }
+        // Small center tick above the pill in Floating Pill posture
+        if floating && shell_top > top_offset + 2.0 {
+            let cap_bot = shell_top - 2.0;
+            let cap_top = (cap_bot - 6.0).max(top_offset);
+            let mut cap_col = head;
+            cap_col.a *= 0.72;
+            if let Ok(cap_brush) = renderer.solid_brush(cap_col) {
+                unsafe {
+                    renderer.rt.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cap_top },
+                        D2D_POINT_2F { x: cx, y: cap_bot },
+                        &cap_brush,
+                        1.5,
+                        Some(&renderer.round_stroke),
+                    );
+                }
+            }
         }
     }
 

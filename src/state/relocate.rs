@@ -59,6 +59,10 @@ pub struct NotchDragState {
     pub tether_alpha: Spring,
     /// Subtle fading top-edge guide rail opacity (`0..1`).
     pub guide_alpha: Spring,
+    /// True while dragging and magnetically locked to exact monitor center (`offset = 0.5`).
+    pub center_locked: bool,
+    /// Subtle vertical centerline tick opacity (`0..1`) shown while locked to center.
+    pub center_guide_alpha: Spring,
 
     /// Active preview anchor while crossing the magnetic corner detent during drag.
     pub preview_anchor: NotchAnchor,
@@ -97,6 +101,8 @@ impl NotchDragState {
             tether_anchor_dx: Spring::new(0.0),
             tether_alpha: Spring::new(0.0),
             guide_alpha: Spring::new(0.0),
+            center_locked: false,
+            center_guide_alpha: Spring::new(0.0),
             preview_anchor: NotchAnchor::Edge,
             preview_offset: 0.5,
             detent_elapsed: 0.0,
@@ -127,6 +133,7 @@ impl NotchDragState {
             || self.swing_angle.is_moving(0.0, 0.002)
             || self.tether_alpha.is_moving(0.0, 0.005)
             || self.guide_alpha.is_moving(0.0, 0.005)
+            || self.center_guide_alpha.is_moving(0.0, 0.005)
     }
 
     pub fn begin_charge(&mut self, down_dip: (f32, f32), down_screen_x: f32, now: Instant) {
@@ -146,6 +153,7 @@ impl NotchDragState {
         self.charge = 0.0;
         self.detent_elapsed = 0.0;
         self.detent_dir = 0;
+        self.center_locked = false;
         self.dragged_since_unlock = false;
     }
 
@@ -183,6 +191,7 @@ impl NotchDragState {
 
         // Magnetic corner detent logic
         if raw_cx < min_cx {
+            self.center_locked = false;
             let push = min_cx - raw_cx;
             self.detent_dir = -1;
             self.detent_elapsed += dt_hint.max(0.0);
@@ -198,6 +207,7 @@ impl NotchDragState {
             let squash_t = (push / metrics::CORNER_DETENT_PUSH).clamp(0.0, 1.0);
             self.squash.velocity += (squash_t - self.squash.value) * 14.0;
         } else if raw_cx > max_cx {
+            self.center_locked = false;
             let push = raw_cx - max_cx;
             self.detent_dir = 1;
             self.detent_elapsed += dt_hint.max(0.0);
@@ -223,9 +233,21 @@ impl NotchDragState {
                 self.detent_elapsed = 0.0;
                 self.detent_dir = 0;
                 let center_cx = mon_w_dips * 0.5;
-                if (raw_cx - center_cx).abs() <= metrics::CENTER_SNAP_THRESHOLD {
+                let snap_thresh = if self.center_locked {
+                    metrics::CENTER_SNAP_RELEASE
+                } else {
+                    metrics::CENTER_SNAP_THRESHOLD
+                };
+                if (raw_cx - center_cx).abs() <= snap_thresh {
+                    if !self.center_locked {
+                        self.center_locked = true;
+                        self.unlock_flash = self.unlock_flash.max(0.72);
+                        self.sag.velocity += 24.0;
+                        self.lift.velocity += 3.2;
+                    }
                     self.preview_offset = 0.5;
                 } else {
+                    self.center_locked = false;
                     let span = (max_cx - min_cx).max(1.0);
                     self.preview_offset = ((raw_cx - min_cx) / span).clamp(0.0, 1.0);
                 }
@@ -401,6 +423,8 @@ impl NotchDragState {
         moving |= self.tether_anchor_dx.step(anchor_dx_target, dt, 180.0, 16.0, 0.1);
         moving |= self.tether_alpha.step(tether_target, dt, 260.0, 28.0, 0.005);
         moving |= self.guide_alpha.step(guide_target, dt, 220.0, 26.0, 0.005);
+        let center_target = if dragging && self.center_locked { 1.0 } else { 0.0 };
+        moving |= self.center_guide_alpha.step(center_target, dt, 280.0, 26.0, 0.005);
 
         (unlocked_now, moving || self.is_visual_active())
     }
@@ -665,6 +689,18 @@ mod tests {
         drag.update_drag_pointer(mon_w * 0.5 + metrics::CENTER_SNAP_THRESHOLD - 2.0, mon_w, cw, 0.016);
         assert_eq!(drag.preview_anchor, NotchAnchor::Edge);
         assert_eq!(drag.preview_offset, 0.5);
+        assert!(drag.center_locked);
+        assert!(drag.unlock_flash >= 0.7);
+
+        // Moving slightly outside snap-in threshold (< release threshold) stays locked to center
+        drag.update_drag_pointer(mon_w * 0.5 + metrics::CENTER_SNAP_THRESHOLD + 4.0, mon_w, cw, 0.016);
+        assert_eq!(drag.preview_offset, 0.5);
+        assert!(drag.center_locked);
+
+        // Pulling firmly past release threshold cleanly unlocks from center
+        drag.update_drag_pointer(mon_w * 0.5 + metrics::CENTER_SNAP_RELEASE + 4.0, mon_w, cw, 0.016);
+        assert!(!drag.center_locked);
+        assert!(drag.preview_offset > 0.5);
     }
 
     #[test]

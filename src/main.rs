@@ -1216,6 +1216,15 @@ unsafe fn msg_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 rt.mouse_tracking = true;
             }
         }
+        if rt.state.lyrics_fullscreen {
+            let now = Instant::now();
+            let was_hidden = rt.state.lyrics_fs_hud_alpha < 0.99;
+            rt.state.lyrics_fs_hud_last_move = now;
+            if was_hidden {
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        }
         let dip_x = rt.renderer.content_x(x);
         let dip_y = y / rt.dpi_scale;
 
@@ -1606,6 +1615,15 @@ unsafe fn msg_lbutton_down(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         let Some(rt) = borrow.as_mut() else {
             return;
         };
+        if rt.state.lyrics_fullscreen {
+            let now = Instant::now();
+            let was_hidden = rt.state.lyrics_fs_hud_alpha < 0.99;
+            rt.state.lyrics_fs_hud_last_move = now;
+            if was_hidden {
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        }
         let dip_x = rt.renderer.content_x(x);
         let dip_y = y / rt.dpi_scale;
         let _ = rt.state.update_hover(Some((dip_x, dip_y)));
@@ -1984,6 +2002,13 @@ unsafe fn msg_keydown(wparam: WPARAM) -> LRESULT {
         } else if vk == VK_ESCAPE.0 && rt.state.pending_power.is_some() {
             rt.state.pending_power = None;
             rt.state.dirty = true;
+        } else if vk == VK_ESCAPE.0 && rt.state.lyrics_fullscreen {
+            rt.state.lyrics_fullscreen = false;
+            rt.state.lyrics_fs_hud_alpha = 1.0;
+            rt.state.active_tab = TabId::Lyrics;
+            rt.state.expanded = true;
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
         } else if vk == VK_ESCAPE.0 && rt.state.expanded {
             collapse_panel(rt);
         }
@@ -2437,6 +2462,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     // 2. Top-edge hover peek logic when hidden
     let needs_peek_check = !rt.state.expanded
+        && !rt.state.lyrics_fullscreen
         && !rt.state.is_lyrics_sticky()
         && !rt.state.is_battery_banner_active()
         && !rt.state.is_focus_banner_active()
@@ -2496,6 +2522,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     // 3. Click-outside-to-collapse when expanded
     let lbutton_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
     if rt.state.expanded
+        && !rt.state.lyrics_fullscreen
         && rt.state.active_drag.is_none()
         && !rt.shelf_dragging_out.load(Ordering::Relaxed)
         && lbutton_down
@@ -4268,6 +4295,18 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
                 LyricsLayout::Split => LyricsLayout::Stacked,
             };
             rt.state.config.save();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+        }
+        HitAction::ToggleLyricsFullscreen => {
+            let enter = !rt.state.lyrics_fullscreen;
+            rt.state.lyrics_fullscreen = enter;
+            rt.state.lyrics_fs_hud_last_move = Instant::now();
+            rt.state.lyrics_fs_hud_alpha = 1.0;
+            if !enter {
+                rt.state.active_tab = TabId::Lyrics;
+                rt.state.expanded = true;
+            }
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
