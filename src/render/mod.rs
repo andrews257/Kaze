@@ -63,23 +63,21 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, ValidateRect,
     HGDIOBJ, RGN_AND,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
     SWP_NOSIZE, SWP_NOZORDER,
 };
-use windows::core::{s, w, Interface, Result};
+use windows::core::{w, Interface, Result};
 
 struct LyricLayout {
     text: String,
@@ -123,13 +121,11 @@ pub struct GlassRenderer {
     pub font_mono: IDWriteTextFormat,
 
     backdrop: Option<GlassBackdrop>,
-    set_wca: Option<SetWindowCompositionAttributeFn>,
     cached_solid: ID2D1SolidColorBrush,
     love_rose_brush: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
     noise_brush: Option<ID2D1BitmapBrush>,
     frost_noise_brush: Option<ID2D1BitmapBrush>,
-    last_composition_policy: (u32, u32),
     last_rgn_state: Option<(i32, i32, i32, i32, i32)>,
     content_left_px: f32,
     last_bounds: (i32, i32, i32, i32),
@@ -439,7 +435,7 @@ impl GlassRenderer {
                 (&dark as *const i32).cast(),
                 4,
             );
-            let corner = DWMWCP_ROUND.0;
+            let corner = DWMWCP_DONOTROUND.0;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -461,11 +457,6 @@ impl GlassRenderer {
                 4,
             );
 
-            let set_wca = GetModuleHandleW(w!("user32.dll"))
-                .ok()
-                .and_then(|h| GetProcAddress(h, s!("SetWindowCompositionAttribute")))
-                .map(|proc| std::mem::transmute::<_, SetWindowCompositionAttributeFn>(proc));
-
             let hwnd_rt = rt.cast::<ID2D1HwndRenderTarget>().ok();
             Ok(Self {
                 d2d_factory,
@@ -482,13 +473,11 @@ impl GlassRenderer {
                 font_micro,
                 font_mono,
                 backdrop: Some(backdrop),
-                set_wca,
                 cached_solid,
                 love_rose_brush,
                 round_stroke,
                 noise_brush,
                 frost_noise_brush,
-                last_composition_policy: (u32::MAX, 0),
                 last_rgn_state: None,
                 content_left_px: 0.0,
                 last_bounds: (0, 0, 0, 0),
@@ -565,8 +554,13 @@ impl GlassRenderer {
     /// Forces window bounds, region, DWM acrylic policy, topmost z-order, and
     /// backdrop sync to be re-applied on the next frame (e.g. after sleep/resume,
     /// monitor/DPI change, or device-loss recovery).
+    pub(super) fn is_composited_glass(&self) -> bool {
+        self.backdrop
+            .as_ref()
+            .is_some_and(GlassBackdrop::is_composited)
+    }
+
     pub fn invalidate_surface(&mut self) {
-        self.last_composition_policy = (u32::MAX, 0);
         self.last_rgn_state = None;
         self.last_bounds = (0, 0, 0, 0);
         self.topmost_applied = false;
@@ -615,86 +609,14 @@ impl GlassRenderer {
     }
 
     fn sync_frosted_glass(&mut self, glass_frost: f32, appearance_mode: AppearanceMode) {
-        let Some(backdrop) = self.backdrop.as_ref() else {
+        let Some(backdrop) = self.backdrop.as_mut() else {
             return;
         };
-        let hwnd = backdrop.hwnd;
-        let (accent_state, gradient_color) = match appearance_mode {
-            AppearanceMode::OledBlack => (ACCENT_DISABLED, 0),
-            AppearanceMode::LiquidGlass => {
-                let frost = glass_frost.clamp(0.0, 1.0);
-                // ABGR format: deep obsidian dark base (10, 12, 16) and alpha ~38%..86% for rich iOS/macOS smoked glass.
-                let alpha = (96.0 + frost * 124.0).round() as u32;
-                (
-                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                    (alpha << 24) | (16 << 16) | (12 << 8) | 10,
-                )
-            }
-        };
-
-        let next_policy = (accent_state, gradient_color);
-        if next_policy == self.last_composition_policy {
-            return;
+        if appearance_mode == AppearanceMode::OledBlack {
+            backdrop.hide();
+        } else {
+            backdrop.set_frost(glass_frost);
         }
-        let prev_is_oled = self.last_composition_policy.0 == ACCENT_DISABLED;
-        let next_is_oled = appearance_mode == AppearanceMode::OledBlack;
-        if self.last_composition_policy.0 == u32::MAX || prev_is_oled != next_is_oled {
-            unsafe {
-                let (nc_policy, corner, margins) = if next_is_oled {
-                    (
-                        DWMNCRP_DISABLED.0,
-                        DWMWCP_DONOTROUND.0,
-                        MARGINS {
-                            cxLeftWidth: 0,
-                            cxRightWidth: 0,
-                            cyTopHeight: 0,
-                            cyBottomHeight: 0,
-                        },
-                    )
-                } else {
-                    (
-                        DWMNCRP_USEWINDOWSTYLE.0,
-                        DWMWCP_ROUND.0,
-                        MARGINS {
-                            cxLeftWidth: -1,
-                            cxRightWidth: -1,
-                            cyTopHeight: -1,
-                            cyBottomHeight: -1,
-                        },
-                    )
-                };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_NCRENDERING_POLICY,
-                    (&nc_policy as *const i32).cast(),
-                    4,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&corner as *const i32).cast(),
-                    4,
-                );
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            }
-        }
-        if let Some(set_wca) = self.set_wca {
-            let mut policy = AccentPolicy {
-                accent_state,
-                accent_flags: 0,
-                gradient_color,
-                animation_id: 0,
-            };
-            let mut data = WindowCompositionAttribData {
-                attrib: WCA_ACCENT_POLICY,
-                pv_data: (&mut policy as *mut AccentPolicy).cast(),
-                cb_data: std::mem::size_of::<AccentPolicy>(),
-            };
-            unsafe {
-                let _ = set_wca(hwnd, &mut data);
-            }
-        }
-        self.last_composition_policy = next_policy;
     }
 
     // Keep the HWND and its backing store stationary throughout the animation.
@@ -977,13 +899,12 @@ impl GlassRenderer {
             monitor.rect.top < monitor_rect.top && monitor.rect.bottom > dst_y
                 && monitor.rect.left < x + width && monitor.rect.right > x
         });
-        // Native acrylic has its own rounded corners. Only hide it when the shape is
-        // actively deforming (fluid drag / corner bloom / punch-hole). When a monitor
-        // sits directly above, keep live glass and clamp the backdrop top edge below it.
-        let use_native_glass = effective_mode == AppearanceMode::LiquidGlass
-            && !drag_fx && !corner_bloom && !is_punch_hole
+        // Windows.UI.Composition clips live GPU blur to the exact ShellOutline Bézier silhouette
+        // across resting notch, hold morph, fluid drag, corner bloom, and S10 punch-hole.
+        let use_composited_glass = effective_mode == AppearanceMode::LiquidGlass
+            && self.is_composited_glass()
             && dst_y + height > monitor_rect.top;
-        if !use_native_glass {
+        if !use_composited_glass {
             self.hide_backdrop();
         }
         // Clip before changing window bounds or drawing a smaller shell.
@@ -1103,19 +1024,13 @@ impl GlassRenderer {
             }
             result?;
             region_result?;
-            if use_native_glass {
+            if use_composited_glass {
+                let (outline, _) = shell::ShellOutline::for_state(state, body_rect, top_offset, drag_fx);
+                let origin_x = dst_x as f32 + self.content_left_px;
+                let origin_y = dst_y as f32;
+                let pts = outline.points(dpi_scale, origin_x, origin_y);
                 if let Some(backdrop) = self.backdrop.as_mut() {
-                    // Include the same top bleed as Direct2D, so the backdrop's
-                    // upper rounded corners are above the visible screen edge.
-                    // Clamp below the monitor boundary when another display sits above.
-                    let bd_bounds = if crosses_monitor {
-                        let bd_top = dst_y.max(monitor_rect.top);
-                        let bd_h = (dst_y + height) - bd_top;
-                        (x, bd_top, width, bd_h)
-                    } else {
-                        (x, dst_y, width, height)
-                    };
-                    backdrop.sync(hwnd, bd_bounds)?;
+                    backdrop.sync(hwnd, outline, pts, monitor_rect, dpi_scale, origin_x, origin_y)?;
                 }
             }
             let _ = ValidateRect(hwnd, None);
@@ -1212,13 +1127,11 @@ impl GlassRenderer {
                 font_micro,
                 font_mono,
                 backdrop: None,
-                set_wca: None,
                 cached_solid,
                 love_rose_brush,
                 round_stroke,
                 noise_brush,
                 frost_noise_brush,
-                last_composition_policy: (u32::MAX, 0),
                 last_rgn_state: None,
                 content_left_px: 0.0,
                 last_bounds: (0, 0, 0, 0),

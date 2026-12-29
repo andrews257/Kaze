@@ -2480,8 +2480,11 @@ fn draw_corner_punch_hole(
     let oled = tokens.oled_t.clamp(0.0, 1.0);
     let glass = 1.0 - oled;
 
+    // For the S10 punch-hole, when Windows.UI.Composition is active its GPU blur
+    // already fills the exact circular silhouette, so skip drawing an opaque disk over it.
+    let draw_bg = draw_background && !renderer.is_composited_glass();
     unsafe {
-        if draw_background {
+        if draw_bg {
             // Pure anti-aliased Direct2D circular shell (no jagged 1-bit GDI region mask).
             let bg_col = lerp_color(rgba(0, 0, 0, 1.0), rgba(16, 19, 27, 0.90), glass);
             let bg_brush = renderer.solid_brush(bg_col)?;
@@ -2590,9 +2593,9 @@ fn draw_corner_punch_hole(
 }
 
 /// Match the resting smoked glass translucency while the vector silhouette is deforming.
-/// Kept light because `tokens.shell_sheen_top/bottom` is drawn immediately over it.
+/// Kept balanced because `tokens.shell_sheen_top/bottom` is drawn immediately over it.
 pub(super) fn fluid_glass_tint(state: &AppState, tokens: &ThemeTokens) -> D2D1_COLOR_F {
-    let alpha = 0.14 + state.frost_anim.clamp(0.0, 1.0) * 0.22;
+    let alpha = 0.28 + state.frost_anim.clamp(0.0, 1.0) * 0.28;
     rgba(10, 12, 16, alpha * (1.0 - tokens.oled_t.clamp(0.0, 1.0)))
 }
 
@@ -2798,16 +2801,19 @@ fn draw_mercury_surf_shell(
         fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         fill_sink.Close()?;
 
-        // Exact same smoked Liquid Glass sheen, highlight band & micro-grain as the resting shell
-        // so live DWM Acrylic blur shows through seamlessly from rest → hold → drag → settle.
+        // Exact same smoked Liquid Glass sheen, highlight band & micro-grain as the resting shell.
+        // When Windows.UI.Composition is active, the real GPU-composited blur + tint already sits
+        // clipped to this exact silhouette underneath, so skip double-stacking `fluid_glass_tint`.
         let fill_brush = renderer.vertical_gradient_brush(
             y0,
             y_bot,
             tokens.shell_sheen_top,
             tokens.shell_sheen_bottom,
         )?;
-        let tint = renderer.solid_brush(fluid_glass_tint(state, tokens))?;
-        renderer.rt.FillGeometry(&fill_geom, &tint, None);
+        if !renderer.is_composited_glass() {
+            let tint = renderer.solid_brush(fluid_glass_tint(state, tokens))?;
+            renderer.rt.FillGeometry(&fill_geom, &tint, None);
+        }
         renderer.rt.FillGeometry(&fill_geom, &fill_brush, None);
 
         // Clip highlight band, grain texture, and all internal content to the exact liquid silhouette.
@@ -3016,7 +3022,14 @@ fn draw_tethered_gel_shell(
     // Exact same smoked Liquid Glass sheen, highlight band & micro-grain as the resting shell
     // so live DWM Acrylic blur shows through seamlessly from rest → hold → drag → settle.
     let no_rim = rgba(0, 0, 0, 0.0);
-    let res = renderer.draw_rounded_card(pill_rect, radius, fluid_glass_tint(state, tokens), None)
+    let draw_fallback_tint = || {
+        if renderer.is_composited_glass() {
+            Ok(())
+        } else {
+            renderer.draw_rounded_card(pill_rect, radius, fluid_glass_tint(state, tokens), None)
+        }
+    };
+    let res = draw_fallback_tint()
         .and_then(|_| renderer.draw_glass_card(
             pill_rect, radius, tokens.shell_sheen_top, tokens.shell_sheen_bottom,
             no_rim, no_rim,
@@ -3094,6 +3107,282 @@ fn draw_tethered_gel_shell(
         });
     renderer.restore_transform(prev_mtx);
     res
+}
+
+/// Closed cubic-Bézier silhouette shared by Direct2D rendering and the GPU
+/// `Windows.UI.Composition` host-backdrop clip so blur and sheen never diverge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ShellOutline {
+    start: [f32; 2],
+    segments: [([f32; 2], [f32; 2], [f32; 2]); 8],
+    count: usize,
+}
+
+impl ShellOutline {
+    /// Rounded rectangle encoded as 8 cubic segments (exact 4-corner kappa arcs + 4 edges).
+    pub(super) fn rounded(rect: RectF, radius: f32) -> Self {
+        let r = radius.clamp(0.0, (rect.w * 0.5).min(rect.h * 0.5));
+        let k = r * 0.552_284_8;
+        let l = rect.x;
+        let t = rect.y;
+        let ri = rect.x + rect.w;
+        let b = rect.y + rect.h;
+        let line = |a: [f32; 2], c: [f32; 2]| (a, c, c);
+        Self {
+            start: [l + r, t],
+            segments: [
+                line([l + r, t], [ri - r, t]),
+                ([ri - r + k, t], [ri, t + r - k], [ri, t + r]),
+                line([ri, t + r], [ri, b - r]),
+                ([ri, b - r + k], [ri - r + k, b], [ri - r, b]),
+                line([ri - r, b], [l + r, b]),
+                ([l + r - k, b], [l, b - r + k], [l, b - r]),
+                line([l, b - r], [l, t + r]),
+                ([l, t + r - k], [l + r - k, t], [l + r, t]),
+            ],
+            count: 8,
+        }
+    }
+
+    /// Top Notch / Mercury Surf silhouette clinging to `y0` with curved meniscus shoulders,
+    /// asymmetric trailing wake, bottom shear, sag, and corner squash.
+    pub(super) fn mercury_surf(
+        body: RectF,
+        top_offset: f32,
+        charge: f32,
+        flash: f32,
+        drag_t: f32,
+        wake: f32,
+        shear: f32,
+        sag: f32,
+        squash: f32,
+    ) -> (Self, RectF) {
+        let raw_morph = charge.max(drag_t).clamp(0.0, 1.0);
+        let morph = raw_morph * raw_morph * (3.0 - 2.0 * raw_morph);
+        let y0 = top_offset;
+        let h = (body.h + sag + flash * 1.5).max(16.0);
+        let base_flare = 14.0 * drag_t + 10.0 * morph;
+        let left_tail = base_flare + wake.max(0.0) * 68.0 + squash * 6.0;
+        let right_tail = base_flare + (-wake).max(0.0) * 68.0 + squash * 6.0;
+        let left_bow_tight = (-wake).max(0.0) * 4.0;
+        let right_bow_tight = wake.max(0.0) * 4.0;
+
+        let x_l = body.x + squash * 4.0;
+        let x_r = body.x + body.w - squash * 4.0;
+        let bx_l = x_l - shear + left_bow_tight;
+        let bx_r = x_r - shear - right_bow_tight;
+        let resting_br = 8.0_f32.min(h * 0.5);
+        let fluid_br = (h * 0.44).clamp(resting_br, 16.0);
+        let br = resting_br + (fluid_br - resting_br) * morph;
+        let y_bot = y0 + h;
+        let mid_x = (bx_l + bx_r) * 0.5;
+        let belly_y = y_bot + wake.abs() * 2.2;
+
+        let outline = Self {
+            start: [x_l - left_tail, y0],
+            segments: [
+                (
+                    [x_l - left_tail * 0.36, y0 + 0.5],
+                    [bx_l - 2.0 * morph, y0 + h * (0.5 - 0.34 * morph)],
+                    [bx_l, y_bot - br],
+                ),
+                ([bx_l, y_bot - br * 0.42], [bx_l + br * 0.42, y_bot], [bx_l + br, y_bot]),
+                (
+                    [mid_x - (bx_r - bx_l) * 0.18, belly_y],
+                    [mid_x + (bx_r - bx_l) * 0.18, belly_y],
+                    [bx_r - br, y_bot],
+                ),
+                ([bx_r - br * 0.42, y_bot], [bx_r, y_bot - br * 0.42], [bx_r, y_bot - br]),
+                (
+                    [bx_r + 2.0 * morph, y0 + h * (0.5 - 0.34 * morph)],
+                    [x_r + right_tail * 0.36, y0 + 0.5],
+                    [x_r + right_tail, y0],
+                ),
+                ([x_r + right_tail, y0], [x_l - left_tail, y0], [x_l - left_tail, y0]),
+                ([x_l - left_tail, y0], [x_l - left_tail, y0], [x_l - left_tail, y0]),
+                ([x_l - left_tail, y0], [x_l - left_tail, y0], [x_l - left_tail, y0]),
+            ],
+            count: 5,
+        };
+        let content_body = RectF::new(
+            (bx_l + bx_r) * 0.5 - body.w * 0.5,
+            y0 + sag * 0.52,
+            body.w,
+            body.h,
+        );
+        (outline, content_body)
+    }
+
+    /// Rotates every control point around `(cx, cy)` by `angle` radians.
+    pub(super) fn rotate(mut self, cx: f32, cy: f32, angle: f32) -> Self {
+        if angle.abs() < 0.0001 {
+            return self;
+        }
+        let (s, c) = angle.sin_cos();
+        let rot = |p: [f32; 2]| {
+            let dx = p[0] - cx;
+            let dy = p[1] - cy;
+            [cx + dx * c - dy * s, cy + dx * s + dy * c]
+        };
+        self.start = rot(self.start);
+        for seg in &mut self.segments[..self.count] {
+            seg.0 = rot(seg.0);
+            seg.1 = rot(seg.1);
+            seg.2 = rot(seg.2);
+        }
+        self
+    }
+
+    /// Computes the exact unified silhouette and content body rect for any state.
+    pub(super) fn for_state(
+        state: &AppState,
+        body: RectF,
+        top_offset: f32,
+        drag_fx: bool,
+    ) -> (Self, RectF) {
+        let d = &state.notch_drag;
+        let floating = state.effective_posture() == crate::config::Posture::FloatingPill
+            || state.posture_anim > 0.55;
+        let charge = d.charge.clamp(0.0, 1.0);
+        let flash = d.unlock_flash.clamp(0.0, 1.0);
+
+        if drag_fx && !floating {
+            let drag_t = if d.is_dragging() {
+                1.0
+            } else {
+                (d.sag.value / 5.0).clamp(0.0, 1.0)
+            };
+            let squash = d.squash.value.clamp(0.0, 1.0);
+            let sag = (d.sag.value + charge * 1.8 - squash * 1.5).max(0.0);
+            let wake = d.wake.value.clamp(-1.0, 1.0);
+            let shear = d.shear.value.clamp(-14.0, 14.0);
+            return Self::mercury_surf(body, top_offset, charge, flash, drag_t, wake, shear, sag, squash);
+        }
+
+        if drag_fx && floating {
+            let lift = d.lift.value.clamp(0.0, 1.2);
+            let stretch = d.stretch.value.clamp(-1.0, 1.0);
+            let angle = d.swing_angle.value.clamp(-0.14, 0.14);
+            let raw_morph = charge.max(if d.is_dragging() { 1.0 } else { lift }).clamp(0.0, 1.0);
+            let morph = raw_morph * raw_morph * (3.0 - 2.0 * raw_morph);
+            let cx = body.x + body.w * 0.5;
+            let cy = body.y + body.h * 0.5 + lift * 2.5;
+            let scale_x = 1.0 + 0.038 * lift + 0.055 * stretch.abs() + 0.04 * flash;
+            let scale_y = 1.0 + 0.038 * lift - 0.035 * stretch.abs() + 0.04 * flash;
+            let draw_w = body.w * scale_x;
+            let draw_h = body.h * scale_y;
+            let pill_rect = RectF::new(cx - draw_w * 0.5, cy - draw_h * 0.5, draw_w, draw_h);
+            let resting_r = 8.0_f32.min(draw_h * 0.5);
+            let radius = resting_r + (draw_h * 0.5 - resting_r).max(0.0) * morph;
+            let content_body = RectF::new(cx - body.w * 0.5, cy - body.h * 0.5, body.w, body.h);
+            return (Self::rounded(pill_rect, radius).rotate(cx, cy, angle), content_body);
+        }
+
+        // Resting / expanding / corner bloom / punch-hole
+        let corner_r = if state.is_corner_mode() && body.w < 80.0 && state.expand_progress <= 0.001 {
+            let mix = crate::render::smooth(25.0, 80.0, body.w);
+            (body.h * 0.5 + (8.0 - body.h * 0.5) * mix).min(body.w * 0.5).min(body.h * 0.5)
+        } else {
+            8.0_f32.min(body.w * 0.5).min(body.h * 0.5)
+        };
+        let full_rect = if state.posture_anim < 0.99 {
+            // Top Notch extends up to canvas y = 0 (hidden bleed above monitor edge).
+            RectF::new(body.x, 0.0, body.w, body.y + body.h)
+        } else {
+            body
+        };
+        (Self::rounded(full_rect, corner_r), body)
+    }
+
+    /// Builds a Direct2D `ID2D1PathGeometry` transformed by `(scale, dx, dy)`.
+    pub(super) fn geometry_at(
+        &self,
+        factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+        };
+        let pt = |p: [f32; 2]| D2D_POINT_2F {
+            x: p[0] * scale + dx,
+            y: p[1] * scale + dy,
+        };
+        unsafe {
+            let geom = factory.CreatePathGeometry()?;
+            let sink = geom.Open()?;
+            sink.BeginFigure(pt(self.start), D2D1_FIGURE_BEGIN_FILLED);
+            for &(p1, p2, p3) in &self.segments[..self.count] {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt(p1),
+                    point2: pt(p2),
+                    point3: pt(p3),
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(geom)
+        }
+    }
+
+    /// Samples 64 points along the outline in screen pixels for tight compositor bounds.
+    pub(super) fn points(
+        &self,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+    ) -> [windows::Win32::Foundation::POINT; 64] {
+        let mut out = [windows::Win32::Foundation::POINT::default(); 64];
+        let mut idx = 0usize;
+        let per = (64 / self.count.max(1)).max(1);
+        let mut p0 = self.start;
+        for &(p1, p2, p3) in &self.segments[..self.count] {
+            for s in 0..per {
+                if idx >= 64 {
+                    break;
+                }
+                let t = s as f32 / per as f32;
+                let u = 1.0 - t;
+                let x = u * u * u * p0[0]
+                    + 3.0 * u * u * t * p1[0]
+                    + 3.0 * u * t * t * p2[0]
+                    + t * t * t * p3[0];
+                let y = u * u * u * p0[1]
+                    + 3.0 * u * u * t * p1[1]
+                    + 3.0 * u * t * t * p2[1]
+                    + t * t * t * p3[1];
+                out[idx] = windows::Win32::Foundation::POINT {
+                    x: (x * scale + dx).round() as i32,
+                    y: (y * scale + dy).round() as i32,
+                };
+                idx += 1;
+            }
+            p0 = p3;
+        }
+        while idx < 64 {
+            out[idx] = out[idx.saturating_sub(1)];
+            idx += 1;
+        }
+        out
+    }
+
+    /// Axis-aligned bounding box in DIPs.
+    pub(super) fn bounds(&self) -> RectF {
+        let mut min_x = self.start[0];
+        let mut max_x = self.start[0];
+        let mut min_y = self.start[1];
+        let mut max_y = self.start[1];
+        for &(p1, p2, p3) in &self.segments[..self.count] {
+            for p in [p1, p2, p3] {
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_y = min_y.min(p[1]);
+                max_y = max_y.max(p[1]);
+            }
+        }
+        RectF::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+    }
 }
 
 #[cfg(test)]
