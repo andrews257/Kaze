@@ -57,230 +57,8 @@ fn draw_stacked_lyrics_tab(
     renderer.pop_clip();
     result?;
 
-    draw_bottom_bar(renderer, state, tokens, bar, false)?;
+    draw_bottom_bar(renderer, state, tokens, bar)?;
     Ok(())
-}
-
-/// Renders true edge-to-edge fullscreen Lyrics onto its dedicated borderless HWND.
-/// Window fade-in/out is driven natively by DWM via `SetLayeredWindowAttributes`, so
-/// internal drawing stays at full opacity with zero per-frame full-screen layers.
-pub fn draw_fullscreen_lyrics(
-    renderer: &GlassRenderer,
-    state: &mut AppState,
-    tokens: &ThemeTokens,
-    full: RectF,
-) -> Result<()> {
-    let oled = tokens.oled_t >= 0.5;
-    let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
-    let base = if oled {
-        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    } else {
-        D2D1_COLOR_F { r: 0.035, g: 0.04, b: 0.055, a: 1.0 }
-    };
-
-    let s = (full.w / 920.0).min(full.h / 540.0).clamp(1.0, 2.4);
-    let vw = full.w / s;
-    let vh = full.h / s;
-
-    let hit_start = state.hit_regions.len();
-    state.media_seek_rect = None;
-
-    let current_layout = state.config.lyrics_layout;
-    let t = state.spring_tab.value.clamp(0.0, 1.0);
-    let tab_ease = t * t * (3.0 - 2.0 * t);
-    let prev_layout = match state.previous_view {
-        Some(crate::state::PanelView::Lyrics(old)) if old != current_layout && t < 0.999 => Some(old),
-        _ => None,
-    };
-    let dir = state.tab_dir;
-
-    // 1. Solid base + full-bleed ambient fluid/silk mesh (all the way to the top edge)
-    renderer.draw_rounded_card(full, 0.0, base, None)?;
-    draw_fullbleed_lyrics_mesh(renderer, state, full, 0.0, 1.0, ambient, false)?;
-
-    // 2. Fullscreen lyrics & player content with animated Split↔Stacked transitions
-    let prev = renderer.push_scale_translate(s, full.x, full.y);
-    let layout_res = (|| -> Result<()> {
-        if let Some(old_layout) = prev_layout {
-            // Outgoing layout: gentle fade + opposite slide + subtle shrink
-            let out_alpha = (1.0 - tab_ease).clamp(0.0, 1.0);
-            if out_alpha > 0.01 {
-                let out_hit_start = state.hit_regions.len();
-                let out_prev_seek = state.media_seek_rect;
-                let out_s = 1.0 - 0.03 * tab_ease;
-                let out_dx = -dir * 26.0 * tab_ease;
-                let mtx = renderer.push_scale_translate(
-                    out_s,
-                    vw * 0.5 * (1.0 - out_s) + out_dx,
-                    vh * 0.5 * (1.0 - out_s),
-                );
-                let out_res = renderer.fade(RectF::new(0.0, 0.0, vw, vh), out_alpha, || {
-                    draw_fs_layout_content(renderer, state, tokens, vw, vh, old_layout, ambient, out_alpha)
-                });
-                renderer.restore_transform(mtx);
-                state.hit_regions.truncate(out_hit_start);
-                state.media_seek_rect = out_prev_seek;
-                out_res?;
-            }
-            // Incoming layout: gentle fade-in + slide from target side
-            let in_alpha = tab_ease.clamp(0.0, 1.0);
-            let in_hit_start = state.hit_regions.len();
-            let in_s = 0.97 + 0.03 * tab_ease;
-            let in_dx = dir * 26.0 * (1.0 - tab_ease);
-            let mtx = renderer.push_scale_translate(
-                in_s,
-                vw * 0.5 * (1.0 - in_s) + in_dx,
-                vh * 0.5 * (1.0 - in_s),
-            );
-            let in_res = renderer.fade(RectF::new(0.0, 0.0, vw, vh), in_alpha, || {
-                draw_fs_layout_content(renderer, state, tokens, vw, vh, current_layout, ambient, in_alpha)
-            });
-            renderer.restore_transform(mtx);
-            if t < 0.6 {
-                state.hit_regions.truncate(in_hit_start);
-            }
-            in_res
-        } else {
-            draw_fs_layout_content(renderer, state, tokens, vw, vh, current_layout, ambient, 1.0)
-        }
-    })();
-    renderer.restore_transform(prev);
-
-    // Transform newly emitted hit regions & seek rect from virtual coords to screen DIPs.
-    if state.lyrics_fullscreen {
-        for hr in &mut state.hit_regions[hit_start..] {
-            hr.rect = RectF::new(
-                full.x + hr.rect.x * s,
-                full.y + hr.rect.y * s,
-                hr.rect.w * s,
-                hr.rect.h * s,
-            );
-        }
-        if let Some(seek) = state.media_seek_rect {
-            state.media_seek_rect = Some(RectF::new(
-                full.x + seek.x * s,
-                full.y + seek.y * s,
-                seek.w * s,
-                seek.h * s,
-            ));
-        }
-    } else {
-        state.hit_regions.truncate(hit_start);
-        state.media_seek_rect = None;
-    }
-    layout_res?;
-
-    // 3. Auto-hiding top-right edge controls: [Split/Stack] [Exit Fullscreen]
-    let hud_alpha = state.lyrics_fs_hud_alpha.clamp(0.0, 1.0);
-    if hud_alpha > 0.01 {
-        let btn_w = 36.0;
-        let btn_h = 32.0;
-        let btn_gap = 8.0;
-        let exit_rect = RectF::new(full.x + full.w - 20.0 - btn_w, full.y + 18.0, btn_w, btn_h);
-        let layout_rect = RectF::new(exit_rect.x - btn_gap - btn_w, exit_rect.y, btn_w, btn_h);
-        let is_split = current_layout == LyricsLayout::Split;
-        let hud_bounds = RectF::new(layout_rect.x - 4.0, layout_rect.y - 4.0, btn_w * 2.0 + btn_gap + 8.0, btn_h + 8.0);
-        renderer.fade(hud_bounds, hud_alpha, || {
-            draw_fs_edge_button(renderer, state, tokens, layout_rect, HitAction::ToggleLyricsLayout)?;
-            let lay_h = state.hover_t(HitAction::ToggleLyricsLayout);
-            let lay_col = lerp_color(tokens.text_secondary, tokens.text_primary, 0.55 + lay_h * 0.45);
-            icons::draw_lyrics_layout(
-                renderer,
-                layout_rect.x + layout_rect.w * 0.5,
-                layout_rect.y + layout_rect.h * 0.5,
-                is_split,
-                lay_col,
-            )?;
-
-            draw_fs_edge_button(renderer, state, tokens, exit_rect, HitAction::ToggleLyricsFullscreen)?;
-            let exit_h = state.hover_t(HitAction::ToggleLyricsFullscreen);
-            let exit_col = lerp_color(tokens.text_secondary, tokens.text_primary, 0.55 + exit_h * 0.45);
-            icons::draw_lyrics_fullscreen(
-                renderer,
-                exit_rect.x + exit_rect.w * 0.5,
-                exit_rect.y + exit_rect.h * 0.5,
-                true,
-                exit_col,
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn draw_fs_layout_content(
-    renderer: &GlassRenderer,
-    state: &mut AppState,
-    tokens: &ThemeTokens,
-    vw: f32,
-    vh: f32,
-    layout: LyricsLayout,
-    ambient: D2D1_COLOR_F,
-    view_alpha: f32,
-) -> Result<()> {
-    match layout {
-        LyricsLayout::Split => {
-            let pad_x = (vw * 0.06).clamp(32.0, 84.0);
-            let pad_y = (vh * 0.06).clamp(26.0, 58.0);
-            let content = RectF::new(pad_x, pad_y, (vw - pad_x * 2.0).max(400.0), (vh - pad_y * 2.0).max(260.0));
-            let left_pane = split_pane(content);
-            let art = split_art_rect(content);
-            draw_split_controls_pane(renderer, state, tokens, left_pane, art, view_alpha, ambient, None)?;
-
-            let right_x = content.x + left_pane.w + 22.0;
-            let lyrics_clip = RectF::new(
-                right_x,
-                content.y + 8.0,
-                (content.x + content.w - right_x).max(220.0),
-                (content.h - 16.0).max(160.0),
-            );
-            renderer.push_clip(lyrics_clip);
-            let r = draw_split_scrolling_lyrics(renderer, state, tokens, lyrics_clip, view_alpha, ambient);
-            renderer.pop_clip();
-            r
-        }
-        LyricsLayout::Stacked => {
-            let pad_x = (vw * 0.08).clamp(36.0, 120.0);
-            let pad_top = (vh * 0.06).clamp(24.0, 56.0);
-            let pad_bot = (vh * 0.04).clamp(18.0, 34.0);
-            let gap = 14.0;
-            let bar_h = 68.0;
-            let bar_w = (vw - pad_x * 2.0).min(860.0).max(420.0);
-            let bar_x = (vw - bar_w) * 0.5;
-            let stage_h = (vh - pad_top - pad_bot - bar_h - gap).max(180.0);
-            let stage = RectF::new(pad_x, pad_top, (vw - pad_x * 2.0).max(320.0), stage_h);
-            let bar = RectF::new(bar_x, stage.y + stage.h + gap, bar_w, bar_h);
-
-            renderer.push_clip(stage);
-            let r = draw_stacked_scrolling_lyrics(renderer, state, tokens, stage, view_alpha, ambient);
-            renderer.pop_clip();
-            r?;
-            draw_bottom_bar(renderer, state, tokens, bar, true)
-        }
-    }
-}
-
-fn draw_fs_edge_button(
-    renderer: &GlassRenderer,
-    state: &mut AppState,
-    tokens: &ThemeTokens,
-    rect: RectF,
-    action: HitAction,
-) -> Result<()> {
-    state.hit_regions.push(HitRegion { rect, action });
-    let h = state.hover_t(action);
-    let fill = D2D1_COLOR_F {
-        r: 1.0,
-        g: 1.0,
-        b: 1.0,
-        a: 0.08 + h * 0.14,
-    };
-    let rim = D2D1_COLOR_F {
-        r: tokens.card_rim_top.r,
-        g: tokens.card_rim_top.g,
-        b: tokens.card_rim_top.b,
-        a: (0.16 + h * 0.24).clamp(0.0, 1.0),
-    };
-    renderer.draw_rounded_card(rect, 10.0, fill, Some(rim))
 }
 
 fn draw_split_lyrics_tab(
@@ -293,13 +71,11 @@ fn draw_split_lyrics_tab(
     let view_alpha = (tokens.text_primary.a / 0.97).clamp(0.0, 1.0);
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
 
-    // Subtle top-right layout & fullscreen toggle icons (unobtrusive until hovered, matching Apple Music)
+    // Subtle top-right layout toggle icon (unobtrusive until hovered, matching Apple Music)
     let util_y = content.y + 12.0;
     let inset = (content.w + 32.0 - state.anim_w).max(0.0) * 0.5;
     let right_edge = content.x + content.w - 14.0 - inset;
     let layout_rect = RectF::new(right_edge - 24.0, util_y, 24.0, 22.0);
-    let fs_rect = RectF::new(layout_rect.x - 28.0, util_y, 24.0, 22.0);
-    draw_fullscreen_toggle_button(renderer, state, tokens, fs_rect, true)?;
     draw_layout_toggle_button(renderer, state, tokens, layout_rect, true)?;
 
     // Left half: artwork, centered track info, inline scrubber, and minimal transport
@@ -1364,7 +1140,6 @@ fn draw_bottom_bar(
     state: &mut AppState,
     tokens: &ThemeTokens,
     bar: RectF,
-    in_fullscreen: bool,
 ) -> Result<()> {
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
     let content_cy = bar.y + (bar.h - 14.0) * 0.5;
@@ -1433,20 +1208,13 @@ fn draw_bottom_bar(
         renderer, state, tokens, center_x, content_cy, play_size, skip_size, btn_gap, false,
     )?;
 
-    // 3. Right: Timestamp + Sync Nudge (- / offset / +) + Fullscreen & Layout Toggles
-    let right_anchor = if in_fullscreen {
-        bar.x + bar.w - 10.0
-    } else {
-        let layout_rect = RectF::new(bar.x + bar.w - 36.0, content_cy - 13.0, 26.0, 26.0);
-        draw_layout_toggle_button(renderer, state, tokens, layout_rect, false)?;
-        let fs_rect = RectF::new(layout_rect.x - 30.0, content_cy - 13.0, 26.0, 26.0);
-        draw_fullscreen_toggle_button(renderer, state, tokens, fs_rect, false)?;
-        fs_rect.x
-    };
+    // 3. Right: Timestamp + Sync Nudge (- / offset / +) + Layout Toggle
+    let layout_rect = RectF::new(bar.x + bar.w - 36.0, content_cy - 13.0, 26.0, 26.0);
+    draw_layout_toggle_button(renderer, state, tokens, layout_rect, false)?;
 
     let has_lyrics = state.has_synced_lyrics();
     let time_right_limit = if has_lyrics {
-        let plus_rect = RectF::new(right_anchor - 28.0, content_cy - 10.0, 20.0, 20.0);
+        let plus_rect = RectF::new(layout_rect.x - 28.0, content_cy - 10.0, 20.0, 20.0);
         let offset_w = 40.0;
         let offset_rect =
             RectF::new(plus_rect.x - offset_w - 4.0, content_cy - 10.0, offset_w, 20.0);
@@ -1457,7 +1225,7 @@ fn draw_bottom_bar(
         )?;
         minus_rect.x - 10.0
     } else {
-        right_anchor - 10.0
+        layout_rect.x - 10.0
     };
 
     // Compact position / duration readout between Next and `-`/Layout toggle if space permits
@@ -1776,42 +1544,6 @@ fn draw_layout_toggle_button(
         rect.x + rect.w * 0.5,
         rect.y + rect.h * 0.5,
         is_split,
-        icon_col,
-    )?;
-    Ok(())
-}
-
-fn draw_fullscreen_toggle_button(
-    renderer: &GlassRenderer,
-    state: &mut AppState,
-    tokens: &ThemeTokens,
-    rect: RectF,
-    is_split: bool,
-) -> Result<()> {
-    let icon_col = if is_split {
-        let h = draw_ghost_pill(renderer, state, tokens, rect, 8.0, HitAction::ToggleLyricsFullscreen)?;
-        lerp_color(tokens.text_secondary, tokens.text_primary, 0.45 + h * 0.55)
-    } else {
-        state.hit_regions.push(HitRegion {
-            rect,
-            action: HitAction::ToggleLyricsFullscreen,
-        });
-        renderer.draw_interactive_card(
-            state,
-            rect,
-            8.0,
-            false,
-            HitAction::ToggleLyricsFullscreen,
-            tokens,
-        )?;
-        let h = state.hover_t(HitAction::ToggleLyricsFullscreen);
-        lerp_color(tokens.text_secondary, tokens.text_primary, h)
-    };
-    icons::draw_lyrics_fullscreen(
-        renderer,
-        rect.x + rect.w * 0.5,
-        rect.y + rect.h * 0.5,
-        false,
         icon_col,
     )?;
     Ok(())

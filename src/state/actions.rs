@@ -331,7 +331,6 @@ pub enum HitAction {
     SeekLyricLine(usize),
     ToggleLyrics,
     ToggleLyricsLayout,
-    ToggleLyricsFullscreen,
     EnableLyrics,
     NudgeLyrics(i8),
 

@@ -483,10 +483,6 @@ pub struct AppState {
     pub spring_lyric_nudge: Spring,
     pub lyric_nudged_for_track: bool,
     pub lyric_offsets: LyricOffsetStore,
-    pub lyrics_fullscreen: bool,
-    pub lyrics_fs_progress: f32,
-    pub lyrics_fs_hud_last_move: Instant,
-    pub lyrics_fs_hud_alpha: f32,
 
     pub last_tick: Instant,
     pub dirty: bool,
@@ -848,10 +844,6 @@ impl AppState {
             spring_lyric_nudge: Spring::new(1.0),
             lyric_nudged_for_track: false,
             lyric_offsets: LyricOffsetStore::in_memory(),
-            lyrics_fullscreen: false,
-            lyrics_fs_progress: 0.0,
-            lyrics_fs_hud_last_move: Instant::now(),
-            lyrics_fs_hud_alpha: 1.0,
             last_tick: Instant::now(),
             dirty: true,
             peek_grace_until: None,
@@ -2160,8 +2152,6 @@ impl AppState {
             return true;
         }
         if self.expanded
-            || self.lyrics_fullscreen
-            || self.lyrics_fs_progress > 0.002
             || self.pending_agent_approval().is_some()
             || (self.config.agent_notch_pinned && self.compact_agent_is_active())
             || self.is_live_event_banner_active()
