@@ -72,8 +72,8 @@ impl AppState {
         let fs_target = if self.lyrics_fullscreen { 1.0 } else { 0.0 };
         let fs_diff = fs_target - self.lyrics_fs_progress;
         if fs_diff.abs() > 0.002 {
-            // Smooth cubic-like exponential glide: gentle ~0.38s entry, crisp ~0.26s exit.
-            let speed = if fs_target > self.lyrics_fs_progress { 9.5 } else { 13.0 };
+            // Crisp, smooth opacity fade: ~0.28s fade-in, ~0.22s fade-out.
+            let speed = if fs_target > self.lyrics_fs_progress { 11.0 } else { 13.5 };
             self.lyrics_fs_progress += fs_diff * (1.0 - (-speed * dt).exp());
             if (fs_target - self.lyrics_fs_progress).abs() <= 0.002 {
                 self.lyrics_fs_progress = fs_target;

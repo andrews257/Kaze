@@ -78,12 +78,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowThreadProcessId, KillTimer,
     LoadCursorW, LoadImageW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowLongW, ShowWindow, TranslateMessage, GWL_EXSTYLE, HICON, IDC_ARROW,
-    IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, PM_REMOVE, SPI_SETDESKWALLPAPER,
-    SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
+    TranslateMessage, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, LWA_ALPHA, MSG, PM_REMOVE, SPI_SETDESKWALLPAPER, SW_HIDE,
+    SW_SHOWNA, SWP_NOACTIVATE, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, PCWSTR};
 
@@ -203,6 +205,11 @@ struct Runtime {
     last_seasonal_check: Instant,
     last_downloads_check: Instant,
     ipc: IpcBridge,
+    fs_hwnd: Option<HWND>,
+    fs_renderer: Option<Box<GlassRenderer>>,
+    fs_visible: bool,
+    fs_alpha: u8,
+    fs_bounds: (i32, i32, i32, i32),
 }
 
 thread_local! {
@@ -726,6 +733,10 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(rt) = borrow.as_mut() {
                         rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
                         rt.state.save_focus_timer_state();
+                        rt.fs_renderer = None;
+                        if let Some(fs_hwnd) = rt.fs_hwnd.take() {
+                            let _ = DestroyWindow(fs_hwnd);
+                        }
                     }
                 }
             });
@@ -910,6 +921,11 @@ unsafe fn msg_create(hwnd: HWND) -> LRESULT {
             last_seasonal_check: Instant::now(),
             last_downloads_check: Instant::now(),
             ipc: ipc_bridge,
+            fs_hwnd: None,
+            fs_renderer: None,
+            fs_visible: false,
+            fs_alpha: 0,
+            fs_bounds: (0, 0, 0, 0),
         });
     });
     LRESULT(0)
@@ -1225,7 +1241,11 @@ unsafe fn msg_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 ensure_anim_timer(rt);
             }
         }
-        let dip_x = rt.renderer.content_x(x);
+        let dip_x = if rt.state.lyrics_fullscreen {
+            x / rt.dpi_scale
+        } else {
+            rt.renderer.content_x(x)
+        };
         let dip_y = y / rt.dpi_scale;
 
         if let Some((_, (sx, sy))) = rt.shelf_drag_pending {
@@ -1624,7 +1644,11 @@ unsafe fn msg_lbutton_down(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 ensure_anim_timer(rt);
             }
         }
-        let dip_x = rt.renderer.content_x(x);
+        let dip_x = if rt.state.lyrics_fullscreen {
+            x / rt.dpi_scale
+        } else {
+            rt.renderer.content_x(x)
+        };
         let dip_y = y / rt.dpi_scale;
         let _ = rt.state.update_hover(Some((dip_x, dip_y)));
         if let Some(action) = rt.state.hover_action {
@@ -2006,6 +2030,7 @@ unsafe fn msg_keydown(wparam: WPARAM) -> LRESULT {
             rt.state.lyrics_fullscreen = false;
             rt.state.lyrics_fs_hud_alpha = 1.0;
             rt.state.active_tab = TabId::Lyrics;
+            rt.state.settings_open = false;
             rt.state.expanded = true;
             rt.state.dirty = true;
             ensure_anim_timer(rt);
@@ -2306,7 +2331,8 @@ unsafe fn tick_animation(rt: &mut Runtime) {
         }
     }
     sync_window_visibility(rt);
-    if rt.window_visible {
+    sync_lyrics_fullscreen(rt);
+    if rt.window_visible && !rt.fs_visible {
         let ready = rt
             .render_retry_after
             .is_none_or(|deadline| Instant::now() >= deadline);
@@ -2328,6 +2354,246 @@ unsafe fn tick_animation(rt: &mut Runtime) {
         }
     }
     stop_anim_timer_if_idle(rt);
+}
+
+unsafe extern "system" fn lyrics_fs_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let _ = windows::Win32::Graphics::Gdi::ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => msg_mouse_move(hwnd, lparam),
+        WM_LBUTTONDOWN => msg_lbutton_down(hwnd, lparam),
+        WM_LBUTTONUP => msg_lbutton_up(),
+        WM_MOUSEWHEEL => msg_mouse_wheel(wparam, lparam),
+        WM_KEYDOWN => msg_keydown(wparam),
+        WM_MOUSELEAVE => {
+            RUNTIME.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        rt.mouse_tracking = false;
+                        if rt.state.update_hover(None) {
+                            rt.state.dirty = true;
+                            ensure_anim_timer(rt);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut is_interactive = false;
+            RUNTIME.with(|cell| {
+                if let Ok(borrow) = cell.try_borrow() {
+                    if let Some(rt) = borrow.as_ref() {
+                        is_interactive = rt.state.hover_action.is_some() || rt.state.active_drag.is_some();
+                    }
+                }
+            });
+            let cursor_id = if is_interactive { IDC_HAND } else { IDC_ARROW };
+            if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+                windows::Win32::UI::WindowsAndMessaging::SetCursor(cursor);
+            }
+            LRESULT(1)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn ensure_lyrics_fs_hwnd() -> Option<HWND> {
+    static FS_CLASS_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+    let class_name = w!("KazeLyricsFullscreen");
+    if !FS_CLASS_INIT.swap(true, Ordering::AcqRel) {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(lyrics_fs_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            FS_CLASS_INIT.store(false, Ordering::Release);
+            return None;
+        }
+    }
+    CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        class_name,
+        w!("Kaze Lyrics"),
+        WS_POPUP,
+        0,
+        0,
+        4,
+        4,
+        None,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()
+}
+
+unsafe fn set_fs_layered(hwnd: HWND, enabled: bool) {
+    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    let bit = WS_EX_LAYERED.0 as i32;
+    let next = if enabled { cur | bit } else { cur & !bit };
+    if next != cur {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+    }
+}
+
+unsafe fn sync_lyrics_fullscreen(rt: &mut Runtime) {
+    let want = rt.state.lyrics_fullscreen;
+    let p = rt.state.lyrics_fs_progress.clamp(0.0, 1.0);
+    let mon = rt.monitor_rect;
+    let px_w = (mon.right - mon.left).max(4);
+    let px_h = (mon.bottom - mon.top).max(4);
+    let target_bounds = (mon.left, mon.top, px_w, px_h);
+
+    if want {
+        if rt.fs_hwnd.is_none() {
+            rt.fs_hwnd = ensure_lyrics_fs_hwnd();
+        }
+        let Some(fs_hwnd) = rt.fs_hwnd else {
+            return;
+        };
+
+        let mut just_opened = false;
+        if !rt.fs_visible {
+            // Ensure layered fade mode starts completely transparent before showing.
+            set_fs_layered(fs_hwnd, true);
+            let _ = SetLayeredWindowAttributes(
+                fs_hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                0,
+                LWA_ALPHA,
+            );
+            // Place strictly ABOVE the notch and any maximized app window.
+            let _ = SetWindowPos(
+                fs_hwnd,
+                HWND_TOPMOST,
+                mon.left,
+                mon.top,
+                px_w,
+                px_h,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
+            );
+            rt.fs_bounds = target_bounds;
+            rt.fs_alpha = 0;
+            let _ = ShowWindow(fs_hwnd, SW_SHOWNA);
+            let _ = SetForegroundWindow(fs_hwnd);
+            rt.fs_visible = true;
+            just_opened = true;
+        } else if rt.fs_bounds != target_bounds {
+            let _ = SetWindowPos(
+                fs_hwnd,
+                HWND_TOPMOST,
+                mon.left,
+                mon.top,
+                px_w,
+                px_h,
+                SWP_NOACTIVATE,
+            );
+            rt.fs_bounds = target_bounds;
+        }
+
+        if rt.fs_renderer.is_none() {
+            if let Ok(r) = GlassRenderer::new(fs_hwnd, px_w as u32, px_h as u32) {
+                rt.fs_renderer = Some(Box::new(r));
+            } else {
+                // Never leave notch stuck if fullscreen renderer failed to create.
+                let _ = ShowWindow(fs_hwnd, SW_HIDE);
+                rt.fs_visible = false;
+                rt.state.lyrics_fullscreen = false;
+                rt.state.lyrics_fs_progress = 0.0;
+                return;
+            }
+        }
+
+        // Paint frame 1 invisibly (alpha = 0) before fading in, then keep updating at full speed.
+        if just_opened || rt.state.dirty || rt.fs_alpha == 0 {
+            if let Some(fs_r) = rt.fs_renderer.as_mut() {
+                let _ = fs_r.render_lyrics_fullscreen_surface(
+                    fs_hwnd,
+                    &mut rt.state,
+                    mon,
+                    rt.dpi_scale,
+                );
+            }
+        }
+
+        let target_alpha = (p * p * (3.0 - 2.0 * p) * 255.0).round() as u8;
+        if target_alpha != rt.fs_alpha {
+            if target_alpha == 255 {
+                // Strip WS_EX_LAYERED once fully opaque so D2D uses fast hardware presentation
+                // instead of copying the full monitor through a GDI redirection surface!
+                set_fs_layered(fs_hwnd, false);
+                let _ = ShowWindow(rt.hwnd, SW_HIDE);
+            } else {
+                set_fs_layered(fs_hwnd, true);
+                let _ = SetLayeredWindowAttributes(
+                    fs_hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    target_alpha,
+                    LWA_ALPHA,
+                );
+            }
+            rt.fs_alpha = target_alpha;
+        }
+    } else if rt.fs_visible {
+        let Some(fs_hwnd) = rt.fs_hwnd else {
+            rt.fs_visible = false;
+            rt.fs_renderer = None;
+            return;
+        };
+        if p > 0.002 {
+            // Re-enable layered fade mode when starting the fade-out and reveal notch beneath.
+            if rt.fs_alpha == 255 {
+                let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
+                set_fs_layered(fs_hwnd, true);
+                let _ = SetWindowPos(
+                    fs_hwnd,
+                    HWND_TOPMOST,
+                    mon.left,
+                    mon.top,
+                    px_w,
+                    px_h,
+                    SWP_NOACTIVATE,
+                );
+            }
+            let target_alpha = (p * p * (3.0 - 2.0 * p) * 255.0).round() as u8;
+            if target_alpha != rt.fs_alpha {
+                let _ = SetLayeredWindowAttributes(
+                    fs_hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    target_alpha,
+                    LWA_ALPHA,
+                );
+                rt.fs_alpha = target_alpha;
+            }
+        } else {
+            let _ = ShowWindow(fs_hwnd, SW_HIDE);
+            let _ = ShowWindow(rt.hwnd, SW_SHOWNA);
+            rt.fs_visible = false;
+            rt.fs_alpha = 0;
+            // Drop fullscreen D2D render target immediately so idle RAM stays near zero.
+            rt.fs_renderer = None;
+            // Guarantee the notch stays expanded on the Lyrics page right underneath.
+            rt.state.expanded = true;
+            rt.state.active_tab = TabId::Lyrics;
+            rt.state.settings_open = false;
+            rt.prev_lbutton_down = false;
+            rt.state.dirty = true;
+        }
+    }
 }
 
 const FEEDBACK_REPLY_POLL_INTERVAL: Duration = Duration::from_secs(20 * 60);
@@ -2523,6 +2789,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
     let lbutton_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
     if rt.state.expanded
         && !rt.state.lyrics_fullscreen
+        && !rt.fs_visible
         && rt.state.active_drag.is_none()
         && !rt.shelf_dragging_out.load(Ordering::Relaxed)
         && lbutton_down
@@ -4305,6 +4572,7 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.lyrics_fs_hud_alpha = 1.0;
             if !enter {
                 rt.state.active_tab = TabId::Lyrics;
+                rt.state.settings_open = false;
                 rt.state.expanded = true;
             }
             rt.state.dirty = true;

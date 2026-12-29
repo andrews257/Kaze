@@ -74,8 +74,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER,
 };
 use windows::core::{w, Interface, Result};
 
@@ -833,14 +833,7 @@ impl GlassRenderer {
             match self.render_and_present_once(hwnd, state, monitor_rect, dpi_scale) {
                 Ok(()) => return Ok(()),
                 Err(err) if attempt == 0 && err.code() == D2DERR_RECREATE_TARGET_HR => {
-                    let (sw, sh) = if state.lyrics_fullscreen || state.lyrics_fs_progress > 0.002 {
-                        (
-                            (monitor_rect.right - monitor_rect.left).max(4) as u32,
-                            (monitor_rect.bottom - monitor_rect.top).max(4) as u32,
-                        )
-                    } else {
-                        Self::surface_size(dpi_scale)
-                    };
+                    let (sw, sh) = Self::surface_size(dpi_scale);
                     self.recreate_target(hwnd, sw, sh)?;
                 }
                 Err(err) => return Err(err),
@@ -887,9 +880,6 @@ impl GlassRenderer {
         }
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
-        }
-        if state.lyrics_fullscreen || state.lyrics_fs_progress > 0.002 {
-            return self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale);
         }
         self.sync_compact_lyric_width(state);
 
@@ -1120,6 +1110,29 @@ impl GlassRenderer {
         Ok(())
     }
 
+    /// Renders the dedicated borderless fullscreen Lyrics HWND at full internal opacity.
+    /// Window-level fade-in/out is driven smoothly by DWM via `SetLayeredWindowAttributes`.
+    pub fn render_lyrics_fullscreen_surface(
+        &mut self,
+        hwnd: HWND,
+        state: &mut AppState,
+        monitor_rect: RECT,
+        dpi_scale: f32,
+    ) -> Result<()> {
+        for attempt in 0..2 {
+            match self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale) {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt == 0 && err.code() == D2DERR_RECREATE_TARGET_HR => {
+                    let sw = (monitor_rect.right - monitor_rect.left).max(4) as u32;
+                    let sh = (monitor_rect.bottom - monitor_rect.top).max(4) as u32;
+                    self.recreate_target(hwnd, sw, sh)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     fn render_lyrics_fullscreen_once(
         &mut self,
         hwnd: HWND,
@@ -1127,31 +1140,24 @@ impl GlassRenderer {
         monitor_rect: RECT,
         dpi_scale: f32,
     ) -> Result<()> {
-        let dst_x = monitor_rect.left;
-        let dst_y = monitor_rect.top;
+        self.last_dpi_scale = dpi_scale;
+        let media = &state.live.media;
+        if media.active && (media.art_rev != self.cached_art_rev || media.art_key != self.cached_art_key) {
+            if let Some(pair) = self.cached_art_bmp.take().zip(self.cached_art_brush.take()) {
+                self.previous_art = Some(pair);
+                self.previous_palette = self.cached_art_palette;
+            }
+        }
+        self.sync_album_art(media);
+        self.art_opacity = smooth(0.0, 1.0, state.artwork_mix);
+        if self.art_opacity >= 1.0 || !media.active {
+            self.previous_art = None;
+            self.previous_palette = None;
+        }
+
         let px_w = (monitor_rect.right - monitor_rect.left).max(4);
         let px_h = (monitor_rect.bottom - monitor_rect.top).max(4);
-        let bounds = (dst_x, dst_y, px_w, px_h);
-
-        self.hide_backdrop();
         unsafe {
-            let need_z_drop = self.topmost_applied;
-            if bounds != self.last_bounds || need_z_drop {
-                let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
-                let z_after = if need_z_drop {
-                    self.topmost_applied = false;
-                    HWND_NOTOPMOST
-                } else {
-                    flags |= SWP_NOZORDER;
-                    HWND::default()
-                };
-                SetWindowPos(hwnd, z_after, dst_x, dst_y, px_w, px_h, flags)?;
-                self.last_bounds = bounds;
-            }
-            if self.last_rgn_state.is_some() {
-                let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), false);
-                self.last_rgn_state = None;
-            }
             let new_px = (px_w as u32, px_h as u32);
             if new_px != self.last_px_size {
                 if let Some(hwnd_rt) = self.hwnd_rt.as_ref() {
@@ -1189,7 +1195,7 @@ impl GlassRenderer {
 
         unsafe {
             self.rt.BeginDraw();
-            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
             self.rt.Clear(Some(&clear));
             let scale_mtx = windows::Foundation::Numerics::Matrix3x2 {
                 M11: dpi_scale,
@@ -1377,9 +1383,6 @@ impl GlassRenderer {
         }
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
-        }
-        if state.lyrics_fullscreen || state.lyrics_fs_progress > 0.002 {
-            return self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale);
         }
         self.sync_compact_lyric_width(state);
         self.silk_needs_frame.set(false);

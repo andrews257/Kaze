@@ -61,43 +61,26 @@ fn draw_stacked_lyrics_tab(
     Ok(())
 }
 
-/// Renders true edge-to-edge fullscreen Lyrics with no shell chrome, menu, or tabs.
-/// The ambient color field fills the entire monitor (including the top edge in OLED mode)
-/// while lyrics and player controls animate smoothly on entry/exit and Split↔Stacked switches.
+/// Renders true edge-to-edge fullscreen Lyrics onto its dedicated borderless HWND.
+/// Window fade-in/out is driven natively by DWM via `SetLayeredWindowAttributes`, so
+/// internal drawing stays at full opacity with zero per-frame full-screen layers.
 pub fn draw_fullscreen_lyrics(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     full: RectF,
 ) -> Result<()> {
-    let p = state.lyrics_fs_progress.clamp(0.0, 1.0);
-    let ease = p * p * (3.0 - 2.0 * p);
-    if ease <= 0.002 {
-        return Ok(());
-    }
     let oled = tokens.oled_t >= 0.5;
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
     let base = if oled {
-        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: ease }
+        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
     } else {
-        D2D1_COLOR_F { r: 0.035, g: 0.04, b: 0.055, a: ease }
+        D2D1_COLOR_F { r: 0.035, g: 0.04, b: 0.055, a: 1.0 }
     };
-    renderer.draw_rounded_card(full, 0.0, base, None)?;
-    // Always pass `oled = false` in fullscreen so lights flow all the way to the top edge
-    // instead of reserving a pure-black notch blending band.
-    draw_fullbleed_lyrics_mesh(renderer, state, full, 0.0, ease, ambient, false)?;
 
-    // Choose a balanced vector scale so lyrics & art feel lush at 1080p, 1440p, and 4K
-    // without recreating DirectWrite font formats on resize.
-    let base_s = (full.w / 920.0).min(full.h / 540.0).clamp(1.0, 2.4);
-    let entry_s = 0.91 + 0.09 * ease;
-    let s = base_s * entry_s;
-    let vw = full.w / base_s;
-    let vh = full.h / base_s;
-    let cx = full.x + full.w * 0.5;
-    let cy = full.y + full.h * 0.5 + (1.0 - ease) * 14.0;
-    let ox = cx - vw * s * 0.5;
-    let oy = cy - vh * s * 0.5;
+    let s = (full.w / 920.0).min(full.h / 540.0).clamp(1.0, 2.4);
+    let vw = full.w / s;
+    let vh = full.h / s;
 
     let hit_start = state.hit_regions.len();
     state.media_seek_rect = None;
@@ -111,11 +94,16 @@ pub fn draw_fullscreen_lyrics(
     };
     let dir = state.tab_dir;
 
-    let prev = renderer.push_scale_translate(s, ox, oy);
+    // 1. Solid base + full-bleed ambient fluid/silk mesh (all the way to the top edge)
+    renderer.draw_rounded_card(full, 0.0, base, None)?;
+    draw_fullbleed_lyrics_mesh(renderer, state, full, 0.0, 1.0, ambient, false)?;
+
+    // 2. Fullscreen lyrics & player content with animated Split↔Stacked transitions
+    let prev = renderer.push_scale_translate(s, full.x, full.y);
     let layout_res = (|| -> Result<()> {
         if let Some(old_layout) = prev_layout {
             // Outgoing layout: gentle fade + opposite slide + subtle shrink
-            let out_alpha = ((1.0 - tab_ease) * ease).clamp(0.0, 1.0);
+            let out_alpha = (1.0 - tab_ease).clamp(0.0, 1.0);
             if out_alpha > 0.01 {
                 let out_hit_start = state.hit_regions.len();
                 let out_prev_seek = state.media_seek_rect;
@@ -135,7 +123,7 @@ pub fn draw_fullscreen_lyrics(
                 out_res?;
             }
             // Incoming layout: gentle fade-in + slide from target side
-            let in_alpha = (tab_ease * ease).clamp(0.0, 1.0);
+            let in_alpha = tab_ease.clamp(0.0, 1.0);
             let in_hit_start = state.hit_regions.len();
             let in_s = 0.97 + 0.03 * tab_ease;
             let in_dx = dir * 26.0 * (1.0 - tab_ease);
@@ -153,27 +141,25 @@ pub fn draw_fullscreen_lyrics(
             }
             in_res
         } else {
-            renderer.fade(RectF::new(0.0, 0.0, vw, vh), ease, || {
-                draw_fs_layout_content(renderer, state, tokens, vw, vh, current_layout, ambient, ease)
-            })
+            draw_fs_layout_content(renderer, state, tokens, vw, vh, current_layout, ambient, 1.0)
         }
     })();
     renderer.restore_transform(prev);
 
     // Transform newly emitted hit regions & seek rect from virtual coords to screen DIPs.
-    if state.lyrics_fullscreen && p > 0.7 {
+    if state.lyrics_fullscreen {
         for hr in &mut state.hit_regions[hit_start..] {
             hr.rect = RectF::new(
-                ox + hr.rect.x * s,
-                oy + hr.rect.y * s,
+                full.x + hr.rect.x * s,
+                full.y + hr.rect.y * s,
                 hr.rect.w * s,
                 hr.rect.h * s,
             );
         }
         if let Some(seek) = state.media_seek_rect {
             state.media_seek_rect = Some(RectF::new(
-                ox + seek.x * s,
-                oy + seek.y * s,
+                full.x + seek.x * s,
+                full.y + seek.y * s,
                 seek.w * s,
                 seek.h * s,
             ));
@@ -184,8 +170,8 @@ pub fn draw_fullscreen_lyrics(
     }
     layout_res?;
 
-    // Auto-hiding top-right edge controls: [Split/Stack] [Exit Fullscreen]
-    let hud_alpha = (state.lyrics_fs_hud_alpha * ease).clamp(0.0, 1.0);
+    // 3. Auto-hiding top-right edge controls: [Split/Stack] [Exit Fullscreen]
+    let hud_alpha = state.lyrics_fs_hud_alpha.clamp(0.0, 1.0);
     if hud_alpha > 0.01 {
         let btn_w = 36.0;
         let btn_h = 32.0;
