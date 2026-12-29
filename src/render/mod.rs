@@ -833,7 +833,7 @@ impl GlassRenderer {
             match self.render_and_present_once(hwnd, state, monitor_rect, dpi_scale) {
                 Ok(()) => return Ok(()),
                 Err(err) if attempt == 0 && err.code() == D2DERR_RECREATE_TARGET_HR => {
-                    let (sw, sh) = if state.lyrics_fullscreen {
+                    let (sw, sh) = if state.lyrics_fullscreen || state.lyrics_fs_progress > 0.002 {
                         (
                             (monitor_rect.right - monitor_rect.left).max(4) as u32,
                             (monitor_rect.bottom - monitor_rect.top).max(4) as u32,
@@ -888,7 +888,7 @@ impl GlassRenderer {
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
         }
-        if state.lyrics_fullscreen {
+        if state.lyrics_fullscreen || state.lyrics_fs_progress > 0.002 {
             return self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale);
         }
         self.sync_compact_lyric_width(state);
@@ -1189,7 +1189,7 @@ impl GlassRenderer {
 
         unsafe {
             self.rt.BeginDraw();
-            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
             self.rt.Clear(Some(&clear));
             let scale_mtx = windows::Foundation::Numerics::Matrix3x2 {
                 M11: dpi_scale,
@@ -1378,7 +1378,7 @@ impl GlassRenderer {
         if state.media_avg_accent != self.cached_art_avg {
             state.media_avg_accent = self.cached_art_avg;
         }
-        if state.lyrics_fullscreen {
+        if state.lyrics_fullscreen || state.lyrics_fs_progress > 0.002 {
             return self.render_lyrics_fullscreen_once(hwnd, state, monitor_rect, dpi_scale);
         }
         self.sync_compact_lyric_width(state);
@@ -1686,6 +1686,29 @@ impl GlassRenderer {
             }
         }
         Ok(())
+    }
+
+    /// Translates by `(tx, ty)` and uniformly scales by `scale` in the current transform space.
+    pub fn push_scale_translate(
+        &self,
+        scale: f32,
+        tx: f32,
+        ty: f32,
+    ) -> windows::Foundation::Numerics::Matrix3x2 {
+        let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+        unsafe {
+            self.rt.GetTransform(&mut prev);
+            let next = windows::Foundation::Numerics::Matrix3x2 {
+                M11: scale * prev.M11,
+                M12: scale * prev.M12,
+                M21: scale * prev.M21,
+                M22: scale * prev.M22,
+                M31: tx * prev.M11 + ty * prev.M21 + prev.M31,
+                M32: tx * prev.M12 + ty * prev.M22 + prev.M32,
+            };
+            self.rt.SetTransform(&next);
+        }
+        prev
     }
 
     pub fn push_scale_at(

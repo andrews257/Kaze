@@ -817,6 +817,91 @@ pub fn is_night_light_on() -> bool {
     }
 }
 
+fn encode_varint_fixed(mut value: u64, out: &mut [u8]) -> bool {
+    let last = match out.len().checked_sub(1) {
+        Some(i) => i,
+        None => return false,
+    };
+    for (i, byte) in out.iter_mut().enumerate() {
+        let mut chunk = (value & 0x7F) as u8;
+        value >>= 7;
+        if i < last {
+            chunk |= 0x80;
+        }
+        *byte = chunk;
+    }
+    value == 0
+}
+
+fn current_night_light_timestamps() -> (u64, u64) {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix_secs = dur.as_secs();
+    const UNIX_TO_FILETIME_SECS: u64 = 11_644_473_600;
+    let filetime = unix_secs
+        .saturating_add(UNIX_TO_FILETIME_SECS)
+        .saturating_mul(10_000_000)
+        .saturating_add((dur.subsec_nanos() / 100) as u64);
+    (unix_secs, filetime)
+}
+
+fn build_toggled_night_light_data(
+    data: &[u8],
+    unix_secs: u64,
+    filetime: u64,
+) -> Option<(Vec<u8>, bool)> {
+    // CloudStore Bond header:
+    // 43 42 01 00 0A 02 01 00 2A 06 <5-byte unix varint> 2A 2B 0E <len> 43 42 01 00 ...
+    if data.len() < 41 {
+        return None;
+    }
+    if &data[0..4] != &[0x43, 0x42, 0x01, 0x00]
+        || &data[8..10] != &[0x2A, 0x06]
+        || &data[15..18] != &[0x2A, 0x2B, 0x0E]
+        || &data[19..23] != &[0x43, 0x42, 0x01, 0x00]
+    {
+        return None;
+    }
+
+    let currently_on = match data[18] {
+        0x15 => true,
+        0x13 => false,
+        _ => return None,
+    };
+
+    let mut out = if currently_on {
+        if data.len() < 43 || &data[23..25] != &[0x10, 0x00] {
+            return None;
+        }
+        let mut out = Vec::with_capacity(data.len() - 2);
+        out.extend_from_slice(&data[..23]);
+        out.extend_from_slice(&data[25..]);
+        out[18] = 0x13;
+        out
+    } else {
+        let mut out = Vec::with_capacity(data.len() + 2);
+        out.extend_from_slice(&data[..23]);
+        out.extend_from_slice(&[0x10, 0x00]);
+        out.extend_from_slice(&data[23..]);
+        out[18] = 0x15;
+        out
+    };
+
+    let next_on = !currently_on;
+    if !encode_varint_fixed(unix_secs, &mut out[10..15]) {
+        return None;
+    }
+
+    let tag_start = if next_on { 25 } else { 23 };
+    let ts_start = tag_start + 5;
+    if out.len() >= ts_start + 9 && &out[tag_start..ts_start] == &[0xD0, 0x0A, 0x02, 0xC6, 0x14] {
+        let _ = encode_varint_fixed(filetime, &mut out[ts_start..ts_start + 9]);
+    }
+
+    Some((out, next_on))
+}
+
 pub fn toggle_night_light() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
@@ -833,7 +918,7 @@ pub fn toggle_night_light() -> bool {
         }
         let mut size: u32 = 0;
         let _ = RegQueryValueExW(hkey, w!("Data"), None, None, None, Some(&mut size));
-        if size < 24 || size > 4096 {
+        if size < 41 || size > 4096 {
             let _ = RegCloseKey(hkey);
             return false;
         }
@@ -853,36 +938,21 @@ pub fn toggle_night_light() -> bool {
         }
 
         let currently_on = data.len() > 18 && data[18] == 0x15;
-        let new_data = if currently_on {
-            let mut out = vec![0u8; data.len().saturating_sub(2)];
-            for i in 0..out.len() {
-                out[i] = if i < 23 { data[i] } else { data[i + 2] };
-            }
-            if out.len() > 18 {
-                out[18] = 0x13;
-            }
-            out
-        } else {
-            let mut out = vec![0u8; data.len() + 2];
-            for i in 0..data.len() {
-                if i < 23 {
-                    out[i] = data[i];
-                } else {
-                    out[i + 2] = data[i];
-                }
-            }
-            if out.len() > 24 {
-                out[18] = 0x15;
-                out[23] = 0x10;
-                out[24] = 0x00;
-            }
-            out
+        let (unix_secs, filetime) = current_night_light_timestamps();
+        let Some((new_data, next_on)) =
+            build_toggled_night_light_data(&data, unix_secs, filetime)
+        else {
+            let _ = RegCloseKey(hkey);
+            return currently_on;
         };
 
-        let next_on = !currently_on;
-        let _ = RegSetValueExW(hkey, w!("Data"), 0, REG_BINARY, Some(&new_data));
+        let wrote_ok = RegSetValueExW(hkey, w!("Data"), 0, REG_BINARY, Some(&new_data)).is_ok();
         let _ = RegCloseKey(hkey);
-        next_on
+        if wrote_ok {
+            next_on
+        } else {
+            currently_on
+        }
     }
 }
 
@@ -1258,5 +1328,60 @@ fn read_ddc_brightness() -> Option<u8> {
         None
     } else {
         read_ddc_brightness_for_hmon(fallback)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_OFF: [u8; 41] = [
+        0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06,
+        0xB9, 0xDA, 0xCE, 0xD9, 0x06,
+        0x2A, 0x2B, 0x0E, 0x13,
+        0x43, 0x42, 0x01, 0x00,
+        0xD0, 0x0A, 0x02, 0xC6, 0x14,
+        0xC1, 0xFB, 0xCB, 0x84, 0xB9, 0xF2, 0xE5, 0xEE, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+
+    const SAMPLE_ON: [u8; 43] = [
+        0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06,
+        0x8C, 0xE8, 0xCE, 0xD9, 0x06,
+        0x2A, 0x2B, 0x0E, 0x15,
+        0x43, 0x42, 0x01, 0x00,
+        0x10, 0x00,
+        0xD0, 0x0A, 0x02, 0xC6, 0x14,
+        0xBE, 0xB9, 0x92, 0x8F, 0xFA, 0xF2, 0xE5, 0xEE, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn toggle_night_light_off_to_on_matches_windows_layout() {
+        let (out, next_on) =
+            build_toggled_night_light_data(&SAMPLE_OFF, 1_798_550_540, 134_430_241_402_952_894)
+                .expect("should toggle off -> on");
+        assert!(next_on);
+        assert_eq!(out.as_slice(), &SAMPLE_ON);
+    }
+
+    #[test]
+    fn toggle_night_light_on_to_off_matches_windows_layout() {
+        let (out, next_on) =
+            build_toggled_night_light_data(&SAMPLE_ON, 1_798_548_793, 134_430_223_932_521_921)
+                .expect("should toggle on -> off");
+        assert!(!next_on);
+        assert_eq!(out.as_slice(), &SAMPLE_OFF);
+    }
+
+    #[test]
+    fn toggle_night_light_rejects_invalid_blob() {
+        assert!(build_toggled_night_light_data(&[0u8; 24], 1, 2).is_none());
+        let mut bad_header = SAMPLE_OFF;
+        bad_header[0] = 0x00;
+        assert!(build_toggled_night_light_data(&bad_header, 1, 2).is_none());
+        let mut bad_marker = SAMPLE_ON;
+        bad_marker[23] = 0xFF;
+        assert!(build_toggled_night_light_data(&bad_marker, 1, 2).is_none());
     }
 }

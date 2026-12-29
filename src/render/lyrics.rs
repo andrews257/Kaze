@@ -62,103 +62,137 @@ fn draw_stacked_lyrics_tab(
 }
 
 /// Renders true edge-to-edge fullscreen Lyrics with no shell chrome, menu, or tabs.
-/// The ambient color field fills the entire monitor while lyrics and player controls
-/// scale cleanly via a vector transform, with auto-hiding top-right edge controls.
+/// The ambient color field fills the entire monitor (including the top edge in OLED mode)
+/// while lyrics and player controls animate smoothly on entry/exit and Split↔Stacked switches.
 pub fn draw_fullscreen_lyrics(
     renderer: &GlassRenderer,
     state: &mut AppState,
     tokens: &ThemeTokens,
     full: RectF,
 ) -> Result<()> {
+    let p = state.lyrics_fs_progress.clamp(0.0, 1.0);
+    let ease = p * p * (3.0 - 2.0 * p);
+    if ease <= 0.002 {
+        return Ok(());
+    }
     let oled = tokens.oled_t >= 0.5;
     let ambient = renderer.cached_art_glow.unwrap_or(tokens.accent);
     let base = if oled {
-        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: ease }
     } else {
-        D2D1_COLOR_F { r: 0.035, g: 0.04, b: 0.055, a: 1.0 }
+        D2D1_COLOR_F { r: 0.035, g: 0.04, b: 0.055, a: ease }
     };
     renderer.draw_rounded_card(full, 0.0, base, None)?;
-    draw_fullbleed_lyrics_mesh(renderer, state, full, 0.0, 1.0, ambient, oled)?;
+    // Always pass `oled = false` in fullscreen so lights flow all the way to the top edge
+    // instead of reserving a pure-black notch blending band.
+    draw_fullbleed_lyrics_mesh(renderer, state, full, 0.0, ease, ambient, false)?;
 
     // Choose a balanced vector scale so lyrics & art feel lush at 1080p, 1440p, and 4K
     // without recreating DirectWrite font formats on resize.
-    let s = (full.w / 920.0).min(full.h / 540.0).clamp(1.0, 2.4);
-    let vw = full.w / s;
-    let vh = full.h / s;
+    let base_s = (full.w / 920.0).min(full.h / 540.0).clamp(1.0, 2.4);
+    let entry_s = 0.91 + 0.09 * ease;
+    let s = base_s * entry_s;
+    let vw = full.w / base_s;
+    let vh = full.h / base_s;
+    let cx = full.x + full.w * 0.5;
+    let cy = full.y + full.h * 0.5 + (1.0 - ease) * 14.0;
+    let ox = cx - vw * s * 0.5;
+    let oy = cy - vh * s * 0.5;
+
     let hit_start = state.hit_regions.len();
     state.media_seek_rect = None;
 
-    let prev = renderer.push_scale_at(s, full.x, full.y);
-    let layout_res = match state.config.lyrics_layout {
-        LyricsLayout::Split => {
-            let pad_x = (vw * 0.06).clamp(32.0, 84.0);
-            let pad_y = (vh * 0.06).clamp(26.0, 58.0);
-            let content = RectF::new(pad_x, pad_y, (vw - pad_x * 2.0).max(400.0), (vh - pad_y * 2.0).max(260.0));
-            let left_pane = split_pane(content);
-            let art = split_art_rect(content);
-            draw_split_controls_pane(renderer, state, tokens, left_pane, art, 1.0, ambient, None)?;
-
-            let right_x = content.x + left_pane.w + 22.0;
-            let lyrics_clip = RectF::new(
-                right_x,
-                content.y + 8.0,
-                (content.x + content.w - right_x).max(220.0),
-                (content.h - 16.0).max(160.0),
-            );
-            renderer.push_clip(lyrics_clip);
-            let r = draw_split_scrolling_lyrics(renderer, state, tokens, lyrics_clip, 1.0, ambient);
-            renderer.pop_clip();
-            r
-        }
-        LyricsLayout::Stacked => {
-            let pad_x = (vw * 0.08).clamp(36.0, 120.0);
-            let pad_top = (vh * 0.06).clamp(24.0, 56.0);
-            let pad_bot = (vh * 0.04).clamp(18.0, 34.0);
-            let gap = 14.0;
-            let bar_h = 68.0;
-            let bar_w = (vw - pad_x * 2.0).min(860.0).max(420.0);
-            let bar_x = (vw - bar_w) * 0.5;
-            let stage_h = (vh - pad_top - pad_bot - bar_h - gap).max(180.0);
-            let stage = RectF::new(pad_x, pad_top, (vw - pad_x * 2.0).max(320.0), stage_h);
-            let bar = RectF::new(bar_x, stage.y + stage.h + gap, bar_w, bar_h);
-
-            renderer.push_clip(stage);
-            let r = draw_stacked_scrolling_lyrics(renderer, state, tokens, stage, 1.0, ambient);
-            renderer.pop_clip();
-            r?;
-            draw_bottom_bar(renderer, state, tokens, bar, true)
-        }
+    let current_layout = state.config.lyrics_layout;
+    let t = state.spring_tab.value.clamp(0.0, 1.0);
+    let tab_ease = t * t * (3.0 - 2.0 * t);
+    let prev_layout = match state.previous_view {
+        Some(crate::state::PanelView::Lyrics(old)) if old != current_layout && t < 0.999 => Some(old),
+        _ => None,
     };
+    let dir = state.tab_dir;
+
+    let prev = renderer.push_scale_translate(s, ox, oy);
+    let layout_res = (|| -> Result<()> {
+        if let Some(old_layout) = prev_layout {
+            // Outgoing layout: gentle fade + opposite slide + subtle shrink
+            let out_alpha = ((1.0 - tab_ease) * ease).clamp(0.0, 1.0);
+            if out_alpha > 0.01 {
+                let out_hit_start = state.hit_regions.len();
+                let out_prev_seek = state.media_seek_rect;
+                let out_s = 1.0 - 0.03 * tab_ease;
+                let out_dx = -dir * 26.0 * tab_ease;
+                let mtx = renderer.push_scale_translate(
+                    out_s,
+                    vw * 0.5 * (1.0 - out_s) + out_dx,
+                    vh * 0.5 * (1.0 - out_s),
+                );
+                let out_res = renderer.fade(RectF::new(0.0, 0.0, vw, vh), out_alpha, || {
+                    draw_fs_layout_content(renderer, state, tokens, vw, vh, old_layout, ambient, out_alpha)
+                });
+                renderer.restore_transform(mtx);
+                state.hit_regions.truncate(out_hit_start);
+                state.media_seek_rect = out_prev_seek;
+                out_res?;
+            }
+            // Incoming layout: gentle fade-in + slide from target side
+            let in_alpha = (tab_ease * ease).clamp(0.0, 1.0);
+            let in_hit_start = state.hit_regions.len();
+            let in_s = 0.97 + 0.03 * tab_ease;
+            let in_dx = dir * 26.0 * (1.0 - tab_ease);
+            let mtx = renderer.push_scale_translate(
+                in_s,
+                vw * 0.5 * (1.0 - in_s) + in_dx,
+                vh * 0.5 * (1.0 - in_s),
+            );
+            let in_res = renderer.fade(RectF::new(0.0, 0.0, vw, vh), in_alpha, || {
+                draw_fs_layout_content(renderer, state, tokens, vw, vh, current_layout, ambient, in_alpha)
+            });
+            renderer.restore_transform(mtx);
+            if t < 0.6 {
+                state.hit_regions.truncate(in_hit_start);
+            }
+            in_res
+        } else {
+            renderer.fade(RectF::new(0.0, 0.0, vw, vh), ease, || {
+                draw_fs_layout_content(renderer, state, tokens, vw, vh, current_layout, ambient, ease)
+            })
+        }
+    })();
     renderer.restore_transform(prev);
 
     // Transform newly emitted hit regions & seek rect from virtual coords to screen DIPs.
-    for hr in &mut state.hit_regions[hit_start..] {
-        hr.rect = RectF::new(
-            full.x + hr.rect.x * s,
-            full.y + hr.rect.y * s,
-            hr.rect.w * s,
-            hr.rect.h * s,
-        );
-    }
-    if let Some(seek) = state.media_seek_rect {
-        state.media_seek_rect = Some(RectF::new(
-            full.x + seek.x * s,
-            full.y + seek.y * s,
-            seek.w * s,
-            seek.h * s,
-        ));
+    if state.lyrics_fullscreen && p > 0.7 {
+        for hr in &mut state.hit_regions[hit_start..] {
+            hr.rect = RectF::new(
+                ox + hr.rect.x * s,
+                oy + hr.rect.y * s,
+                hr.rect.w * s,
+                hr.rect.h * s,
+            );
+        }
+        if let Some(seek) = state.media_seek_rect {
+            state.media_seek_rect = Some(RectF::new(
+                ox + seek.x * s,
+                oy + seek.y * s,
+                seek.w * s,
+                seek.h * s,
+            ));
+        }
+    } else {
+        state.hit_regions.truncate(hit_start);
+        state.media_seek_rect = None;
     }
     layout_res?;
 
     // Auto-hiding top-right edge controls: [Split/Stack] [Exit Fullscreen]
-    let hud_alpha = state.lyrics_fs_hud_alpha.clamp(0.0, 1.0);
+    let hud_alpha = (state.lyrics_fs_hud_alpha * ease).clamp(0.0, 1.0);
     if hud_alpha > 0.01 {
         let btn_w = 36.0;
         let btn_h = 32.0;
         let btn_gap = 8.0;
         let exit_rect = RectF::new(full.x + full.w - 20.0 - btn_w, full.y + 18.0, btn_w, btn_h);
         let layout_rect = RectF::new(exit_rect.x - btn_gap - btn_w, exit_rect.y, btn_w, btn_h);
-        let is_split = state.config.lyrics_layout == LyricsLayout::Split;
+        let is_split = current_layout == LyricsLayout::Split;
         let hud_bounds = RectF::new(layout_rect.x - 4.0, layout_rect.y - 4.0, btn_w * 2.0 + btn_gap + 8.0, btn_h + 8.0);
         renderer.fade(hud_bounds, hud_alpha, || {
             draw_fs_edge_button(renderer, state, tokens, layout_rect, HitAction::ToggleLyricsLayout)?;
@@ -185,6 +219,58 @@ pub fn draw_fullscreen_lyrics(
         })?;
     }
     Ok(())
+}
+
+fn draw_fs_layout_content(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    vw: f32,
+    vh: f32,
+    layout: LyricsLayout,
+    ambient: D2D1_COLOR_F,
+    view_alpha: f32,
+) -> Result<()> {
+    match layout {
+        LyricsLayout::Split => {
+            let pad_x = (vw * 0.06).clamp(32.0, 84.0);
+            let pad_y = (vh * 0.06).clamp(26.0, 58.0);
+            let content = RectF::new(pad_x, pad_y, (vw - pad_x * 2.0).max(400.0), (vh - pad_y * 2.0).max(260.0));
+            let left_pane = split_pane(content);
+            let art = split_art_rect(content);
+            draw_split_controls_pane(renderer, state, tokens, left_pane, art, view_alpha, ambient, None)?;
+
+            let right_x = content.x + left_pane.w + 22.0;
+            let lyrics_clip = RectF::new(
+                right_x,
+                content.y + 8.0,
+                (content.x + content.w - right_x).max(220.0),
+                (content.h - 16.0).max(160.0),
+            );
+            renderer.push_clip(lyrics_clip);
+            let r = draw_split_scrolling_lyrics(renderer, state, tokens, lyrics_clip, view_alpha, ambient);
+            renderer.pop_clip();
+            r
+        }
+        LyricsLayout::Stacked => {
+            let pad_x = (vw * 0.08).clamp(36.0, 120.0);
+            let pad_top = (vh * 0.06).clamp(24.0, 56.0);
+            let pad_bot = (vh * 0.04).clamp(18.0, 34.0);
+            let gap = 14.0;
+            let bar_h = 68.0;
+            let bar_w = (vw - pad_x * 2.0).min(860.0).max(420.0);
+            let bar_x = (vw - bar_w) * 0.5;
+            let stage_h = (vh - pad_top - pad_bot - bar_h - gap).max(180.0);
+            let stage = RectF::new(pad_x, pad_top, (vw - pad_x * 2.0).max(320.0), stage_h);
+            let bar = RectF::new(bar_x, stage.y + stage.h + gap, bar_w, bar_h);
+
+            renderer.push_clip(stage);
+            let r = draw_stacked_scrolling_lyrics(renderer, state, tokens, stage, view_alpha, ambient);
+            renderer.pop_clip();
+            r?;
+            draw_bottom_bar(renderer, state, tokens, bar, true)
+        }
+    }
 }
 
 fn draw_fs_edge_button(

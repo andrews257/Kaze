@@ -69,6 +69,20 @@ impl AppState {
         }
         self.posture_anim = self.spring_posture.value.clamp(-0.15, 1.15);
 
+        let fs_target = if self.lyrics_fullscreen { 1.0 } else { 0.0 };
+        let fs_diff = fs_target - self.lyrics_fs_progress;
+        if fs_diff.abs() > 0.002 {
+            // Smooth cubic-like exponential glide: gentle ~0.38s entry, crisp ~0.26s exit.
+            let speed = if fs_target > self.lyrics_fs_progress { 9.5 } else { 13.0 };
+            self.lyrics_fs_progress += fs_diff * (1.0 - (-speed * dt).exp());
+            if (fs_target - self.lyrics_fs_progress).abs() <= 0.002 {
+                self.lyrics_fs_progress = fs_target;
+            }
+            any_moved = true;
+        } else {
+            self.lyrics_fs_progress = fs_target;
+        }
+
         if self.lyrics_fullscreen {
             let hud_hover = self.hover_t(HitAction::ToggleLyricsLayout) > 0.15
                 || self.hover_t(HitAction::ToggleLyricsFullscreen) > 0.15;
