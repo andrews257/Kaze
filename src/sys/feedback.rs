@@ -406,6 +406,7 @@ pub fn generate_ping_event_id() -> String {
 }
 
 /// Builds the anonymous `/ping` JSON payload if the current version has not been reported yet.
+#[cfg(test)]
 pub fn build_version_ping_payload(
     last_reported: Option<&str>,
     config_existed: bool,

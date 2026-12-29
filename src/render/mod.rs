@@ -709,21 +709,20 @@ impl GlassRenderer {
             || d.guide_alpha.value > 0.01
     }
 
-    /// Visible bounds used for outside clicks and layout anchoring, independent of the backing surface.
-    pub fn target_screen_bounds(
+    /// Resolves exact subpixel shell left X in screen pixels along with drag/settle state.
+    fn target_shell_layout(
         state: &AppState,
         monitor_rect: RECT,
         dpi_scale: f32,
-    ) -> (i32, i32, i32, i32) {
+    ) -> (f32, i32, i32, crate::config::NotchAnchor, bool, Option<f32>) {
         let (cw, ch) = Self::canvas_size_dips(state);
-        let px_w = 2 * (cw * dpi_scale * 0.5).ceil().max(2.0) as i32;
         let px_h = (ch * dpi_scale).ceil().max(4.0) as i32;
 
         let mon_w_dips = ((monitor_rect.right - monitor_rect.left) as f32 / dpi_scale).max(cw);
-        let compact_w = if state.expanded {
+        let compact_w = if state.expanded || state.expand_progress > 0.001 {
             state.compact_origin.0
         } else {
-            state.compact_target_size().0
+            cw
         };
         let anchor = if state.notch_drag.is_dragging() {
             state.notch_drag.preview_anchor
@@ -746,12 +745,12 @@ impl GlassRenderer {
                 )))
             .then_some(state.notch_drag.current_center_x.value);
 
-        let dst_x = if anchor == crate::config::NotchAnchor::Edge
+        let is_centered = anchor == crate::config::NotchAnchor::Edge
             && (offset - 0.5).abs() < 0.0005
-            && override_cx.is_none()
-        {
-            let mon_cx = (monitor_rect.left + monitor_rect.right) / 2;
-            mon_cx - px_w / 2
+            && override_cx.is_none();
+        let shell_left_px = if is_centered {
+            let mon_cx = (monitor_rect.left + monitor_rect.right) as f32 * 0.5;
+            mon_cx - cw * dpi_scale * 0.5
         } else {
             let final_panel_w = if state.expanded {
                 state.panel_size().0
@@ -768,7 +767,7 @@ impl GlassRenderer {
                 state.expand_progress,
                 override_cx,
             );
-            monitor_rect.left + (shell_x_dips * dpi_scale).round() as i32
+            monitor_rect.left as f32 + shell_x_dips * dpi_scale
         };
 
         let top_gap = Self::floating_top_gap(state);
@@ -776,7 +775,25 @@ impl GlassRenderer {
             + (metrics::NOTCH_TOP_BLEED + top_gap) * state.posture_anim;
         let base_y = monitor_rect.top + (top_y_dips * dpi_scale).round() as i32;
         let slide_px = (state.hide_progress * (px_h as f32 + 16.0 * dpi_scale)).round() as i32;
-        (dst_x, base_y - slide_px, px_w, px_h)
+        (shell_left_px, base_y - slide_px, px_h, anchor, is_centered, override_cx)
+    }
+
+    /// Visible bounds used for outside clicks and layout anchoring, independent of the backing surface.
+    pub fn target_screen_bounds(
+        state: &AppState,
+        monitor_rect: RECT,
+        dpi_scale: f32,
+    ) -> (i32, i32, i32, i32) {
+        let (cw, _) = Self::canvas_size_dips(state);
+        let (shell_left_px, dst_y, px_h, _anchor, is_centered, _override_cx) =
+            Self::target_shell_layout(state, monitor_rect, dpi_scale);
+        let px_w = 2 * (cw * dpi_scale * 0.5).ceil().max(2.0) as i32;
+        let dst_x = if is_centered {
+            (monitor_rect.left + monitor_rect.right) / 2 - px_w / 2
+        } else {
+            shell_left_px.round() as i32
+        };
+        (dst_x, dst_y, px_w, px_h)
     }
 
     /// Updates the compact lyric pill target width from the current lyric line,
@@ -865,14 +882,52 @@ impl GlassRenderer {
         }
         self.sync_compact_lyric_width(state);
 
-        let (x, dst_y, width, height) = Self::target_screen_bounds(state, monitor_rect, dpi_scale);
+        let (cw, ch) = Self::canvas_size_dips(state);
+        let cw_px = cw * dpi_scale;
+        let (shell_left_px, dst_y, height, anchor, is_centered, override_cx) =
+            Self::target_shell_layout(state, monitor_rect, dpi_scale);
+        let width = 2 * (cw_px * 0.5).ceil().max(2.0) as i32;
         let (surface_w, surface_h) = Self::surface_size(dpi_scale);
         let px_w = (surface_w as i32).max(width);
         let px_h = (surface_h as i32).max(height);
-        let left = (px_w - width) / 2;
-        let dst_x = x - left;
-        let bounds = (dst_x, dst_y, px_w, px_h);
         let drag_fx = Self::is_drag_fx_active(state);
+        let x = shell_left_px.round() as i32;
+        // Keep the backing HWND stationary during expand, collapse, tab switches, and lyric
+        // resizes so D2D can move the shell at full subpixel precision without a 1px sawtooth.
+        let fits_prev = self.last_bounds.2 == px_w
+            && self.last_bounds.3 == px_h
+            && shell_left_px >= self.last_bounds.0 as f32
+            && shell_left_px + cw_px <= (self.last_bounds.0 + px_w) as f32;
+        let dst_x = if drag_fx || override_cx.is_some() {
+            x - (px_w - width) / 2
+        } else if is_centered {
+            (monitor_rect.left + monitor_rect.right) / 2 - px_w / 2
+        } else if anchor == crate::config::NotchAnchor::CornerLeft {
+            monitor_rect.left
+        } else if anchor == crate::config::NotchAnchor::CornerRight {
+            (monitor_rect.right - px_w).max(monitor_rect.left)
+        } else if fits_prev {
+            self.last_bounds.0
+        } else {
+            let min_dst = monitor_rect.left;
+            let max_dst = (monitor_rect.right - px_w).max(min_dst);
+            ((shell_left_px + cw_px * 0.5).round() as i32 - px_w / 2).clamp(min_dst, max_dst)
+        };
+        let dst_x = if !drag_fx && override_cx.is_none() {
+            let min_for_right = (shell_left_px + cw_px).ceil() as i32 - px_w;
+            let max_for_left = shell_left_px.floor() as i32;
+            dst_x.max(min_for_right).min(max_for_left)
+        } else {
+            dst_x
+        };
+        let content_left_px = if drag_fx || override_cx.is_some() {
+            (px_w as f32 - cw_px) * 0.5
+        } else {
+            shell_left_px - dst_x as f32
+        };
+        let left = content_left_px.floor().max(0.0) as i32;
+        let right = (content_left_px + cw_px).ceil().min(px_w as f32) as i32;
+        let bounds = (dst_x, dst_y, px_w, px_h);
         let is_punch_hole = !drag_fx && state.is_corner_mode() && state.anim_w <= 25.0 && state.anim_h <= 25.0;
         let corner_bloom = !drag_fx && state.is_corner_mode() && state.anim_w < 80.0 && !is_punch_hole;
         let diameter = (16.0 * dpi_scale).round().max(4.0) as i32;
@@ -887,18 +942,14 @@ impl GlassRenderer {
             let aa_pad = (3.0 * dpi_scale).ceil() as i32;
             (
                 (left - aa_pad).max(0),
-                (left + width + aa_pad).min(px_w),
+                (right + aa_pad).min(px_w),
                 (height + aa_pad).min(px_h),
                 0,
                 clip_top,
             )
         } else {
-            (left, left + width, height, diameter, clip_top)
+            (left, right, height, diameter, clip_top)
         };
-        let crosses_monitor = dst_y < monitor_rect.top && state.monitors.iter().any(|monitor| {
-            monitor.rect.top < monitor_rect.top && monitor.rect.bottom > dst_y
-                && monitor.rect.left < x + width && monitor.rect.right > x
-        });
         // Windows.UI.Composition clips live GPU blur to the exact ShellOutline Bézier silhouette
         // across resting notch, hold morph, fluid drag, corner bloom, and S10 punch-hole.
         let use_composited_glass = effective_mode == AppearanceMode::LiquidGlass
@@ -907,19 +958,23 @@ impl GlassRenderer {
         if !use_composited_glass {
             self.hide_backdrop();
         }
-        // Clip before changing window bounds or drawing a smaller shell.
-        if self.last_bounds != bounds || self.last_rgn_state.is_some_and(
-            |(l, r, h, _, ct)| {
-                region.0 >= l && region.1 <= r && region.2 <= h && region.4 >= ct
-            },
-        ) {
+        let size_changed = self.last_bounds.2 != px_w || self.last_bounds.3 != px_h;
+        let defer_move = bounds != self.last_bounds && !size_changed && self.topmost_applied;
+        // Clip before changing window bounds or drawing a smaller shell (defer when the
+        // window-relative region belongs to a post-EndDraw move).
+        if !defer_move
+            && (self.last_bounds != bounds
+                || self.last_rgn_state.is_some_and(|(l, r, h, _, ct)| {
+                    region.0 >= l && region.1 <= r && region.2 <= h && region.4 >= ct
+                }))
+        {
             self.sync_window_region(hwnd, region)?;
         }
 
         unsafe {
-            if bounds != self.last_bounds {
+            if bounds != self.last_bounds && !defer_move {
                 let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
-                if self.last_bounds.2 == px_w && self.last_bounds.3 == px_h {
+                if !size_changed {
                     flags |= SWP_NOSIZE;
                 }
                 if self.last_bounds.0 == dst_x && self.last_bounds.1 == dst_y {
@@ -959,9 +1014,8 @@ impl GlassRenderer {
                 self.silk_track.clone_from(&state.live.media.art_key);
             }
         }
-        let (cw, ch) = Self::canvas_size_dips(state);
-        // Keep the fractional center independent of the rounded Win32 region.
-        self.content_left_px = (px_w as f32 - cw * dpi_scale) * 0.5;
+        // Keep the fractional shell left aligned with D2D and composition glass.
+        self.content_left_px = content_left_px;
         let top_offset = Self::posture_top_bleed(state);
         let body_rect = RectF::new(0.0, top_offset, state.anim_w, state.anim_h);
 
@@ -1009,7 +1063,7 @@ impl GlassRenderer {
             // Direct2D draws to an offscreen buffer, but EndDraw presents into
             // the current window region. Finish the draw before revealing a
             // growing region, then immediately present the completed frame.
-            let region_result = if result.is_ok() && self.last_rgn_state != Some(region) {
+            let region_result = if result.is_ok() && !defer_move && self.last_rgn_state != Some(region) {
                 self.rt.Flush(None, None).and_then(|_| self.sync_window_region(hwnd, region))
             } else {
                 Ok(())
@@ -1024,6 +1078,21 @@ impl GlassRenderer {
             }
             result?;
             region_result?;
+            if defer_move {
+                if self.last_rgn_state != Some(region) {
+                    self.sync_window_region(hwnd, region)?;
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    dst_x,
+                    dst_y,
+                    px_w,
+                    px_h,
+                    SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_NOSIZE | SWP_NOZORDER,
+                )?;
+                self.last_bounds = bounds;
+            }
             if use_composited_glass {
                 let (outline, _) = shell::ShellOutline::for_state(state, body_rect, top_offset, drag_fx);
                 let origin_x = dst_x as f32 + self.content_left_px;

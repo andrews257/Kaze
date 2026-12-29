@@ -472,24 +472,27 @@ pub fn target_shell_x_dips(
         };
     }
 
-    let start_x = match anchor {
-        NotchAnchor::CornerLeft => metrics::PUNCH_HOLE_SIDE_PAD,
-        NotchAnchor::CornerRight => {
-            (mon_w_dips - metrics::PUNCH_HOLE_SIDE_PAD - compact_w_dips).max(0.0)
-        }
-        NotchAnchor::Edge => {
-            let cx = notch_center_x(anchor, offset, mon_w_dips, compact_w_dips);
-            let min_x = metrics::EXPANDED_EDGE_PAD;
-            let max_x = (mon_w_dips - metrics::EXPANDED_EDGE_PAD - compact_w_dips).max(min_x);
-            (cx - compact_w_dips * 0.5).clamp(min_x, max_x)
-        }
-    };
-
-    if expand_progress <= 0.001 && (shell_w_dips - compact_w_dips).abs() < 1.0 {
-        return start_x;
+    if expand_progress <= 0.001 {
+        let cx = notch_center_x(anchor, offset, mon_w_dips, shell_w_dips);
+        let min_x = metrics::EXPANDED_EDGE_PAD;
+        let max_x = (mon_w_dips - metrics::EXPANDED_EDGE_PAD - shell_w_dips).max(min_x);
+        return (cx - shell_w_dips * 0.5).clamp(min_x, max_x);
     }
 
     let end_anchor_cx = notch_center_x(anchor, offset, mon_w_dips, compact_w_dips);
+    if expand_progress >= 0.999 {
+        let min_x = metrics::EXPANDED_EDGE_PAD;
+        let max_x = (mon_w_dips - metrics::EXPANDED_EDGE_PAD - shell_w_dips).max(min_x);
+        return (end_anchor_cx - shell_w_dips * 0.5).clamp(min_x, max_x);
+    }
+
+    let start_x = {
+        let cx = notch_center_x(anchor, offset, mon_w_dips, compact_w_dips);
+        let min_x = metrics::EXPANDED_EDGE_PAD;
+        let max_x = (mon_w_dips - metrics::EXPANDED_EDGE_PAD - compact_w_dips).max(min_x);
+        (cx - compact_w_dips * 0.5).clamp(min_x, max_x)
+    };
+
     let end_min_x = metrics::EXPANDED_EDGE_PAD;
     let end_max_x = (mon_w_dips - metrics::EXPANDED_EDGE_PAD - final_panel_w_dips).max(end_min_x);
     let end_x = (end_anchor_cx - final_panel_w_dips * 0.5).clamp(end_min_x, end_max_x);
@@ -662,5 +665,113 @@ mod tests {
         drag.update_drag_pointer(mon_w * 0.5 + metrics::CENTER_SNAP_THRESHOLD - 2.0, mon_w, cw, 0.016);
         assert_eq!(drag.preview_anchor, NotchAnchor::Edge);
         assert_eq!(drag.preview_offset, 0.5);
+    }
+
+    #[test]
+    fn compact_lyric_resize_near_edge_never_teleports() {
+        let mon_w = 1920.0;
+        // Left edge: pill is still 360 wide while target lyric jumped to 640.
+        let x_before = target_shell_x_dips(
+            NotchAnchor::Edge,
+            0.0,
+            mon_w,
+            360.0,
+            360.0,
+            360.0,
+            0.0,
+            None,
+        );
+        let x_frame0 = target_shell_x_dips(
+            NotchAnchor::Edge,
+            0.0,
+            mon_w,
+            640.0,
+            360.0,
+            360.0,
+            0.0,
+            None,
+        );
+        assert!((x_before - metrics::CORNER_EXCLUSION_MARGIN).abs() < 0.01);
+        assert_eq!(x_before, x_frame0);
+
+        // Right edge: outside right edge stays anchored as width springs 360 -> 640.
+        let mut prev_right: Option<f32> = None;
+        for w in [360.0, 420.0, 500.0, 580.0, 640.0] {
+            let x = target_shell_x_dips(
+                NotchAnchor::Edge,
+                1.0,
+                mon_w,
+                640.0,
+                w,
+                w,
+                0.0,
+                None,
+            );
+            let right = x + w;
+            assert!((right - (mon_w - metrics::CORNER_EXCLUSION_MARGIN)).abs() < 0.01);
+            if let Some(pr) = prev_right {
+                assert!((right - pr).abs() < 0.01);
+            }
+            prev_right = Some(right);
+        }
+    }
+
+    #[test]
+    fn expanded_tab_switch_near_edge_is_continuous() {
+        let mon_w = 1920.0;
+        let compact_w = 172.0;
+        for offset in [0.0, 0.25, 0.75, 1.0] {
+            // Narrow -> wide: frame 0 (still 540 wide) must not jump when final_panel_w jumps to 760.
+            let x_settled_narrow = target_shell_x_dips(
+                NotchAnchor::Edge,
+                offset,
+                mon_w,
+                compact_w,
+                540.0,
+                540.0,
+                1.0,
+                None,
+            );
+            let x_frame0_wide = target_shell_x_dips(
+                NotchAnchor::Edge,
+                offset,
+                mon_w,
+                compact_w,
+                540.0,
+                760.0,
+                1.0,
+                None,
+            );
+            assert!(
+                (x_settled_narrow - x_frame0_wide).abs() < 0.001,
+                "offset={offset}: narrow->wide frame 0 jumped {x_settled_narrow} -> {x_frame0_wide}"
+            );
+
+            // Wide -> narrow: frame 0 (still 760 wide) must not jump when final_panel_w jumps to 540.
+            let x_settled_wide = target_shell_x_dips(
+                NotchAnchor::Edge,
+                offset,
+                mon_w,
+                compact_w,
+                760.0,
+                760.0,
+                1.0,
+                None,
+            );
+            let x_frame0_narrow = target_shell_x_dips(
+                NotchAnchor::Edge,
+                offset,
+                mon_w,
+                compact_w,
+                760.0,
+                540.0,
+                1.0,
+                None,
+            );
+            assert!(
+                (x_settled_wide - x_frame0_narrow).abs() < 0.001,
+                "offset={offset}: wide->narrow frame 0 jumped {x_settled_wide} -> {x_frame0_narrow}"
+            );
+        }
     }
 }

@@ -3412,23 +3412,6 @@ impl ShellOutline {
         }
         out
     }
-
-    /// Axis-aligned bounding box in DIPs.
-    pub(super) fn bounds(&self) -> RectF {
-        let mut min_x = self.start[0];
-        let mut max_x = self.start[0];
-        let mut min_y = self.start[1];
-        let mut max_y = self.start[1];
-        for &(p1, p2, p3) in &self.segments[..self.count] {
-            for p in [p1, p2, p3] {
-                min_x = min_x.min(p[0]);
-                max_x = max_x.max(p[0]);
-                min_y = min_y.min(p[1]);
-                max_y = max_y.max(p[1]);
-            }
-        }
-        RectF::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
-    }
 }
 
 #[cfg(test)]
