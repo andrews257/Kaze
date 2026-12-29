@@ -4499,33 +4499,48 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
     }
 }
 
-fn open_url(url: windows::core::PCWSTR) {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    unsafe {
-        let _ = ShellExecuteW(
-            HWND::default(),
-            windows::core::w!("open"),
-            url,
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
+fn open_url(url: &'static str) {
+    // Never call ShellExecuteW inside a RUNTIME borrow or synchronously on the UI thread:
+    // launching a browser can pump messages back into WndProc and trigger a BorrowMutError
+    // abort, and shell handlers can briefly block.
+    std::thread::spawn(move || {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let _ = ShellExecuteW(
+                None,
+                windows::core::w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+            if hr.is_ok() {
+                CoUninitialize();
+            }
+        }
+    });
 }
 
 fn open_sponsor() {
-    open_url(windows::core::w!("https://github.com/sponsors/andrews257"));
+    open_url("https://github.com/sponsors/andrews257");
 }
 
 #[cfg(feature = "store")]
 fn open_store_listing() {
-    open_url(windows::core::w!("ms-windows-store://pdp/?productid=9MWZGCNFKLJJ"));
+    open_url("ms-windows-store://pdp/?productid=9MWZGCNFKLJJ");
 }
 
 #[cfg(feature = "store")]
 fn open_store_review() {
-    open_url(windows::core::w!("ms-windows-store://review/?productid=9MWZGCNFKLJJ"));
+    open_url("ms-windows-store://review/?productid=9MWZGCNFKLJJ");
 }
 
 unsafe fn toggle_launch_on_startup(rt: &mut Runtime) {
