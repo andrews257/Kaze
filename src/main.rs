@@ -1251,6 +1251,83 @@ unsafe fn msg_mouse_wheel(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let notches = -(delta as f32 / 120.0);
         if !rt.state.settings_open
             && rt.state.active_tab == TabId::Controls
+            && rt.state.controls_view == ControlsSubView::Main
+            && rt.state.active_drag.is_none()
+        {
+            let pos = rt.state.mouse_pos;
+            let over_vol = matches!(
+                (pos, rt.state.volume_slider_rect),
+                (Some((mx, my)), Some(r)) if r.contains(mx, my)
+            );
+            let over_bri = !over_vol
+                && matches!(
+                    (pos, rt.state.brightness_slider_rect),
+                    (Some((mx, my)), Some(r)) if r.contains(mx, my)
+                );
+            if over_vol || over_bri {
+                let now = Instant::now();
+                let new_gesture = rt.state.slider_wheel_is_brightness != over_bri
+                    || now.saturating_duration_since(rt.state.slider_wheel_at).as_millis() > 260;
+                if new_gesture {
+                    rt.state.slider_wheel_accum = 0.0;
+                    rt.state.slider_wheel_is_trackpad = delta.unsigned_abs() % 120 != 0;
+                } else if delta.unsigned_abs() % 120 != 0 {
+                    rt.state.slider_wheel_is_trackpad = true;
+                }
+                rt.state.slider_wheel_is_brightness = over_bri;
+                rt.state.slider_wheel_at = now;
+                // Mouse wheel: scroll up (+delta) increases slider, scroll down (-delta) decreases.
+                // Precision trackpad (default Windows natural scroll): swiping down sends +delta,
+                // so invert the sign for trackpad gestures so finger direction matches the slider.
+                let signed_delta = if rt.state.slider_wheel_is_trackpad {
+                    -(delta as f32)
+                } else {
+                    delta as f32
+                };
+                // 5% per standard wheel notch (delta = 120); accumulates fractional trackpad deltas.
+                rt.state.slider_wheel_accum += (signed_delta / 120.0) * 5.0;
+                let steps = rt.state.slider_wheel_accum.trunc() as i32;
+                if steps != 0 {
+                    rt.state.slider_wheel_accum -= steps as f32;
+                    if over_vol {
+                        let current = if rt.state.live.audio.muted {
+                            0
+                        } else {
+                            (rt.state.live.audio.volume * 100.0).round() as u8
+                        };
+                        let next = (i32::from(current) + steps).clamp(0, 100) as u8;
+                        if next != current {
+                            let vol = next as f32 / 100.0;
+                            rt.state.live.audio.volume = vol;
+                            if next > 0 {
+                                rt.state.live.audio.muted = false;
+                            }
+                            rt.last_volume_sent = vol;
+                            rt.adjustments.stage(AdjustmentKind::Volume, next, None);
+                            rt.adjustments.flush(&rt.worker.tx, now, false);
+                            rt.state.dirty = true;
+                            ensure_anim_timer(rt);
+                        } else {
+                            rt.state.slider_wheel_accum = 0.0;
+                        }
+                    } else if let Some(current) = rt.state.live.controls.brightness {
+                        let next = (i32::from(current) + steps).clamp(0, 100) as u8;
+                        if next != current {
+                            let monitor = brightness_shortcut_target(rt);
+                            rt.state.live.controls.brightness = Some(next);
+                            rt.last_brightness_sent = Some(next);
+                            rt.adjustments.stage(AdjustmentKind::Brightness, next, monitor);
+                            rt.adjustments.flush(&rt.worker.tx, now, false);
+                            rt.state.dirty = true;
+                            ensure_anim_timer(rt);
+                        } else {
+                            rt.state.slider_wheel_accum = 0.0;
+                        }
+                    }
+                }
+            }
+        } else if !rt.state.settings_open
+            && rt.state.active_tab == TabId::Controls
             && rt.state.controls_view == ControlsSubView::AudioPicker
         {
             let pos = rt.state.mouse_pos;
