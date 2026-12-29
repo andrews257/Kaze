@@ -1451,7 +1451,7 @@ pub fn draw_expanded_shell(
     let t = crate::render::smooth(0.0, 1.0, state.spring_tab.value);
     let current = state.panel_view();
     let leaving_prompt = state.previous_view.is_some_and(PanelView::is_prompt);
-    let width = state.anim_w.min(body.w);
+    let width = state.anim_w;
     let dock_alpha = if state.prompt_active() {
         0.0
     } else if leaving_prompt {
@@ -1460,7 +1460,7 @@ pub fn draw_expanded_shell(
         crate::render::smooth(580.0, 675.0, width)
     };
     if dock_alpha > 0.001 {
-        let dock = RectF::new(body.x + (body.w - width) * 0.5, body.y, width, body.h);
+        let dock = RectF::new(0.0, body.y, width, body.h);
         let start = state.hit_regions.len();
         draw_navigation(renderer, state, &tokens.with_alpha(dock_alpha), dock)?;
         if dock_alpha < 0.6 {
@@ -1479,7 +1479,12 @@ pub fn draw_expanded_shell(
         if let Some(old) = state.previous_view.filter(|_| t < 0.999) {
             let start = state.hit_regions.len();
             let (w, h) = state.previous_size;
-            let old_body = RectF::new(body.x + (body.w - w) * 0.5, body.y, w, h);
+            let old_x = match state.config.notch_anchor {
+                crate::config::NotchAnchor::CornerLeft => body.x,
+                crate::config::NotchAnchor::CornerRight => body.x + (body.w - w),
+                crate::config::NotchAnchor::Edge => body.x + (body.w - w) * 0.5,
+            };
+            let old_body = RectF::new(old_x, body.y, w, h);
             let old_content = if old.is_prompt() {
                 old_body.offset(0.0, -6.0 * t)
             } else {
