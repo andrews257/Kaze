@@ -1,14 +1,37 @@
+import {
+    STATS_KV_KEY,
+    VERSION_PATTERN,
+    computeDashboardAnalytics,
+    getGitHubReleasesCached,
+    getLegacyCompatibleStatsFromD1,
+    importStoreAcquisitions,
+    migrateKvBaselineToD1,
+    recordPingEventD1,
+    validatePingPayload,
+} from "./analytics.mjs";
+import {
+    authorizeAdmin,
+    buildSessionCookie,
+    clearSessionCookie,
+    constantTimeEqual,
+    createSessionToken,
+} from "./auth.mjs";
+import {
+    DASHBOARD_CSP,
+    renderDashboardHtml,
+    renderLoginHtml,
+} from "./dashboard.mjs";
+
 const titles = new Map([
     ["bug", "Bug report"],
     ["feedback", "Feedback"],
     ["feature", "Feature suggestion"],
 ]);
 const maxBodyBytes = 16 * 1024;
+const maxImportBodyBytes = 128 * 1024;
 const replyTtlSeconds = 60 * 60 * 24 * 60; // 60 days
 const maxReplyQueryItems = 20;
 const idPattern = /^[0-9a-f]{4}-[0-9a-f]{4}$/;
-const versionPattern = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-[0-9A-Za-z.-]{1,24})?$/;
-const statsKvKey = "stats:versions";
 
 function bytesToHex(bytes) {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -29,28 +52,32 @@ async function sha256Hex(value) {
     return bytesToHex(new Uint8Array(digest));
 }
 
-function constantTimeEqual(a, b) {
-    if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
-        return false;
-    }
-    let diff = 0;
-    for (let i = 0; i < a.length; i += 1) {
-        diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    }
-    return diff === 0;
-}
-
 function jsonResponse(body, status = 200, extraHeaders = {}) {
     return new Response(JSON.stringify(body), {
         status,
         headers: {
             "Content-Type": "application/json",
+            "Cache-Control": "no-store",
             ...extraHeaders,
         },
     });
 }
 
-async function readJson(request) {
+function htmlResponse(html, status = 200, extraHeaders = {}) {
+    return new Response(html, {
+        status,
+        headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": DASHBOARD_CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+            ...extraHeaders,
+        },
+    });
+}
+
+async function readJson(request, limitBytes = maxBodyBytes) {
     const reader = request.body?.getReader();
     if (!reader) return null;
 
@@ -62,7 +89,7 @@ async function readJson(request) {
             const { done, value } = await reader.read();
             if (done) break;
             size += value.byteLength;
-            if (size > maxBodyBytes) {
+            if (size > limitBytes) {
                 await reader.cancel();
                 return null;
             }
@@ -98,6 +125,14 @@ function checkJsonPost(request) {
         return new Response(null, { status: 415 });
     }
     return null;
+}
+
+function isSecureRequest(request) {
+    try {
+        return new URL(request.url).protocol === "https:";
+    } catch {
+        return true;
+    }
 }
 
 async function handleReport(request, env) {
@@ -266,38 +301,50 @@ async function handleFetchReplies(request, env) {
     return jsonResponse({ replies }, 200);
 }
 
-async function handlePing(request, env) {
+async function handlePing(request, env, options = {}) {
     const bad = checkJsonPost(request);
     if (bad) return bad;
 
     const address = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (!(await env.REPORT_LIMIT.limit({ key: address })).success) {
+    if (env.REPORT_LIMIT && !(await env.REPORT_LIMIT.limit({ key: address })).success) {
         return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
-    }
-    if (!env.FEEDBACK_REPLIES) {
-        return new Response(null, { status: 503 });
     }
 
     const body = await readJson(request);
-    const event = body?.event;
-    if (event !== "install" && event !== "update") {
+    const parsed = validatePingPayload(body);
+    if (!parsed.ok) {
         return new Response(null, { status: 400 });
     }
 
+    // Prefer D1 for atomic, deduplicated, date-bucketed analytics.
+    if (env.DB) {
+        try {
+            await recordPingEventD1(env.DB, parsed.event, options.eventDate);
+            return new Response(null, { status: 204 });
+        } catch (err) {
+            console.warn("D1 ping insert failed", { message: err instanceof Error ? err.message : String(err) });
+            return new Response(null, { status: 500 });
+        }
+    }
+
+    // Legacy KV fallback when D1 is not yet bound.
+    if (!env.FEEDBACK_REPLIES) {
+        return new Response(null, { status: 503 });
+    }
     let raw = null;
     try {
-        raw = await env.FEEDBACK_REPLIES.get(statsKvKey);
+        raw = await env.FEEDBACK_REPLIES.get(STATS_KV_KEY);
     } catch {
         return new Response(null, { status: 502 });
     }
     let stats = { installs: {}, versions: {} };
     if (raw) {
         try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === "object") {
+            const existing = JSON.parse(raw);
+            if (existing && typeof existing === "object") {
                 stats = {
-                    installs: parsed.installs && typeof parsed.installs === "object" ? parsed.installs : {},
-                    versions: parsed.versions && typeof parsed.versions === "object" ? parsed.versions : {},
+                    installs: existing.installs && typeof existing.installs === "object" ? existing.installs : {},
+                    versions: existing.versions && typeof existing.versions === "object" ? existing.versions : {},
                 };
             }
         } catch {
@@ -305,49 +352,48 @@ async function handlePing(request, env) {
         }
     }
 
-    if (event === "install") {
-        const version = typeof body?.version === "string" ? body.version.trim() : "";
-        if (!versionPattern.test(version)) {
-            return new Response(null, { status: 400 });
-        }
-        stats.installs[version] = (Number(stats.installs[version]) || 0) + 1;
-        stats.versions[version] = (Number(stats.versions[version]) || 0) + 1;
+    const ev = parsed.event;
+    if (ev.event_type === "install") {
+        if (!VERSION_PATTERN.test(ev.version)) return new Response(null, { status: 400 });
+        stats.installs[ev.version] = (Number(stats.installs[ev.version]) || 0) + 1;
+        stats.versions[ev.version] = (Number(stats.versions[ev.version]) || 0) + 1;
     } else {
-        const from = typeof body?.from === "string" ? body.from.trim() : "";
-        const to = typeof body?.to === "string" ? body.to.trim() : "";
-        if (!versionPattern.test(to) || (from !== "unknown" && !versionPattern.test(from))) {
-            return new Response(null, { status: 400 });
-        }
+        const from = ev.from_version || "unknown";
+        const to = ev.version;
         if (from !== "unknown" && from !== to) {
             const prevCount = Number(stats.versions[from]) || 0;
-            if (prevCount <= 1) {
-                delete stats.versions[from];
-            } else {
-                stats.versions[from] = prevCount - 1;
-            }
+            if (prevCount <= 1) delete stats.versions[from];
+            else stats.versions[from] = prevCount - 1;
         }
         stats.versions[to] = (Number(stats.versions[to]) || 0) + 1;
     }
 
-    await env.FEEDBACK_REPLIES.put(statsKvKey, JSON.stringify(stats));
+    await env.FEEDBACK_REPLIES.put(STATS_KV_KEY, JSON.stringify(stats));
     return new Response(null, { status: 204 });
 }
 
-async function handleStats(request, env) {
+async function handleStats(request, env, options = {}) {
     if (request.method !== "GET") {
         return new Response(null, { status: 405, headers: { Allow: "GET" } });
     }
-    if (!env.FEEDBACK_REPLIES || !env.STATS_SECRET) {
+    if (!env.STATS_SECRET && !(env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD)) {
         return new Response(null, { status: 503 });
     }
 
-    const auth = request.headers.get("Authorization") ?? "";
-    const expected = `Bearer ${env.STATS_SECRET}`;
-    if (!constantTimeEqual(auth, expected)) {
+    const auth = await authorizeAdmin(request, env, options);
+    if (!auth.ok) {
         return new Response(null, { status: 401 });
     }
 
-    const raw = await env.FEEDBACK_REPLIES.get(statsKvKey);
+    if (env.DB) {
+        const stats = await getLegacyCompatibleStatsFromD1(env.DB);
+        return jsonResponse(stats);
+    }
+
+    if (!env.FEEDBACK_REPLIES) {
+        return new Response(null, { status: 503 });
+    }
+    const raw = await env.FEEDBACK_REPLIES.get(STATS_KV_KEY);
     let stats = { installs: {}, versions: {} };
     if (raw) {
         try {
@@ -372,14 +418,151 @@ async function handleStats(request, env) {
     });
 }
 
+async function handleLogin(request, env) {
+    const bad = checkJsonPost(request);
+    if (bad) return bad;
+    if (!env.STATS_SECRET) {
+        return jsonResponse({ error: "STATS_SECRET is not configured." }, 503);
+    }
+    const body = await readJson(request);
+    const provided = typeof body?.secret === "string" ? body.secret : "";
+    if (!constantTimeEqual(provided, env.STATS_SECRET)) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    const token = await createSessionToken(env.STATS_SECRET);
+    return jsonResponse({ ok: true }, 200, {
+        "Set-Cookie": buildSessionCookie(token, { secure: isSecureRequest(request) }),
+    });
+}
+
+async function handleLogout(request) {
+    if (request.method !== "POST") {
+        return new Response(null, { status: 405, headers: { Allow: "POST" } });
+    }
+    return jsonResponse({ ok: true }, 200, {
+        "Set-Cookie": clearSessionCookie({ secure: isSecureRequest(request) }),
+    });
+}
+
+async function handleDashboard(request, env, options = {}) {
+    if (request.method !== "GET") {
+        return new Response(null, { status: 405, headers: { Allow: "GET" } });
+    }
+    const auth = await authorizeAdmin(request, env, options);
+    if (!auth.ok) {
+        return htmlResponse(renderLoginHtml(), 401);
+    }
+    return htmlResponse(renderDashboardHtml({ authMethod: auth.method }), 200);
+}
+
+async function handleAnalyticsApi(request, env, url, options = {}) {
+    if (request.method !== "GET") {
+        return new Response(null, { status: 405, headers: { Allow: "GET" } });
+    }
+    const auth = await authorizeAdmin(request, env, options);
+    if (!auth.ok) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    if (!env.DB) {
+        return jsonResponse({ error: "D1 database binding DB is not configured." }, 503);
+    }
+    const daysParam = Number.parseInt(url.searchParams.get("days") || "30", 10);
+    const days = daysParam === 7 || daysParam === 90 ? daysParam : 30;
+    const data = await computeDashboardAnalytics(env.DB, { days, now: options.now });
+    return jsonResponse(data, 200);
+}
+
+async function handleGitHubReleasesApi(request, env, url, options = {}) {
+    if (request.method !== "GET") {
+        return new Response(null, { status: 405, headers: { Allow: "GET" } });
+    }
+    const auth = await authorizeAdmin(request, env, options);
+    if (!auth.ok) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    if (!env.DB) {
+        return jsonResponse({ error: "D1 database binding DB is not configured." }, 503);
+    }
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    try {
+        const result = await getGitHubReleasesCached(env.DB, {
+            env,
+            forceRefresh,
+            fetchFn: options.fetchFn,
+            nowUnix: options.nowUnix,
+        });
+        return jsonResponse(result, 200);
+    } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : "Failed to fetch GitHub releases." }, 502);
+    }
+}
+
+async function handleStoreAcquisitionsApi(request, env, options = {}) {
+    const auth = await authorizeAdmin(request, env, options);
+    if (!auth.ok) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    if (!env.DB) {
+        return jsonResponse({ error: "D1 database binding DB is not configured." }, 503);
+    }
+
+    if (request.method === "GET") {
+        const res = await env.DB
+            .prepare("SELECT report_date, acquisitions, source, note FROM store_acquisitions ORDER BY report_date DESC")
+            .all();
+        const rows = res?.results ?? [];
+        return jsonResponse({
+            available: rows.length > 0,
+            total_acquisitions: rows.length > 0 ? rows.reduce((s, r) => s + (Number(r.acquisitions) || 0), 0) : null,
+            rows,
+        });
+    }
+
+    const bad = checkJsonPost(request);
+    if (bad) return bad;
+
+    const body = await readJson(request, maxImportBodyBytes);
+    const result = await importStoreAcquisitions(env.DB, body?.rows);
+    if (!result.ok) {
+        return jsonResponse({ error: result.error }, 400);
+    }
+    return jsonResponse({ ok: true, imported: result.imported }, 200);
+}
+
+async function handleMigrateKvApi(request, env, options = {}) {
+    const bad = checkJsonPost(request);
+    if (bad) return bad;
+    const auth = await authorizeAdmin(request, env, options);
+    if (!auth.ok) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    if (!env.DB) {
+        return jsonResponse({ error: "D1 database binding DB is not configured." }, 503);
+    }
+    const result = await migrateKvBaselineToD1(env.DB, env.FEEDBACK_REPLIES, options.importedDate);
+    return jsonResponse(result, 200);
+}
+
+export async function routeRequest(request, env, options = {}) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path === "/report") return handleReport(request, env);
+    if (path === "/replies") return handleFetchReplies(request, env);
+    if (path === "/admin/reply") return handleAdminReply(request, env);
+    if (path === "/ping") return handlePing(request, env, options);
+    if (path === "/stats") return handleStats(request, env, options);
+    if (path === "/dashboard" || path === "/dashboard/") return handleDashboard(request, env, options);
+    if (path === "/api/auth/login") return handleLogin(request, env);
+    if (path === "/api/auth/logout") return handleLogout(request);
+    if (path === "/api/analytics") return handleAnalyticsApi(request, env, url, options);
+    if (path === "/api/github-releases") return handleGitHubReleasesApi(request, env, url, options);
+    if (path === "/api/store-acquisitions") return handleStoreAcquisitionsApi(request, env, options);
+    if (path === "/api/admin/migrate-kv") return handleMigrateKvApi(request, env, options);
+    return new Response(null, { status: 404 });
+}
+
 export default {
     async fetch(request, env) {
-        const path = new URL(request.url).pathname;
-        if (path === "/report") return handleReport(request, env);
-        if (path === "/replies") return handleFetchReplies(request, env);
-        if (path === "/admin/reply") return handleAdminReply(request, env);
-        if (path === "/ping") return handlePing(request, env);
-        if (path === "/stats") return handleStats(request, env);
-        return new Response(null, { status: 404 });
+        return routeRequest(request, env);
     },
 };

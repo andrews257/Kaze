@@ -317,6 +317,10 @@ pub struct AppConfig {
     pub preferred_monitor: Option<String>,
     /// Last app version reported via the one-time anonymous `/ping` counter.
     pub last_reported_version: Option<String>,
+    /// Random per-event ID preserved across retries until the current version ping is acknowledged.
+    /// Cleared immediately on 2xx; never used as a persistent device or user identifier.
+    #[serde(default)]
+    pub pending_ping_event_id: Option<String>,
     /// Last release welcome notice presented to this profile.
     pub last_release_notice: Option<String>,
 }
@@ -354,6 +358,7 @@ impl Default for AppConfig {
             monitor_mode: MonitorMode::FollowActive,
             preferred_monitor: None,
             last_reported_version: None,
+            pending_ping_event_id: None,
             last_release_notice: None,
         }
     }

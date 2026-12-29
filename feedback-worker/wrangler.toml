@@ -17,3 +17,9 @@ simple = { limit = 30, period = 60 }
 [[kv_namespaces]]
 binding = "FEEDBACK_REPLIES"
 id = "9c974e9f2dfb4707a0ea6fba73749dcb"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kaze-analytics"
+database_id = "d3cf41f3-0b17-4fd3-b247-3c3db6e62885"
+migrations_dir = "migrations"

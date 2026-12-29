@@ -813,8 +813,11 @@ impl GlassRenderer {
         } else {
             state.config.notch_offset
         };
+        let allow_settle = anchor == crate::config::NotchAnchor::Edge
+            || (!state.expanded && state.expand_progress <= 0.001
+                && state.notch_drag.is_visual_active() && !state.notch_drag.is_charging());
         let override_cx = (state.notch_drag.is_dragging()
-            || (state.notch_drag.center_initialized
+            || (allow_settle && state.notch_drag.center_initialized
                 && state.notch_drag.current_center_x.is_moving(
                     crate::state::notch_center_x(anchor, offset, mon_w_dips, compact_w),
                     0.5,
@@ -948,14 +951,15 @@ impl GlassRenderer {
         let dst_x = x - left;
         let bounds = (dst_x, dst_y, px_w, px_h);
         let drag_fx = Self::is_drag_fx_active(state);
-        let is_punch_hole = !drag_fx && state.is_corner_mode() && state.anim_w <= 34.0 && state.anim_h <= 34.0;
+        let is_punch_hole = !drag_fx && state.is_corner_mode() && state.anim_w <= 25.0 && state.anim_h <= 25.0;
+        let corner_bloom = !drag_fx && state.is_corner_mode() && state.anim_w < 80.0 && !is_punch_hole;
         let diameter = (16.0 * dpi_scale).round().max(4.0) as i32;
         // Never let Top Notch bleed or the auto-hide slide poke into a monitor stacked above.
         let clip_top = (monitor_rect.top - dst_y).max(0);
         let region = if drag_fx {
             let drag_h = (px_h).min(((state.anim_h + 76.0) * dpi_scale).ceil() as i32);
             (0, px_w, drag_h.max(height), 0, clip_top)
-        } else if is_punch_hole {
+        } else if is_punch_hole || corner_bloom {
             // Do NOT use GDI CreateRoundRectRgn on the tiny circle — GDI HRGN is a 1-bit binary mask
             // with jagged pixel edges. Use a plain rect region + anti-aliased D2D FillEllipse instead.
             let aa_pad = (3.0 * dpi_scale).ceil() as i32;
@@ -969,6 +973,19 @@ impl GlassRenderer {
         } else {
             (left, left + width, height, diameter, clip_top)
         };
+        let crosses_monitor = dst_y < monitor_rect.top && state.monitors.iter().any(|monitor| {
+            monitor.rect.top < monitor_rect.top && monitor.rect.bottom > dst_y
+                && monitor.rect.left < x + width && monitor.rect.right > x
+        });
+        // Native acrylic has its own rounded corners. Only hide it when the shape is
+        // actively deforming (fluid drag / corner bloom / punch-hole). When a monitor
+        // sits directly above, keep live glass and clamp the backdrop top edge below it.
+        let use_native_glass = effective_mode == AppearanceMode::LiquidGlass
+            && !drag_fx && !corner_bloom && !is_punch_hole
+            && dst_y + height > monitor_rect.top;
+        if !use_native_glass {
+            self.hide_backdrop();
+        }
         // Clip before changing window bounds or drawing a smaller shell.
         if self.last_bounds != bounds || self.last_rgn_state.is_some_and(
             |(l, r, h, _, ct)| {
@@ -1060,6 +1077,8 @@ impl GlassRenderer {
                 shell::draw_drag_fluid_shell(self, state, &tokens, body_rect, top_offset, monitor_rect, dpi_scale, x, px_w)
             } else if is_punch_hole {
                 shell::draw_compact_notch(self, state, &tokens, body_rect, false)
+            } else if corner_bloom {
+                self.draw_corner_bloom(state, &tokens, cw, ch, body_rect)
             } else {
                 self.with_clip(RectF::new(0.0, 0.0, cw, ch), || {
                     self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
@@ -1084,45 +1103,20 @@ impl GlassRenderer {
             }
             result?;
             region_result?;
-            let bd_top = dst_y.max(monitor_rect.top);
-            let bd_h = (dst_y + height) - bd_top;
-            if !is_punch_hole && effective_mode == AppearanceMode::LiquidGlass && bd_h > 0 {
+            if use_native_glass {
                 if let Some(backdrop) = self.backdrop.as_mut() {
-                    let bd_bounds = if drag_fx {
-                        let d = &state.notch_drag;
-                        let floating = state.effective_posture() == crate::config::Posture::FloatingPill
-                            || state.posture_anim > 0.55;
-                        if floating {
-                            let lift = d.lift.value.clamp(0.0, 1.2);
-                            let stretch = d.stretch.value.clamp(-1.0, 1.0);
-                            let scale_x = 1.0 + 0.038 * lift + 0.055 * stretch.abs() + 0.04 * d.unlock_flash.clamp(0.0, 1.0);
-                            let scale_y = 1.0 + 0.038 * lift - 0.035 * stretch.abs() + 0.04 * d.unlock_flash.clamp(0.0, 1.0);
-                            let w_dip = state.anim_w * scale_x;
-                            let h_dip = state.anim_h * scale_y;
-                            // Slight inset while rotating so the rectangular DWM backdrop never pokes past corners.
-                            let angle_pad = d.swing_angle.value.abs() * h_dip * 0.65;
-                            let bw = ((w_dip - angle_pad * 2.0) * dpi_scale).round().max(4.0) as i32;
-                            let bh = (h_dip * dpi_scale).round().max(4.0) as i32;
-                            let cx = x + width / 2;
-                            let cy = dst_y + ((state.anim_h * 0.5 + lift * 2.5) * dpi_scale).round() as i32;
-                            (cx - bw / 2, (cy - bh / 2).max(monitor_rect.top), bw, bh)
-                        } else {
-                            let sag = (d.sag.value + d.charge * 1.8 - d.squash.value.clamp(0.0, 1.0) * 1.5).max(0.0);
-                            let shear = d.shear.value.clamp(-14.0, 14.0);
-                            let squash = d.squash.value.clamp(0.0, 1.0);
-                            let shift_px = (-shear * 0.5 * dpi_scale).round() as i32;
-                            let inset_px = (squash * 4.0 * dpi_scale).round() as i32;
-                            let bw = (width - inset_px * 2).max(4);
-                            let bh = (bd_h + (sag * dpi_scale).round() as i32).max(4);
-                            (x + inset_px + shift_px, bd_top, bw, bh)
-                        }
-                    } else {
+                    // Include the same top bleed as Direct2D, so the backdrop's
+                    // upper rounded corners are above the visible screen edge.
+                    // Clamp below the monitor boundary when another display sits above.
+                    let bd_bounds = if crosses_monitor {
+                        let bd_top = dst_y.max(monitor_rect.top);
+                        let bd_h = (dst_y + height) - bd_top;
                         (x, bd_top, width, bd_h)
+                    } else {
+                        (x, dst_y, width, height)
                     };
                     backdrop.sync(hwnd, bd_bounds)?;
                 }
-            } else {
-                self.hide_backdrop();
             }
             let _ = ValidateRect(hwnd, None);
         }
@@ -1513,6 +1507,42 @@ impl GlassRenderer {
         result
     }
 
+    fn draw_corner_bloom(&self, state: &mut AppState, tokens: &ThemeTokens,
+        cw: f32, ch: f32, body: RectF) -> Result<()> {
+        let mix = smooth(25.0, 80.0, body.w);
+        let radius = (body.h * 0.5 + (8.0 - body.h * 0.5) * mix).min(cw * 0.5).min(ch * 0.5);
+        let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch };
+        unsafe {
+            let rounded = self.d2d_factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect, radiusX: radius, radiusY: radius,
+            })?;
+            let geom: windows::Win32::Graphics::Direct2D::ID2D1Geometry = rounded.cast()?;
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(geom)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            self.rt.PushLayer(&params, None);
+            let result = (|| -> Result<()> {
+                let tint = lerp_color(
+                    crate::theme::rgba(16, 19, 27, 0.42 * (1.0 - tokens.oled_t)),
+                    shell::fluid_glass_tint(state, tokens),
+                    mix,
+                );
+                let brush = self.solid_brush(tint)?;
+                self.rt.FillRectangle(&rect, &brush);
+                self.draw_shell_glass_sheen(state, tokens, cw, ch, body)?;
+                self.draw_panel(state, tokens, body)
+            })();
+            self.rt.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            result
+        }
+    }
+
     fn draw_panel(&self, state: &mut AppState, tokens: &ThemeTokens, body: RectF) -> Result<()> {
         let t = state.expand_progress;
         if t <= 0.0 {
@@ -1521,9 +1551,16 @@ impl GlassRenderer {
         let (pw, ph) = state.panel_size();
         // Keep all line breaks, nav widths and column anchors at their destination
         // sizes while the HWND reveals the scene from its top center.
-        let panel = RectF::new((body.w - pw) * 0.5, body.y, pw, ph);
         let (cw, ch) = state.compact_origin;
-        let compact = RectF::new((body.w - cw) * 0.5, body.y, cw, ch);
+        let corner_pad = (metrics::EXPANDED_EDGE_PAD - metrics::PUNCH_HOLE_SIDE_PAD) * (1.0 - t);
+        let (panel_x, compact_x, compact_width) = match state.config.notch_anchor {
+            crate::config::NotchAnchor::CornerLeft => (corner_pad, 0.0, cw.min(body.w)),
+            crate::config::NotchAnchor::CornerRight => (
+                body.w - pw - corner_pad, (body.w - cw).max(0.0), cw.min(body.w)),
+            crate::config::NotchAnchor::Edge => ((body.w - pw) * 0.5, (body.w - cw) * 0.5, cw),
+        };
+        let panel = RectF::new(panel_x, body.y, pw, ph);
+        let compact = RectF::new(compact_x, body.y, compact_width, ch);
         let shared_art = t < 1.0 && state.compact_page() == CompactPage::Media
             && state.active_adjustment().is_none()
             && matches!(state.panel_view(), PanelView::Lyrics(crate::config::LyricsLayout::Split))
@@ -1630,6 +1667,10 @@ impl GlassRenderer {
         ch: f32,
         body: RectF,
     ) -> Result<()> {
+        let radius = if state.is_corner_mode() && body.w < 80.0 {
+            let mix = smooth(25.0, 80.0, body.w);
+            (body.h * 0.5 + (8.0 - body.h * 0.5) * mix).min(cw * 0.5).min(ch * 0.5)
+        } else { 8.0 };
         unsafe {
             let full = RectF::new(0.0, 0.0, cw, ch);
             let sheen_brush = self.vertical_gradient_brush(
@@ -1787,8 +1828,8 @@ impl GlassRenderer {
                     let rim_rect = RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0);
                     let rr = D2D1_ROUNDED_RECT {
                         rect: to_d2d_rect(rim_rect),
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: radius,
+                        radiusY: radius,
                     };
                     self.rt.DrawRoundedRectangle(&rr, &rim, 1.0, None);
                 }
@@ -1804,8 +1845,8 @@ impl GlassRenderer {
                 )?;
                 let inner_rr = D2D1_ROUNDED_RECT {
                     rect: to_d2d_rect(RectF::new(1.5, 1.5, cw - 3.0, ch - 3.0)),
-                    radiusX: 7.0,
-                    radiusY: 7.0,
+                    radiusX: (radius - 1.0).max(1.0),
+                    radiusY: (radius - 1.0).max(1.0),
                 };
                 self.rt.DrawRoundedRectangle(&inner_rr, &inner_rim, 1.0, None);
             }
@@ -1818,8 +1859,8 @@ impl GlassRenderer {
                 let brush = self.solid_brush(sheen)?;
                 let rr = D2D1_ROUNDED_RECT {
                     rect: to_d2d_rect(RectF::new(0.5, 0.5, cw - 1.0, ch - 1.0)),
-                    radiusX: 8.0,
-                    radiusY: 8.0,
+                    radiusX: radius,
+                    radiusY: radius,
                 };
                 self.rt.DrawRoundedRectangle(&rr, &brush, 1.25, None);
             }

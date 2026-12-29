@@ -379,31 +379,77 @@ pub fn fetch_replies(
     Ok(())
 }
 
+/// Compile-time distribution channel reported with anonymous install/update pings.
+pub const DISTRIBUTION_CHANNEL: &str = if cfg!(feature = "store") {
+    "microsoft_store"
+} else {
+    "github"
+};
+
+/// Generates a random 128-bit lowercase hex event ID for retry deduplication.
+/// Uses the OS CSPRNG (`BCryptGenRandom`). Not a persistent device or user ID.
+pub fn generate_ping_event_id() -> String {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; 16];
+    let ok = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok() };
+    if !ok {
+        let nanos = crate::sys::today::now_unix();
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Builds the anonymous `/ping` JSON payload if the current version has not been reported yet.
 pub fn build_version_ping_payload(
     last_reported: Option<&str>,
     config_existed: bool,
     current_version: &str,
 ) -> Option<Value> {
+    build_version_ping_payload_with_meta(last_reported, config_existed, current_version, None, None)
+}
+
+/// Builds the anonymous `/ping` JSON payload with optional per-event deduplication ID and channel.
+pub fn build_version_ping_payload_with_meta(
+    last_reported: Option<&str>,
+    config_existed: bool,
+    current_version: &str,
+    event_id: Option<&str>,
+    channel: Option<&str>,
+) -> Option<Value> {
     if last_reported == Some(current_version) {
         return None;
     }
-    match last_reported {
-        Some(prev) if !prev.trim().is_empty() => Some(json!({
+    let mut payload = match last_reported {
+        Some(prev) if !prev.trim().is_empty() => json!({
             "event": "update",
             "from": prev.trim(),
             "to": current_version,
-        })),
-        _ if config_existed => Some(json!({
+        }),
+        _ if config_existed => json!({
             "event": "update",
             "from": "unknown",
             "to": current_version,
-        })),
-        _ => Some(json!({
+        }),
+        _ => json!({
             "event": "install",
             "version": current_version,
-        })),
+        }),
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(id) = event_id.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("event_id".into(), Value::String(id.to_string()));
+        }
+        if let Some(ch) = channel.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("channel".into(), Value::String(ch.to_string()));
+        }
     }
+    Some(payload)
 }
 
 /// Sends a one-time anonymous install/update version ping on a background thread.
@@ -412,12 +458,19 @@ pub fn send_version_ping_if_needed(
     hwnd: HWND,
     last_reported: Option<&str>,
     config_existed: bool,
+    event_id: Option<&str>,
 ) {
     let Some(host) = HOST else {
         return;
     };
     let current = env!("CARGO_PKG_VERSION");
-    let Some(payload) = build_version_ping_payload(last_reported, config_existed, current) else {
+    let Some(payload) = build_version_ping_payload_with_meta(
+        last_reported,
+        config_existed,
+        current,
+        event_id,
+        Some(DISTRIBUTION_CHANNEL),
+    ) else {
         return;
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
@@ -789,5 +842,42 @@ mod tests {
             Some(json!({ "event": "update", "from": "0.3.0", "to": "0.3.1" }))
         );
         assert_eq!(build_version_ping_payload(Some("0.3.1"), true, "0.3.1"), None);
+    }
+
+    #[test]
+    fn builds_v2_version_ping_payload_with_event_id_and_channel() {
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        assert_eq!(
+            build_version_ping_payload_with_meta(None, false, "0.4.0", Some(id), Some("github")),
+            Some(json!({
+                "event": "install",
+                "version": "0.4.0",
+                "event_id": id,
+                "channel": "github",
+            }))
+        );
+        assert_eq!(
+            build_version_ping_payload_with_meta(
+                Some("0.3.3"),
+                true,
+                "0.4.0",
+                Some(id),
+                Some("microsoft_store"),
+            ),
+            Some(json!({
+                "event": "update",
+                "from": "0.3.3",
+                "to": "0.4.0",
+                "event_id": id,
+                "channel": "microsoft_store",
+            }))
+        );
+        assert_eq!(
+            build_version_ping_payload_with_meta(Some("0.4.0"), true, "0.4.0", Some(id), Some("github")),
+            None
+        );
+        let generated = generate_ping_event_id();
+        assert_eq!(generated.len(), 32);
+        assert!(generated.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 }

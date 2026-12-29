@@ -26,14 +26,46 @@ pub fn draw_compact_notch(
         action: HitAction::ExpandPill,
     });
 
-    // S10-style corner punch-hole dot with hairline battery ring when parked idle in a corner.
-    if state.is_punch_hole_idle() || (state.is_corner_mode() && body.w < 54.0) {
-        let dot_alpha = (1.0 - (body.w - metrics::PUNCH_HOLE_DIAMETER) / 30.0).clamp(0.0, 1.0);
-        return renderer.fade(body, dot_alpha, || {
-            draw_corner_punch_hole(renderer, state, tokens, body)
+    // Keep the battery ring at the outside edge while the compact pill blooms inward.
+    if state.is_corner_mode() && body.w < 100.0 {
+        let diameter = body.w.min(body.h).min(metrics::PUNCH_HOLE_DIAMETER);
+        let anchor = if state.notch_drag.is_dragging() {
+            state.notch_drag.preview_anchor
+        } else {
+            state.config.notch_anchor
+        };
+        let x = if anchor == crate::config::NotchAnchor::CornerRight {
+            body.x + body.w - diameter
+        } else {
+            body.x
+        };
+        let dot = RectF::new(x, body.y + (body.h - diameter) * 0.5, diameter, diameter);
+        let dot_alpha = 1.0 - crate::render::smooth(25.0, 76.0, body.w);
+        let standalone = state.anim_w <= 25.0 && state.anim_h <= 25.0
+            && !GlassRenderer::is_drag_fx_active(state);
+        renderer.fade(dot, dot_alpha, || {
+            draw_corner_punch_hole(renderer, state, tokens, dot, standalone)
+        })?;
+        let content_alpha = crate::render::smooth(42.0, 100.0, body.w);
+        let hit_start = state.hit_regions.len();
+        let result = renderer.fade(body, content_alpha, || {
+            draw_compact_contents(renderer, state, tokens, body, shared_art)
         });
+        if content_alpha < 0.85 {
+            state.hit_regions.truncate(hit_start);
+        }
+        return result;
     }
+    draw_compact_contents(renderer, state, tokens, body, shared_art)
+}
 
+fn draw_compact_contents(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    shared_art: bool,
+) -> Result<()> {
     if let Some(feedback) = state.active_adjustment() {
         let alpha = feedback.alpha(Instant::now()) * ((body.w - 100.0) / 90.0).clamp(0.0, 1.0);
         let width = body.w.min(metrics::COMPACT_ADJUSTMENT_WIDTH);
@@ -2429,6 +2461,7 @@ fn draw_corner_punch_hole(
     state: &AppState,
     tokens: &ThemeTokens,
     body: RectF,
+    draw_background: bool,
 ) -> Result<()> {
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_SIZE_F,
@@ -2448,29 +2481,31 @@ fn draw_corner_punch_hole(
     let glass = 1.0 - oled;
 
     unsafe {
-        // Pure anti-aliased Direct2D circular shell (no jagged 1-bit GDI region mask).
-        let bg_col = lerp_color(rgba(0, 0, 0, 1.0), rgba(16, 19, 27, 0.90), glass);
-        let bg_brush = renderer.solid_brush(bg_col)?;
-        renderer.rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: outer_r,
-                radiusY: outer_r,
-            },
-            &bg_brush,
-        );
-        if glass > 0.05 {
-            let rim_brush = renderer.solid_brush(rgba(255, 255, 255, 0.14 * glass))?;
-            renderer.rt.DrawEllipse(
+        if draw_background {
+            // Pure anti-aliased Direct2D circular shell (no jagged 1-bit GDI region mask).
+            let bg_col = lerp_color(rgba(0, 0, 0, 1.0), rgba(16, 19, 27, 0.90), glass);
+            let bg_brush = renderer.solid_brush(bg_col)?;
+            renderer.rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: outer_r - 0.4,
-                    radiusY: outer_r - 0.4,
+                    radiusX: outer_r,
+                    radiusY: outer_r,
                 },
-                &rim_brush,
-                0.8,
-                None,
+                &bg_brush,
             );
+            if glass > 0.05 {
+                let rim_brush = renderer.solid_brush(rgba(255, 255, 255, 0.14 * glass))?;
+                renderer.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: outer_r - 0.4,
+                        radiusY: outer_r - 0.4,
+                    },
+                    &rim_brush,
+                    0.8,
+                    None,
+                );
+            }
         }
 
         let power = &state.live.power;
@@ -2522,13 +2557,13 @@ fn draw_corner_punch_hole(
             let ey = cy + r * end_ang.sin();
             if let Ok(geom) = renderer.d2d_factory.CreatePathGeometry() {
                 if let Ok(sink) = geom.Open() {
-                    sink.BeginFigure(
-                        D2D_POINT_2F { x: sx, y: sy },
-                        D2D1_FIGURE_BEGIN_HOLLOW,
-                    );
+                    sink.BeginFigure(D2D_POINT_2F { x: sx, y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
                     sink.AddArc(&D2D1_ARC_SEGMENT {
                         point: D2D_POINT_2F { x: ex, y: ey },
-                        size: D2D_SIZE_F { width: r, height: r },
+                        size: D2D_SIZE_F {
+                            width: r,
+                            height: r,
+                        },
                         rotationAngle: 0.0,
                         sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                         arcSize: if pct > 0.5 {
@@ -2550,6 +2585,28 @@ fn draw_corner_punch_hole(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Match the resting smoked glass translucency while the vector silhouette is deforming.
+/// Kept light because `tokens.shell_sheen_top/bottom` is drawn immediately over it.
+pub(super) fn fluid_glass_tint(state: &AppState, tokens: &ThemeTokens) -> D2D1_COLOR_F {
+    let alpha = 0.14 + state.frost_anim.clamp(0.0, 1.0) * 0.22;
+    rgba(10, 12, 16, alpha * (1.0 - tokens.oled_t.clamp(0.0, 1.0)))
+}
+
+fn draw_fluid_media_glow(
+    renderer: &GlassRenderer, state: &AppState, tokens: &ThemeTokens, body: RectF,
+) -> Result<()> {
+    if state.live.media.active && !state.is_battery_banner_active() && !state.is_focus_banner_active() {
+        let color = renderer.cached_art_glow.unwrap_or(tokens.accent);
+        let alpha = 0.22 + tokens.oled_t.clamp(0.0, 1.0) * 0.08;
+        renderer.draw_radial_glow(
+            body.x + 26.0, body.y + body.h * 0.5, (body.w * 0.45).max(80.0),
+            (body.h * 0.85).max(40.0), D2D1_COLOR_F { a: alpha, ..color },
+            D2D1_COLOR_F { a: 0.0, ..color },
+        )?;
     }
     Ok(())
 }
@@ -2749,6 +2806,8 @@ fn draw_mercury_surf_shell(
             tokens.shell_sheen_top,
             tokens.shell_sheen_bottom,
         )?;
+        let tint = renderer.solid_brush(fluid_glass_tint(state, tokens))?;
+        renderer.rt.FillGeometry(&fill_geom, &tint, None);
         renderer.rt.FillGeometry(&fill_geom, &fill_brush, None);
 
         // Clip highlight band, grain texture, and all internal content to the exact liquid silhouette.
@@ -2801,7 +2860,8 @@ fn draw_mercury_surf_shell(
                 }
             }
         }
-        let res = draw_compact_notch(renderer, state, tokens, content_body, false);
+        let res = draw_fluid_media_glow(renderer, state, tokens, content_body)
+            .and_then(|_| draw_compact_notch(renderer, state, tokens, content_body, false));
         renderer.rt.PopLayer();
         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
         res
@@ -2956,15 +3016,11 @@ fn draw_tethered_gel_shell(
     // Exact same smoked Liquid Glass sheen, highlight band & micro-grain as the resting shell
     // so live DWM Acrylic blur shows through seamlessly from rest → hold → drag → settle.
     let no_rim = rgba(0, 0, 0, 0.0);
-    let res = renderer
-        .draw_glass_card(
-            pill_rect,
-            radius,
-            tokens.shell_sheen_top,
-            tokens.shell_sheen_bottom,
-            no_rim,
-            no_rim,
-        )
+    let res = renderer.draw_rounded_card(pill_rect, radius, fluid_glass_tint(state, tokens), None)
+        .and_then(|_| renderer.draw_glass_card(
+            pill_rect, radius, tokens.shell_sheen_top, tokens.shell_sheen_bottom,
+            no_rim, no_rim,
+        ))
         .and_then(|_| {
             let content_body = RectF::new(
                 cx - body.w * 0.5,
@@ -3026,8 +3082,8 @@ fn draw_tethered_gel_shell(
                                 }
                             }
                         }
-                        let inner_res =
-                            draw_compact_notch(renderer, state, tokens, content_body, false);
+                        let inner_res = draw_fluid_media_glow(renderer, state, tokens, content_body)
+                            .and_then(|_| draw_compact_notch(renderer, state, tokens, content_body, false));
                         renderer.rt.PopLayer();
                         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
                         return inner_res;

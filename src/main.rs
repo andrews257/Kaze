@@ -469,8 +469,11 @@ unsafe extern "system" fn wnd_proc(
             RUNTIME.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     let current = env!("CARGO_PKG_VERSION");
-                    if rt.state.config.last_reported_version.as_deref() != Some(current) {
+                    if rt.state.config.last_reported_version.as_deref() != Some(current)
+                        || rt.state.config.pending_ping_event_id.is_some()
+                    {
                         rt.state.config.last_reported_version = Some(current.to_string());
+                        rt.state.config.pending_ping_event_id = None;
                         rt.state.config.save();
                     }
                 }
@@ -752,12 +755,20 @@ unsafe extern "system" fn wnd_proc(
 }
 
 unsafe fn msg_create(hwnd: HWND) -> LRESULT {
-    let (cfg, config_existed) = AppConfig::load_with_meta();
-    feedback::send_version_ping_if_needed(
-        hwnd,
-        cfg.last_reported_version.as_deref(),
-        config_existed,
-    );
+    let (mut cfg, config_existed) = AppConfig::load_with_meta();
+    let current_ver = env!("CARGO_PKG_VERSION");
+    if feedback::configured() && cfg.last_reported_version.as_deref() != Some(current_ver) {
+        if cfg.pending_ping_event_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            cfg.pending_ping_event_id = Some(feedback::generate_ping_event_id());
+            cfg.save();
+        }
+        feedback::send_version_ping_if_needed(
+            hwnd,
+            cfg.last_reported_version.as_deref(),
+            config_existed,
+            cfg.pending_ping_event_id.as_deref(),
+        );
+    }
     sync_startup_registration(cfg.launch_on_startup);
     let init_weather = WeatherSource::from_config(&cfg);
     let init_clip = cfg.clipboard_enabled;

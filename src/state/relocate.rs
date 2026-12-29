@@ -453,9 +453,23 @@ pub fn target_shell_x_dips(
     override_center_x: Option<f32>,
 ) -> f32 {
     if let Some(cx) = override_center_x {
-        let min_x = metrics::EXPANDED_EDGE_PAD;
-        let max_x = (mon_w_dips - metrics::EXPANDED_EDGE_PAD - shell_w_dips).max(min_x);
+        let pad = if anchor == NotchAnchor::Edge { metrics::EXPANDED_EDGE_PAD } else { metrics::PUNCH_HOLE_SIDE_PAD };
+        let min_x = pad;
+        let max_x = (mon_w_dips - pad - shell_w_dips).max(min_x);
         return (cx - shell_w_dips * 0.5).clamp(min_x, max_x);
+    }
+
+    // Both directions share the same outside edge throughout a corner morph.
+    if anchor != NotchAnchor::Edge {
+        let pad = metrics::PUNCH_HOLE_SIDE_PAD
+            + (metrics::EXPANDED_EDGE_PAD - metrics::PUNCH_HOLE_SIDE_PAD)
+                * expand_progress.clamp(0.0, 1.0);
+        let max_x = (mon_w_dips - shell_w_dips).max(0.0);
+        return match anchor {
+            NotchAnchor::CornerLeft => pad.min(max_x),
+            NotchAnchor::CornerRight => (max_x - pad).max(0.0),
+            NotchAnchor::Edge => unreachable!(),
+        };
     }
 
     let start_x = match anchor {
@@ -589,6 +603,31 @@ mod tests {
             None,
         );
         assert!((center_x - (mon_w - exp_w) * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn corner_bloom_and_expansion_keep_the_outside_edge_anchored() {
+        let monitor = 1920.0;
+        for width in [24.0, 76.0, 172.0, 400.0] {
+            let left = target_shell_x_dips(
+                NotchAnchor::CornerLeft, 0.0, monitor, 24.0, width, width, 0.0, None,
+            );
+            let right = target_shell_x_dips(
+                NotchAnchor::CornerRight, 1.0, monitor, 24.0, width, width, 0.0, None,
+            );
+            assert_eq!(left, metrics::PUNCH_HOLE_SIDE_PAD);
+            assert!((right + width - (monitor - metrics::PUNCH_HOLE_SIDE_PAD)).abs() < 0.01);
+        }
+        for progress in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            let width = 24.0 + 706.0 * progress;
+            let opening = target_shell_x_dips(
+                NotchAnchor::CornerRight, 1.0, monitor, 24.0, width, 730.0, progress, None,
+            );
+            let closing = target_shell_x_dips(
+                NotchAnchor::CornerRight, 1.0, monitor, 24.0, width, width, progress, None,
+            );
+            assert_eq!(opening, closing);
+        }
     }
 
     #[test]
