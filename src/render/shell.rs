@@ -2870,6 +2870,31 @@ fn draw_mercury_surf_shell(
             .and_then(|_| draw_compact_notch(renderer, state, tokens, content_body, false));
         renderer.rt.PopLayer();
         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+
+        // Preserve the idle notch's subtle optical glass side/edge reflection (Liquid Glass only,
+        // open path so the top screen edge stays completely seamless with zero top outline).
+        if glass > 0.005 && (tokens.rim_top.a > 0.002 || tokens.rim_outer.a > 0.002) {
+            let rim_geom = renderer.d2d_factory.CreatePathGeometry()?;
+            let rim_sink = rim_geom.Open()?;
+            rim_sink.BeginFigure(
+                p_start,
+                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            rim_sink.AddBezier(&seg1);
+            rim_sink.AddBezier(&seg2);
+            rim_sink.AddBezier(&seg3);
+            rim_sink.AddBezier(&seg4);
+            rim_sink.AddBezier(&seg5);
+            rim_sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            rim_sink.Close()?;
+            let rim_brush = renderer.vertical_gradient_brush(
+                y0,
+                y_bot,
+                tokens.rim_top,
+                tokens.rim_outer,
+            )?;
+            renderer.rt.DrawGeometry(&rim_geom, &rim_brush, 1.0, None);
+        }
         res
     }
 }
@@ -3099,6 +3124,27 @@ fn draw_tethered_gel_shell(
                             .and_then(|_| draw_compact_notch(renderer, state, tokens, content_body, false));
                         renderer.rt.PopLayer();
                         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                        // Preserve the idle pill's subtle optical glass edge reflection (Liquid Glass only).
+                        if glass > 0.005 && (tokens.rim_top.a > 0.002 || tokens.rim_outer.a > 0.002) {
+                            if let Ok(rim_brush) = renderer.vertical_gradient_brush(
+                                pill_rect.y,
+                                pill_rect.y + pill_rect.h,
+                                tokens.rim_top,
+                                tokens.rim_outer,
+                            ) {
+                                let outer_rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                                    rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                        left: pill_rect.x + 0.5,
+                                        top: pill_rect.y + 0.5,
+                                        right: pill_rect.x + pill_rect.w - 0.5,
+                                        bottom: pill_rect.y + pill_rect.h - 0.5,
+                                    },
+                                    radiusX: (radius - 0.5).max(1.0),
+                                    radiusY: (radius - 0.5).max(1.0),
+                                };
+                                renderer.rt.DrawRoundedRectangle(&outer_rr, &rim_brush, 1.0, None);
+                            }
+                        }
                         return inner_res;
                     }
                 }
