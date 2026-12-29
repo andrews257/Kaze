@@ -1455,9 +1455,9 @@ pub fn draw_expanded_shell(
     let dock_alpha = if state.prompt_active() {
         0.0
     } else if leaving_prompt {
-        t * crate::render::smooth(580.0, 675.0, width)
+        t * crate::render::smooth(340.0, 520.0, width)
     } else {
-        crate::render::smooth(580.0, 675.0, width)
+        crate::render::smooth(340.0, 520.0, width)
     };
     if dock_alpha > 0.001 {
         let dock = RectF::new(0.0, body.y, width, body.h);

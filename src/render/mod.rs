@@ -960,16 +960,6 @@ impl GlassRenderer {
         }
         let size_changed = self.last_bounds.2 != px_w || self.last_bounds.3 != px_h;
         let defer_move = bounds != self.last_bounds && !size_changed && self.topmost_applied;
-        // Clip before changing window bounds or drawing a smaller shell (defer when the
-        // window-relative region belongs to a post-EndDraw move).
-        if !defer_move
-            && (self.last_bounds != bounds
-                || self.last_rgn_state.is_some_and(|(l, r, h, _, ct)| {
-                    region.0 >= l && region.1 <= r && region.2 <= h && region.4 >= ct
-                }))
-        {
-            self.sync_window_region(hwnd, region)?;
-        }
 
         unsafe {
             if bounds != self.last_bounds && !defer_move {
@@ -1060,11 +1050,19 @@ impl GlassRenderer {
                         .and_then(|_| self.draw_panel(state, &tokens, body_rect))
                 })
             };
-            // Direct2D draws to an offscreen buffer, but EndDraw presents into
-            // the current window region. Finish the draw before revealing a
-            // growing region, then immediately present the completed frame.
-            let region_result = if result.is_ok() && !defer_move && self.last_rgn_state != Some(region) {
-                self.rt.Flush(None, None).and_then(|_| self.sync_window_region(hwnd, region))
+            // Commit the expanding GPU blur shape before EndDraw presents so DWM
+            // never shows a smaller stale backdrop inside the larger new frame.
+            let sync_backdrop_before_present = use_composited_glass && !defer_move && state.expanded;
+            let backdrop_result = if result.is_ok() && sync_backdrop_before_present {
+                let (outline, _) = shell::ShellOutline::for_state(state, body_rect, top_offset, drag_fx);
+                let origin_x = dst_x as f32 + self.content_left_px;
+                let origin_y = dst_y as f32;
+                let pts = outline.points(dpi_scale, origin_x, origin_y);
+                if let Some(backdrop) = self.backdrop.as_mut() {
+                    backdrop.sync(hwnd, outline, pts, monitor_rect, dpi_scale, origin_x, origin_y)
+                } else {
+                    Ok(())
+                }
             } else {
                 Ok(())
             };
@@ -1077,11 +1075,13 @@ impl GlassRenderer {
                 return Err(err);
             }
             result?;
-            region_result?;
+            backdrop_result?;
+            // Update the HRGN strictly after EndDraw so collapse clears outer pixels
+            // before shrinking and expand never uncovers stale prior-frame strips.
+            if self.last_rgn_state != Some(region) {
+                self.sync_window_region(hwnd, region)?;
+            }
             if defer_move {
-                if self.last_rgn_state != Some(region) {
-                    self.sync_window_region(hwnd, region)?;
-                }
                 SetWindowPos(
                     hwnd,
                     HWND::default(),
@@ -1093,7 +1093,7 @@ impl GlassRenderer {
                 )?;
                 self.last_bounds = bounds;
             }
-            if use_composited_glass {
+            if use_composited_glass && !sync_backdrop_before_present {
                 let (outline, _) = shell::ShellOutline::for_state(state, body_rect, top_offset, drag_fx);
                 let origin_x = dst_x as f32 + self.content_left_px;
                 let origin_y = dst_y as f32;
