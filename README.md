@@ -34,7 +34,7 @@ Collapsed, it is a tiny clock, battery, now-playing, focus-countdown, or live-ag
 
 </div>
 
-> **v0.4.0** adds a redesigned **Today → Live** dashboard for coding agents, session-aware approval cards, adaptive telemetry and timeline **Details**, hoverable rate-limit reset tooltips, spring-driven transitions, and 1-click **Settings → Integrations** — alongside everything Kaze already does. Every bug report and suggestion is welcome, even the smallest one.
+> **v0.4.1** adds click-and-hold drag placement along the top edge and corners with magnetic center snapping, a redesigned **Today → Live** dashboard for coding agents, session-aware approval cards, adaptive telemetry and timeline **Details**, hoverable rate-limit reset tooltips, spring-driven transitions, and 1-click **Settings → Integrations** — alongside everything Kaze already does. Every bug report and suggestion is welcome, even the smallest one.
 
 <div align="center">
 <img src="docs/screenshots/lyrics-glass.png" alt="Kaze in Liquid Glass mode showing synced lyrics" width="820">
@@ -64,7 +64,7 @@ Collapsed, it is a tiny clock, battery, now-playing, focus-countdown, or live-ag
 ## Highlights
 
 - **Fully native.** Written in Rust on Win32 with Direct2D and DirectWrite. No Electron, no WebView2, no browser engine.
-- **Tiny.** The v0.4.0 executable is about **2.2 MB** and its installer is about **3.0 MB**. The main dependencies are `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
+- **Tiny.** The v0.4.1 executable is about **2.2 MB** and its installer is about **2.9 MB**. The main dependencies are `serde`, `serde_json`, `semver`, `windows`, and `windows-core`.
 - **Fluid, spring-driven motion.** Curved damped harmonic springs, tactile hover/press feedback, stretchy selection pills, eased gauges and rings, and reactive audio visuals across the notch and expanded hub.
 - **Light on memory.** Lazy thumbnail loading, shared image data, bounded caches, ambient pacing for idle blobs, and releasing expanded-panel graphics resources when returning to the compact notch.
 - **Per-user install.** No admin rights and no UAC prompt. Statically linked, so no Visual C++ Redistributable is needed.
@@ -137,8 +137,6 @@ Recommended for **faster updates** (releases go live immediately with in-app upd
 Install [Kaze for Desktop from the Microsoft Store](https://apps.microsoft.com/detail/9MWZGCNFKLJJ) if you prefer a verified install with no SmartScreen prompt and automatic background updates. Updates arrive slightly later than GitHub due to Store certification, and checking for updates in **Settings → Updates** opens the Store page directly.
 
 > **SmartScreen warning:** Unsigned Kaze executables may trigger Windows SmartScreen or Defender on download or first launch. Choose **More info → Run anyway** if you trust the source. You can also [build it yourself](#build-from-source).
->
-> **Code signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application submitted for upcoming signed releases).
 
 **Requirements:** Windows 10 or 11, x64. Windows 11 is recommended, since some visuals (rounded corners, Segoe UI Variable fonts) are Windows 11 features. Kaze falls back gracefully on Windows 10.
 
@@ -164,6 +162,7 @@ After updating, a one-time **What's new** card greets you on the next expansion 
         <li><b>Focus &amp; live-agent pages</b> show the running <i>or paused</i> focus/break countdown (only clearing on reset or completion) and active coding-agent sessions. Scroll on the compact notch to cycle pages using an <b>iOS-style 5-dot sliding indicator</b> with faded overflow edge dots.</li>
         <li><b>Approval banners</b> surface pending agent permissions directly in the notch so you can allow or deny without leaving your window.</li>
         <li><b>Adjustment feedback</b> briefly shows the brightness or volume level when you use the keyboard or trackpad shortcuts, even when the notch would otherwise be hidden.</li>
+        <li><b>Click &amp; hold to drag anywhere:</b> hold the compact notch or floating pill to move it along the top edge or into the left/right corners, with magnetic center snapping and a subtle centerline cue.</li>
         <li>Grows slightly on hover.</li>
       </ul>
     </td>
@@ -191,6 +190,7 @@ After updating, a one-time **What's new** card greets you on the next expansion 
 - **Bluetooth picker:** see connected, paired and nearby devices, then pair, connect or disconnect.
 - **Audio picker** has separate, independently scrollable output and microphone columns, animated active-device highlights, horizontal level sliders, mute controls, and default-device switching. The microphone column includes a live input meter when available.
 - **Brightness** supports laptop panels and compatible external monitors via WMI, LCD IOCTL or DDC/CI, with a D1 / D2 display selector when multiple supported monitors are connected. Shows `N/A` where the hardware does not support control.
+- **Scrollable sliders** let you adjust volume, mic, and brightness with your scroll wheel or trackpad right over the sliders.
 - **Keyboard and touchpad shortcuts** adjust brightness and volume from anywhere, with on-screen level feedback. See [Adjustment shortcuts](#adjustment-shortcuts).
 - **Stay Awake** prevents system sleep while enabled and Kaze is running. Switch **Screen: Auto** to **Screen: On** to also prevent the display from sleeping.
 - **Unavailable controls** for Wi-Fi or Bluetooth are muted and non-interactive when Windows cannot provide their state.
@@ -358,7 +358,7 @@ Open Settings from the gear icon or the tray menu.
 
 - **Appearance** contains the *Top Notch* and *Floating Pill* postures, the *Liquid Glass* and *OLED Black* themes, the Glass Frost slider for Liquid Glass, the **Lyrics backdrop** toggle (*Aura* or *Silk*), and accent colors. Pick a preset, enter a custom `#RRGGBB` value, or use your wallpaper color.
 - **Behavior** contains the Smart hide, Always visible, and Auto-hide modes, the live fullscreen detector, Windows startup toggle, lyric lookups toggle, focus timer completion sound toggle, global toggle hotkey, brightness/volume keyboard shortcuts and trackpad edge gestures, and multi-monitor placement (*Follow cursor & active monitor*, *Primary*, or pinned to a specific display).
-- **Integrations** connects supported coding agents (Claude, Codex, Antigravity, Cursor, Gemini, Copilot, Windsurf) with live connection status, persisted green `Verified` badges, stale-path `Repair`, previews, and a copyable PowerShell snippet for Terminal/IPC alerts.
+- **Integrations** connects supported coding agents (Claude, Codex, Antigravity, Cursor, Gemini, Copilot, Windsurf) with live connection status, persisted green `Verified` badges, stale-path `Repair`, previews, a toggle to turn live coding agents off anytime, and a copyable PowerShell snippet for Terminal/IPC alerts.
 - **Privacy** contains the weather master toggle, IP-based location (off by default), city search with autocomplete, and clipboard history. Use **Clear unpinned history** to keep pinned clips while removing the rest.
 - **Feedback** lets you explicitly send reports, read developer replies, acknowledge unread messages, and save reports in your history. See [Feedback](#feedback) above.
 - **Updates** shows the installed version, lets you reopen **What's new**, toggle automatic update checks, check manually, install a release, or postpone it.
@@ -446,7 +446,7 @@ Settings, clipboard history (off by default), to-dos, shelf paths, app lists, sy
 cargo build --release --locked
 ```
 
-The output is `target\release\kaze.exe`. Run the automated tests with `cargo test --release --locked` (currently 123 passing unit tests).
+The output is `target\release\kaze.exe`. Run the automated tests with `cargo test --release --locked` (currently 137 passing unit tests).
 
 **Build the installer**
 
@@ -454,14 +454,14 @@ The output is `target\release\kaze.exe`. Run the automated tests with `cargo tes
 .\installer\build_installer.ps1
 ```
 
-The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`. A Git tag matching the `Cargo.toml` version must exist on `HEAD`.
+The output is `dist\Kaze-Setup-<tag>.exe` and `dist\Kaze-Setup-<tag>.exe.sha256`. Defaults to `v<version>` from `Cargo.toml`; if a Git tag points to `HEAD`, it must match the `Cargo.toml` version.
 
 ---
 
 ## Known limitations
 
 - Windows only, and x64 only.
-- Direct GitHub executables are **unsigned**, so expect a SmartScreen warning until SignPath signing ships. (The [Microsoft Store](https://apps.microsoft.com/detail/9MWZGCNFKLJJ) install avoids this.) The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
+- Direct GitHub executables are **unsigned**, so expect a SmartScreen warning on download or first launch. (The [Microsoft Store](https://apps.microsoft.com/detail/9MWZGCNFKLJJ) install avoids this.) The built-in updater verifies the asset name, GitHub download URL, `MZ` header, and SHA-256 checksum (`.sha256`) before launching an update.
 - Agent telemetry (tokens, context %, plan progress, rate limits, approvals) depends on what each coding agent emits via hooks or local session files; fields not reported by an agent are cleanly omitted rather than shown as placeholders.
 - Focusing an agent window requires a visible top-level window for that agent (e.g., Codex Desktop or Codex inside a ChatGPT window). Headless CLI-only processes without a visible window cannot be brought to the front.
 - Some features use undocumented Windows behavior and could break after a Windows update: the Acrylic blur, the Night Light toggle and default audio device switching.

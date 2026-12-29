@@ -1575,7 +1575,7 @@ fn draw_release_notice(
     let y = body.y + 18.0;
     let w = body.w - 44.0;
 
-    // Header: Kaze logo badge + v0.4.0 title
+    // Header: Kaze logo badge + v0.4.1 title
     let badge = RectF::new(x, y + 1.0, 40.0, 40.0);
     let logo_cx = badge.x + badge.w * 0.5;
     let logo_cy = badge.y + badge.h * 0.5;
@@ -1606,15 +1606,15 @@ fn draw_release_notice(
         TextAlign::LeftCenter,
     )?;
     renderer.draw_text(
-        "Live coding agents, smoother controls, and bug fixes.",
+        "Live coding agents, drag-to-place, smoother controls, and fixes.",
         &renderer.font_small,
         RectF::new(title_x, y + 22.0, w - 52.0, 18.0),
         t.text_secondary,
         TextAlign::LeftCenter,
     )?;
 
-    // Single structured feature card with 4 hairline-separated rows
-    let card = RectF::new(x, y + 52.0, w, 206.0);
+    // Single structured feature card with 5 hairline-separated rows
+    let card = RectF::new(x, y + 52.0, w, 250.0);
     if t.oled_t < 0.99 {
         renderer.draw_glass_card(card, 13.0, t.card_top, t.card_bottom, t.card_rim_top, t.card_rim_bottom)?;
     }
@@ -1627,10 +1627,14 @@ fn draw_release_notice(
         )?;
     }
 
-    let rows: [(&str, &str); 4] = [
+    let rows: [(&str, &str); 5] = [
         (
             "Live coding agents",
-            "Track active sessions, approvals, tokens, and rate limits right inside the notch.",
+            "Track sessions, approvals, tokens, and rate limits right inside the notch.",
+        ),
+        (
+            "Click & hold to drag anywhere",
+            "Hold the compact notch or pill to move it along the top edge or corners.",
         ),
         (
             "Toggle live agents anytime",
@@ -1642,7 +1646,7 @@ fn draw_release_notice(
         ),
         (
             "Bug fixes & polish",
-            "Fixed several bugs and refined animations for a smoother experience.",
+            "Refined center snapping, animations, and fixed several bugs.",
         ),
     ];
 
@@ -1696,7 +1700,7 @@ fn draw_release_notice(
     renderer.draw_text(
         "Even the smallest bug report or idea helps — share it anytime in Settings › Feedback.",
         &renderer.font_micro,
-        RectF::new(x + 2.0, card.y + card.h + 8.0, w - 4.0, 16.0),
+        RectF::new(x + 2.0, card.y + card.h + 10.0, w - 4.0, 16.0),
         t.text_muted,
         TextAlign::LeftCenter,
     )?;

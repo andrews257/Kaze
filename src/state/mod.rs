@@ -515,7 +515,7 @@ impl PanelView {
     }
 }
 
-pub const RELEASE_NOTICE_VERSION: &str = "0.4.0";
+pub const RELEASE_NOTICE_VERSION: &str = "0.4.1";
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
@@ -2088,7 +2088,7 @@ impl AppState {
 
     pub fn panel_size(&self) -> (f32, f32) {
         if self.release_notice_active {
-            (560.0, 356.0)
+            (560.0, 412.0)
         } else if self.update_prompt_active {
             (460.0, 152.0)
         } else if self.settings_open {

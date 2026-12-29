@@ -9,7 +9,7 @@
   <Identity
     Name="drewstudio.KazeforDesktop"
     Publisher="CN=DE01EA3D-0770-4E5F-A855-6B3AEDC67920"
-    Version="0.4.0.0"
+    Version="0.4.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
