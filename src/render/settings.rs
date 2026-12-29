@@ -49,10 +49,14 @@ pub fn draw_settings_view(
     renderer.draw_text(
         section.label(),
         &renderer.font_big,
-        RectF::new(x, content.y, w, 29.0),
+        RectF::new(x, content.y, w - 104.0, 29.0),
         tokens.text_primary,
         TextAlign::LeftCenter,
     )?;
+    if section == SettingsSection::Feedback {
+        let sponsor_btn = RectF::new(x + w - 92.0, content.y + 0.5, 92.0, 28.0);
+        view.button(state, sponsor_btn, HitAction::OpenSponsor, "Sponsor", false)?;
+    }
     let page = RectF::new(x, content.y + 48.0, w, content.h - 48.0);
     match section {
         SettingsSection::Appearance => view.appearance(state, page),
@@ -1459,6 +1463,35 @@ impl SettingsView<'_> {
                 "Open in Store",
                 true,
             )?;
+            let support_y = y + 152.0 + GAP;
+            self.panel(RectF::new(page.x, support_y, page.w, 138.0))?;
+            r.draw_text(
+                "Support Kaze",
+                &r.font_title,
+                RectF::new(x, support_y + 14.0, w, 25.0),
+                t.text_primary,
+                TextAlign::LeftCenter,
+            )?;
+            r.draw_text_wrapped(
+                "Optional tip jar — Kaze is free with no features locked behind sponsoring.",
+                &r.font_body,
+                RectF::new(x, support_y + 44.0, w, 38.0),
+                t.text_secondary,
+            )?;
+            self.button(
+                state,
+                RectF::new(x, support_y + 88.0, 154.0, 35.0),
+                HitAction::OpenSponsor,
+                "Support on GitHub",
+                false,
+            )?;
+            self.button(
+                state,
+                RectF::new(x + 164.0, support_y + 88.0, 124.0, 35.0),
+                HitAction::OpenStoreReview,
+                "Rate & review",
+                false,
+            )?;
             return Ok(());
         }
         #[cfg(not(feature = "store"))]
@@ -1600,6 +1633,25 @@ impl SettingsView<'_> {
             Some("Checks GitHub for stable releases only. Never auto-installs."),
             auto_on,
         )?;
+
+        let support_panel = RectF::new(page.x, auto_panel.y + auto_panel.h + GAP, page.w, 84.0);
+        self.panel(support_panel)?;
+        let sponsor_btn = RectF::new(x + w - 154.0, support_panel.y + (support_panel.h - 34.0) * 0.5, 154.0, 34.0);
+        let text_w = w - 170.0;
+        r.draw_text(
+            "Support Kaze",
+            &r.font_title,
+            RectF::new(x, support_panel.y + 14.0, text_w, 22.0),
+            t.text_primary,
+            TextAlign::LeftCenter,
+        )?;
+        r.draw_text_wrapped(
+            "Kaze is free and built independently. Sponsoring helps keep updates coming.",
+            &r.font_body,
+            RectF::new(x, support_panel.y + 40.0, text_w, 34.0),
+            t.text_secondary,
+        )?;
+        self.button(state, sponsor_btn, HitAction::OpenSponsor, "Sponsor on GitHub", false)?;
         Ok(())
         }
     }

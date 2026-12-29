@@ -262,6 +262,9 @@ pub enum HitAction {
     DismissReleaseNotice,
     ReleaseNoticeFeedback,
     OpenReleaseNotice,
+    OpenSponsor,
+    #[cfg(feature = "store")]
+    OpenStoreReview,
     Collapse,
     SetVisibility(VisibilityMode),
     SetToggleHotkey(ToggleHotkey),

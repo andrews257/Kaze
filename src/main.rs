@@ -3353,6 +3353,13 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
             rt.state.dirty = true;
             ensure_anim_timer(rt);
         }
+        HitAction::OpenSponsor => {
+            open_sponsor();
+        }
+        #[cfg(feature = "store")]
+        HitAction::OpenStoreReview => {
+            open_store_review();
+        }
         HitAction::DismissReleaseNotice | HitAction::ReleaseNoticeFeedback => {
             let feedback = action == HitAction::ReleaseNoticeFeedback;
             rt.state.dismiss_release_notice(feedback);
@@ -4492,11 +4499,9 @@ unsafe fn handle_hit_action(rt: &mut Runtime, action: HitAction, dip_x: f32, dip
     }
 }
 
-#[cfg(feature = "store")]
-fn open_store_listing() {
+fn open_url(url: windows::core::PCWSTR) {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let url = windows::core::w!("ms-windows-store://pdp/?productid=9MWZGCNFKLJJ");
     unsafe {
         let _ = ShellExecuteW(
             HWND::default(),
@@ -4507,6 +4512,20 @@ fn open_store_listing() {
             SW_SHOWNORMAL,
         );
     }
+}
+
+fn open_sponsor() {
+    open_url(windows::core::w!("https://github.com/sponsors/andrews257"));
+}
+
+#[cfg(feature = "store")]
+fn open_store_listing() {
+    open_url(windows::core::w!("ms-windows-store://pdp/?productid=9MWZGCNFKLJJ"));
+}
+
+#[cfg(feature = "store")]
+fn open_store_review() {
+    open_url(windows::core::w!("ms-windows-store://review/?productid=9MWZGCNFKLJJ"));
 }
 
 unsafe fn toggle_launch_on_startup(rt: &mut Runtime) {
