@@ -754,12 +754,40 @@ impl GlassRenderer {
         (metrics::NOTCH_TOP_BLEED * (1.0 - state.posture_anim)).max(0.0)
     }
 
+    fn floating_top_gap(state: &AppState) -> f32 {
+        if state.is_corner_mode() {
+            metrics::PUNCH_HOLE_TOP_PAD
+        } else {
+            metrics::FLOATING_TOP_GAP
+        }
+    }
+
     /// Visible shell size, including the portion above the monitor.
     pub fn canvas_size_dips(state: &AppState) -> (f32, f32) {
         (state.anim_w, state.anim_h + Self::posture_top_bleed(state))
     }
 
-    /// Visible bounds used for outside clicks, independent of the larger backing surface.
+    /// True while hold-to-unlock glow or fluid drag/settle FX are rendered with pure D2D.
+    pub fn is_drag_fx_active(state: &AppState) -> bool {
+        if state.expand_progress >= 0.05 {
+            return false;
+        }
+        let d = &state.notch_drag;
+        d.is_dragging()
+            || d.charge > 0.01
+            || d.unlock_flash > 0.01
+            || d.wake.value.abs() > 0.01
+            || d.shear.value.abs() > 0.1
+            || d.sag.value.abs() > 0.1
+            || d.squash.value.abs() > 0.01
+            || d.lift.value > 0.01
+            || d.stretch.value.abs() > 0.01
+            || d.swing_angle.value.abs() > 0.005
+            || d.tether_alpha.value > 0.01
+            || d.guide_alpha.value > 0.01
+    }
+
+    /// Visible bounds used for outside clicks and layout anchoring, independent of the backing surface.
     pub fn target_screen_bounds(
         state: &AppState,
         monitor_rect: RECT,
@@ -769,11 +797,58 @@ impl GlassRenderer {
         let px_w = 2 * (cw * dpi_scale * 0.5).ceil().max(2.0) as i32;
         let px_h = (ch * dpi_scale).ceil().max(4.0) as i32;
 
-        let mon_cx = (monitor_rect.left + monitor_rect.right) / 2;
-        let dst_x = mon_cx - px_w / 2;
+        let mon_w_dips = ((monitor_rect.right - monitor_rect.left) as f32 / dpi_scale).max(cw);
+        let compact_w = if state.expanded {
+            state.compact_origin.0
+        } else {
+            state.compact_target_size().0
+        };
+        let anchor = if state.notch_drag.is_dragging() {
+            state.notch_drag.preview_anchor
+        } else {
+            state.config.notch_anchor
+        };
+        let offset = if state.notch_drag.is_dragging() {
+            state.notch_drag.preview_offset
+        } else {
+            state.config.notch_offset
+        };
+        let override_cx = (state.notch_drag.is_dragging()
+            || (state.notch_drag.center_initialized
+                && state.notch_drag.current_center_x.is_moving(
+                    crate::state::notch_center_x(anchor, offset, mon_w_dips, compact_w),
+                    0.5,
+                )))
+            .then_some(state.notch_drag.current_center_x.value);
 
+        let dst_x = if anchor == crate::config::NotchAnchor::Edge
+            && (offset - 0.5).abs() < 0.0005
+            && override_cx.is_none()
+        {
+            let mon_cx = (monitor_rect.left + monitor_rect.right) / 2;
+            mon_cx - px_w / 2
+        } else {
+            let final_panel_w = if state.expanded {
+                state.panel_size().0
+            } else {
+                cw
+            };
+            let shell_x_dips = crate::state::target_shell_x_dips(
+                anchor,
+                offset,
+                mon_w_dips,
+                compact_w,
+                cw,
+                final_panel_w,
+                state.expand_progress,
+                override_cx,
+            );
+            monitor_rect.left + (shell_x_dips * dpi_scale).round() as i32
+        };
+
+        let top_gap = Self::floating_top_gap(state);
         let top_y_dips = -metrics::NOTCH_TOP_BLEED
-            + (metrics::NOTCH_TOP_BLEED + metrics::FLOATING_TOP_GAP) * state.posture_anim;
+            + (metrics::NOTCH_TOP_BLEED + top_gap) * state.posture_anim;
         let base_y = monitor_rect.top + (top_y_dips * dpi_scale).round() as i32;
         let slide_px = (state.hide_progress * (px_h as f32 + 16.0 * dpi_scale)).round() as i32;
         (dst_x, base_y - slide_px, px_w, px_h)
@@ -872,13 +947,33 @@ impl GlassRenderer {
         let left = (px_w - width) / 2;
         let dst_x = x - left;
         let bounds = (dst_x, dst_y, px_w, px_h);
+        let drag_fx = Self::is_drag_fx_active(state);
+        let is_punch_hole = !drag_fx && state.is_corner_mode() && state.anim_w <= 34.0 && state.anim_h <= 34.0;
         let diameter = (16.0 * dpi_scale).round().max(4.0) as i32;
         // Never let Top Notch bleed or the auto-hide slide poke into a monitor stacked above.
         let clip_top = (monitor_rect.top - dst_y).max(0);
-        let region = (left, left + width, height, diameter, clip_top);
+        let region = if drag_fx {
+            let drag_h = (px_h).min(((state.anim_h + 76.0) * dpi_scale).ceil() as i32);
+            (0, px_w, drag_h.max(height), 0, clip_top)
+        } else if is_punch_hole {
+            // Do NOT use GDI CreateRoundRectRgn on the tiny circle — GDI HRGN is a 1-bit binary mask
+            // with jagged pixel edges. Use a plain rect region + anti-aliased D2D FillEllipse instead.
+            let aa_pad = (3.0 * dpi_scale).ceil() as i32;
+            (
+                (left - aa_pad).max(0),
+                (left + width + aa_pad).min(px_w),
+                (height + aa_pad).min(px_h),
+                0,
+                clip_top,
+            )
+        } else {
+            (left, left + width, height, diameter, clip_top)
+        };
         // Clip before changing window bounds or drawing a smaller shell.
         if self.last_bounds != bounds || self.last_rgn_state.is_some_and(
-            |(l, r, h, _, ct)| left >= l && left + width <= r && height <= h && clip_top >= ct,
+            |(l, r, h, _, ct)| {
+                region.0 >= l && region.1 <= r && region.2 <= h && region.4 >= ct
+            },
         ) {
             self.sync_window_region(hwnd, region)?;
         }
@@ -961,10 +1056,16 @@ impl GlassRenderer {
             };
             self.rt.SetTransform(&scale_mtx);
 
-            let result = self.with_clip(RectF::new(0.0, 0.0, cw, ch), || {
-                self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
-                    .and_then(|_| self.draw_panel(state, &tokens, body_rect))
-            });
+            let result = if drag_fx {
+                shell::draw_drag_fluid_shell(self, state, &tokens, body_rect, top_offset, monitor_rect, dpi_scale, x, px_w)
+            } else if is_punch_hole {
+                shell::draw_compact_notch(self, state, &tokens, body_rect, false)
+            } else {
+                self.with_clip(RectF::new(0.0, 0.0, cw, ch), || {
+                    self.draw_shell_glass_sheen(state, &tokens, cw, ch, body_rect)
+                        .and_then(|_| self.draw_panel(state, &tokens, body_rect))
+                })
+            };
             // Direct2D draws to an offscreen buffer, but EndDraw presents into
             // the current window region. Finish the draw before revealing a
             // growing region, then immediately present the completed frame.
@@ -985,9 +1086,40 @@ impl GlassRenderer {
             region_result?;
             let bd_top = dst_y.max(monitor_rect.top);
             let bd_h = (dst_y + height) - bd_top;
-            if effective_mode == AppearanceMode::LiquidGlass && bd_h > 0 {
+            if !is_punch_hole && effective_mode == AppearanceMode::LiquidGlass && bd_h > 0 {
                 if let Some(backdrop) = self.backdrop.as_mut() {
-                    backdrop.sync(hwnd, (x, bd_top, width, bd_h))?;
+                    let bd_bounds = if drag_fx {
+                        let d = &state.notch_drag;
+                        let floating = state.effective_posture() == crate::config::Posture::FloatingPill
+                            || state.posture_anim > 0.55;
+                        if floating {
+                            let lift = d.lift.value.clamp(0.0, 1.2);
+                            let stretch = d.stretch.value.clamp(-1.0, 1.0);
+                            let scale_x = 1.0 + 0.038 * lift + 0.055 * stretch.abs() + 0.04 * d.unlock_flash.clamp(0.0, 1.0);
+                            let scale_y = 1.0 + 0.038 * lift - 0.035 * stretch.abs() + 0.04 * d.unlock_flash.clamp(0.0, 1.0);
+                            let w_dip = state.anim_w * scale_x;
+                            let h_dip = state.anim_h * scale_y;
+                            // Slight inset while rotating so the rectangular DWM backdrop never pokes past corners.
+                            let angle_pad = d.swing_angle.value.abs() * h_dip * 0.65;
+                            let bw = ((w_dip - angle_pad * 2.0) * dpi_scale).round().max(4.0) as i32;
+                            let bh = (h_dip * dpi_scale).round().max(4.0) as i32;
+                            let cx = x + width / 2;
+                            let cy = dst_y + ((state.anim_h * 0.5 + lift * 2.5) * dpi_scale).round() as i32;
+                            (cx - bw / 2, (cy - bh / 2).max(monitor_rect.top), bw, bh)
+                        } else {
+                            let sag = (d.sag.value + d.charge * 1.8 - d.squash.value.clamp(0.0, 1.0) * 1.5).max(0.0);
+                            let shear = d.shear.value.clamp(-14.0, 14.0);
+                            let squash = d.squash.value.clamp(0.0, 1.0);
+                            let shift_px = (-shear * 0.5 * dpi_scale).round() as i32;
+                            let inset_px = (squash * 4.0 * dpi_scale).round() as i32;
+                            let bw = (width - inset_px * 2).max(4);
+                            let bh = (bd_h + (sag * dpi_scale).round() as i32).max(4);
+                            (x + inset_px + shift_px, bd_top, bw, bh)
+                        }
+                    } else {
+                        (x, bd_top, width, bd_h)
+                    };
+                    backdrop.sync(hwnd, bd_bounds)?;
                 }
             } else {
                 self.hide_backdrop();

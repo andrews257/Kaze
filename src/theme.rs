@@ -391,6 +391,22 @@ pub mod metrics {
     pub const NAV_BAR_HEIGHT: f32 = 48.0;
     /// Minimum expanded width so all 9 tabs + utility buttons always stay on one crisp line.
     pub const MIN_EXPANDED_WIDTH: f32 = 656.0;
+
+    /// Top-edge relocation & corner punch-hole tuning constants (DIPs / seconds).
+    pub const CORNER_EXCLUSION_MARGIN: f32 = 56.0;
+    pub const EXPANDED_EDGE_PAD: f32 = 12.0;
+    pub const CORNER_DETENT_PUSH: f32 = 18.0;
+    pub const CORNER_DETENT_PULL: f32 = 22.0;
+    pub const CENTER_SNAP_THRESHOLD: f32 = 18.0;
+    pub const CORNER_HOLD_DETENT_SECS: f32 = 0.18;
+    pub const PUNCH_HOLE_DIAMETER: f32 = 24.0;
+    pub const PUNCH_HOLE_TOP_PAD: f32 = 6.0;
+    pub const PUNCH_HOLE_SIDE_PAD: f32 = 8.0;
+    pub const PUNCH_HOLE_RING_STROKE: f32 = 1.5;
+    pub const PUNCH_HOLE_RING_INSET: f32 = 1.5;
+    pub const DRAG_GRACE_SECS: f32 = 0.15;
+    pub const DRAG_UNLOCK_SECS: f32 = 1.15;
+    pub const DRAG_HYSTERESIS_DIP: f32 = 6.0;
 }
 
 #[cfg(test)]

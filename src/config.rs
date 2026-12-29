@@ -75,6 +75,18 @@ impl Default for MonitorMode {
     }
 }
 
+/// Horizontal anchor mode along the top edge of the active monitor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NotchAnchor {
+    /// Slides continuously along the top edge outside corner exclusion zones.
+    #[default]
+    Edge,
+    /// Snapped into the top-left corner as an S10-style punch-hole pill.
+    CornerLeft,
+    /// Snapped into the top-right corner as an S10-style punch-hole pill.
+    CornerRight,
+}
+
 /// Top attachment posture of Kaze.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Posture {
@@ -257,6 +269,10 @@ pub struct AppConfig {
     pub live_agents_enabled: bool,
     pub agent_notch_pinned: bool,
     pub posture: Posture,
+    /// Horizontal placement mode along the top edge (`Edge`, `CornerLeft`, or `CornerRight`).
+    pub notch_anchor: NotchAnchor,
+    /// Normalized horizontal offset (`0.0..=1.0`, default `0.5` = top center) along the top edge.
+    pub notch_offset: f32,
     pub appearance_mode: AppearanceMode,
     /// Controls frosted glass density over live background blur (0.0 = very clear glass, 1.0 = deep smoked frost).
     pub glass_frost: f32,
@@ -312,6 +328,8 @@ impl Default for AppConfig {
             live_agents_enabled: false,
             agent_notch_pinned: false,
             posture: Posture::Notch,
+            notch_anchor: NotchAnchor::Edge,
+            notch_offset: 0.5,
             appearance_mode: AppearanceMode::LiquidGlass,
             glass_frost: 0.28,
             accent: ACCENT_PRESETS[0].1,
@@ -373,6 +391,11 @@ impl AppConfig {
             }
         }
         cfg.glass_frost = cfg.glass_frost.clamp(0.0, 1.0);
+        cfg.notch_offset = if cfg.notch_offset.is_finite() {
+            cfg.notch_offset.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         (cfg, existed)
     }
 
@@ -462,5 +485,7 @@ mod tests {
         let fallback: super::AppConfig = serde_json::from_str("{not valid json").unwrap_or_default();
         assert_eq!(fallback.appearance_mode, super::AppearanceMode::LiquidGlass);
         assert_eq!(fallback.posture, super::Posture::Notch);
+        assert_eq!(fallback.notch_anchor, super::NotchAnchor::Edge);
+        assert_eq!(fallback.notch_offset, 0.5);
     }
 }

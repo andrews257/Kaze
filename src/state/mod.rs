@@ -1,6 +1,7 @@
 mod actions;
 mod animation;
 mod live;
+mod relocate;
 mod text_edit;
 mod animate;
 mod focus_timer;
@@ -9,12 +10,14 @@ mod live_sync;
 pub use actions::*;
 pub use animation::*;
 pub use live::*;
+pub use relocate::*;
 pub use text_edit::*;
 #[cfg(test)]
 use focus_timer::parse_timer_snapshot;
 
 use crate::config::{
-    AppConfig, AppearanceMode, LyricsLayout, MonitorMode, Posture, RgbColor, VisibilityMode,
+    AppConfig, AppearanceMode, LyricsLayout, MonitorMode, NotchAnchor, Posture, RgbColor,
+    VisibilityMode,
 };
 use crate::sys::adjustment::AdjustmentKind;
 use crate::sys::clipboard::ClipboardFilter;
@@ -258,6 +261,8 @@ pub struct AppState {
     pub volume_anim: f32,
     pub brightness_anim: f32,
     pub active_monitor_device: String,
+    pub active_monitor_width_dips: f32,
+    pub notch_drag: NotchDragState,
     pub brightness_monitor_override: Option<String>,
     pub mic_volume_anim: f32,
     pub volume_fluid: FluidSliderState,
@@ -639,6 +644,8 @@ impl AppState {
             volume_anim: 0.5,
             brightness_anim: 0.5,
             active_monitor_device: String::new(),
+            active_monitor_width_dips: 1920.0,
+            notch_drag: NotchDragState::new(),
             brightness_monitor_override: None,
             mic_volume_anim: 0.8,
             volume_fluid: FluidSliderState::new(0.5),
@@ -1474,7 +1481,54 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// True when Kaze is snapped into the complete Top-Left or Top-Right corner.
+    pub fn is_corner_mode(&self) -> bool {
+        let anchor = if self.notch_drag.is_dragging() {
+            self.notch_drag.preview_anchor
+        } else {
+            self.config.notch_anchor
+        };
+        matches!(anchor, NotchAnchor::CornerLeft | NotchAnchor::CornerRight)
+    }
+
+    /// Corner mode always renders in Floating Pill posture (S10 punch-hole style).
+    pub fn effective_posture(&self) -> Posture {
+        if self.is_corner_mode() {
+            Posture::FloatingPill
+        } else {
+            self.config.posture
+        }
+    }
+
+    /// True when parked in a corner with nothing active and not hovered — renders as the 24×24 S10 punch-hole dot.
+    pub fn is_punch_hole_idle(&self) -> bool {
+        self.is_corner_mode()
+            && !self.expanded
+            && !self.is_compact_hovered()
+            && !self.notch_drag.is_dragging()
+            && self.compact_page() == CompactPage::Idle
+            && self.active_adjustment().is_none()
+            && self.pending_agent_approval().is_none()
+            && !self.is_live_event_banner_active()
+            && !self.is_focus_banner_active()
+            && !self.is_battery_banner_active()
+            && !self.is_dev_msg_banner_active()
+    }
+
+    /// Resets Kaze back to top-center along the sliding edge.
+    pub fn reset_notch_position(&mut self) {
+        self.config.notch_anchor = NotchAnchor::Edge;
+        self.config.notch_offset = 0.5;
+        self.notch_drag.cancel();
+        self.notch_drag.preview_anchor = NotchAnchor::Edge;
+        self.notch_drag.preview_offset = 0.5;
+        self.dirty = true;
+    }
+
     pub fn compact_target_size(&self) -> (f32, f32) {
+        if self.is_punch_hole_idle() {
+            return (metrics::PUNCH_HOLE_DIAMETER, metrics::PUNCH_HOLE_DIAMETER);
+        }
         if self.active_adjustment().is_some() {
             return (metrics::COMPACT_ADJUSTMENT_WIDTH, metrics::COMPACT_ADJUSTMENT_HEIGHT);
         }
@@ -2522,7 +2576,7 @@ impl AppState {
             0.0
         };
         let oled_moving = (self.appearance_oled_anim - target_oled).abs() > 0.001;
-        let target_posture = if self.config.posture == Posture::FloatingPill {
+        let target_posture = if self.effective_posture() == Posture::FloatingPill {
             1.0
         } else {
             0.0
@@ -2639,6 +2693,7 @@ impl AppState {
             || accent_moving
             || oled_moving
             || posture_moving
+            || self.notch_drag.is_visual_active()
             || self.is_battery_banner_active()
             || self.is_dev_msg_banner_active()
             || self.shelf_drag_hover

@@ -345,14 +345,15 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND, target_hmon: HMONITOR) -> bool 
     }
 }
 
-/// Checks if the cursor is in the top-center trigger strip (to slide down Kaze)
-/// or inside the visible peeking notch bounds.
+/// Checks if the cursor is in the top-edge trigger strip around `center_x_dips`
+/// (relative to `monitor_rect.left`) or inside the visible peeking notch bounds.
 pub fn is_cursor_in_top_trigger(
     monitor_rect: RECT,
     dpi_scale: f32,
     trigger_width_dips: f32,
     notch_width_dips: f32,
     notch_height_dips: f32,
+    center_x_dips: f32,
     currently_peeking: bool,
 ) -> bool {
     unsafe {
@@ -361,7 +362,7 @@ pub fn is_cursor_in_top_trigger(
             return false;
         }
 
-        let mon_cx = (monitor_rect.left + monitor_rect.right) as f32 * 0.5;
+        let mon_cx = monitor_rect.left as f32 + center_x_dips * dpi_scale;
         let top = monitor_rect.top as f32;
 
         if currently_peeking {
@@ -372,7 +373,7 @@ pub fn is_cursor_in_top_trigger(
                 && pt.y as f32 >= top
                 && pt.y as f32 <= top + h
         } else {
-            let half_trigger = ((trigger_width_dips * 0.5).max(140.0)) * dpi_scale;
+            let half_trigger = ((trigger_width_dips * 0.5).max(notch_width_dips * 0.65).max(96.0)) * dpi_scale;
             pt.x as f32 >= mon_cx - half_trigger
                 && pt.x as f32 <= mon_cx + half_trigger
                 && pt.y as f32 >= top

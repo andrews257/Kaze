@@ -59,7 +59,7 @@ impl AppState {
         } else {
             self.appearance_oled_anim = target_oled;
         }
-        let target_posture = if self.config.posture == Posture::FloatingPill {
+        let target_posture = if self.effective_posture() == Posture::FloatingPill {
             1.0
         } else {
             0.0
@@ -68,6 +68,23 @@ impl AppState {
             any_moved = true;
         }
         self.posture_anim = self.spring_posture.value.clamp(-0.15, 1.15);
+
+        let compact_w = if self.expanded {
+            self.compact_origin.0
+        } else {
+            tw
+        };
+        let floating_drag = self.effective_posture() == Posture::FloatingPill;
+        let (_unlocked, drag_moving) = self.notch_drag.step(
+            now,
+            dt,
+            self.config.notch_anchor,
+            self.config.notch_offset,
+            self.active_monitor_width_dips,
+            compact_w,
+            floating_drag,
+        );
+        any_moved |= drag_moving;
 
         // Snappy organic spring physics for shell geometry & transitions
         if self.expanded && self.expand_progress == 0.0 {

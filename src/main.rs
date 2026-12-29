@@ -35,8 +35,8 @@ use crate::sys::spectrum::AudioSpectrum;
 use crate::sys::startup::sync_startup_registration;
 use crate::sys::tray::{
     taskbar_created_message, TrayIcon, CMD_MON_FOLLOW, CMD_MON_PIN_BASE, CMD_MON_PRIMARY,
-    CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP, CMD_VIS_ALWAYS,
-    CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
+    CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RESET_POSITION, CMD_TOGGLE_EXPAND, CMD_TOGGLE_STARTUP,
+    CMD_VIS_ALWAYS, CMD_VIS_AUTOHIDE, CMD_VIS_SMART, WM_TRAY_ICON,
 };
 use crate::sys::feedback::{
     self, FeedbackStatus, WM_FEEDBACK_REPLIES, WM_FEEDBACK_RESULT, WM_VERSION_PING_DONE,
@@ -618,7 +618,12 @@ unsafe extern "system" fn wnd_proc(
                         let lost_self = msg == WM_CANCELMODE || lparam.0 != rt.hwnd.0 as isize;
                         if lost_self {
                             rt.shelf_drag_pending = None;
-                            if rt.state.cancel_active_drag() {
+                            let had_notch_drag = rt.state.notch_drag.is_charging()
+                                || rt.state.notch_drag.is_dragging();
+                            if had_notch_drag {
+                                rt.state.notch_drag.cancel();
+                            }
+                            if rt.state.cancel_active_drag() || had_notch_drag {
                                 rt.state.dirty = true;
                                 ensure_anim_timer(rt);
                             }
@@ -788,6 +793,7 @@ unsafe fn msg_create(hwnd: HWND) -> LRESULT {
     state.spring_w.set(init_cw);
     state.spring_h.set(init_ch);
     let (target_hmon, mon, dpi_scale) = resolve_initial_monitor(hwnd, &state.config);
+    state.active_monitor_width_dips = ((mon.right - mon.left) as f32 / dpi_scale).max(320.0);
     state.monitors = list_monitors();
     state.active_monitor_device =
         device_name_for_hmon(target_hmon).unwrap_or_default();
@@ -1223,6 +1229,25 @@ unsafe fn msg_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             return;
         }
 
+        if rt.state.notch_drag.is_charging() {
+            if rt.state.notch_drag.check_charge_hysteresis(dip_x, dip_y) {
+                release_capture = true;
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+        } else if rt.state.notch_drag.is_dragging() {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let cursor_mon_x_dip = (pt.x - rt.monitor_rect.left) as f32 / rt.dpi_scale;
+                let mon_w = rt.state.active_monitor_width_dips;
+                let (cw, _) = rt.state.compact_target_size();
+                rt.state.notch_drag.update_drag_pointer(cursor_mon_x_dip, mon_w, cw, 0.016);
+                rt.state.dirty = true;
+                ensure_anim_timer(rt);
+            }
+            return;
+        }
+
         if rt.state.update_hover(Some((dip_x, dip_y))) {
             ensure_anim_timer(rt);
         }
@@ -1599,9 +1624,22 @@ unsafe fn msg_lbutton_down(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             }
             rt.state.trigger_press(action);
             ensure_anim_timer(rt);
-            handle_hit_action(rt, action, dip_x, dip_y);
-            sync_caret_timer(rt);
-            need_capture = rt.state.active_drag.is_some() || rt.shelf_drag_pending.is_some();
+            if !rt.state.expanded && action == HitAction::ExpandPill {
+                let mut pt = POINT::default();
+                let cursor_mon_x_dip = if GetCursorPos(&mut pt).is_ok() {
+                    (pt.x - rt.monitor_rect.left) as f32 / rt.dpi_scale
+                } else {
+                    rt.state.active_monitor_width_dips * 0.5
+                };
+                rt.state
+                    .notch_drag
+                    .begin_charge((dip_x, dip_y), cursor_mon_x_dip, Instant::now());
+                need_capture = true;
+            } else {
+                handle_hit_action(rt, action, dip_x, dip_y);
+                sync_caret_timer(rt);
+                need_capture = rt.state.active_drag.is_some() || rt.shelf_drag_pending.is_some();
+            }
         } else {
             if rt.state.weather_info_open {
                 rt.state.weather_info_open = false;
@@ -1630,6 +1668,24 @@ unsafe fn msg_lbutton_up() -> LRESULT {
         };
         if rt.shelf_drag_pending.take().is_some() {
             release_capture = true;
+        }
+        if rt.state.notch_drag.is_charging() {
+            rt.state.notch_drag.cancel();
+            release_capture = true;
+            expand_panel(rt, false);
+            return;
+        }
+        if rt.state.notch_drag.is_dragging() {
+            let next_anchor = rt.state.notch_drag.preview_anchor;
+            let next_offset = rt.state.notch_drag.preview_offset.clamp(0.0, 1.0);
+            rt.state.config.notch_anchor = next_anchor;
+            rt.state.config.notch_offset = next_offset;
+            rt.state.config.save();
+            rt.state.notch_drag.cancel();
+            rt.state.dirty = true;
+            ensure_anim_timer(rt);
+            release_capture = true;
+            return;
         }
         if let Some(drag) = rt.state.active_drag.take() {
             release_capture = true;
@@ -2383,6 +2439,12 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
 
     if needs_peek_check {
         let (cw, ch) = rt.state.compact_target_size();
+        let center_x_dips = crate::state::notch_center_x(
+            rt.state.config.notch_anchor,
+            rt.state.config.notch_offset,
+            rt.state.active_monitor_width_dips,
+            cw,
+        );
         // Only peek on the current target (active/pinned) monitor; hovering the top
         // edge of an inactive monitor must not pull Kaze over before focus changes.
         let in_zone = is_cursor_in_top_trigger(
@@ -2391,6 +2453,7 @@ unsafe fn tick_monitor(rt: &mut Runtime) {
             rt.state.config.hover_trigger_width,
             cw,
             ch,
+            center_x_dips,
             rt.state.peeking,
         );
         if in_zone {
@@ -2545,6 +2608,7 @@ unsafe fn commit_target_monitor(
     rt.target_hmon = target_hmon;
     rt.monitor_rect = mon;
     rt.dpi_scale = dpi_scale;
+    rt.state.active_monitor_width_dips = ((mon.right - mon.left) as f32 / dpi_scale).max(320.0);
     rt.state.active_monitor_device = device_name_for_hmon(target_hmon).unwrap_or_default();
     if changed_hmon && rt.state.brightness_monitor_override.is_none() {
         rt.adjustments.flush(&rt.worker.tx, Instant::now(), true);
@@ -4688,6 +4752,12 @@ unsafe fn handle_tray_command(cmd: u32) {
                     rt.state.config.save();
                     refresh_target_monitor(rt, true);
                 }
+            }
+            CMD_RESET_POSITION => {
+                rt.state.reset_notch_position();
+                rt.state.config.save();
+                ensure_visible(rt);
+                ensure_anim_timer(rt);
             }
             CMD_TOGGLE_STARTUP => {
                 toggle_launch_on_startup(rt);

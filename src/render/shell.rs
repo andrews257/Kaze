@@ -26,6 +26,14 @@ pub fn draw_compact_notch(
         action: HitAction::ExpandPill,
     });
 
+    // S10-style corner punch-hole dot with hairline battery ring when parked idle in a corner.
+    if state.is_punch_hole_idle() || (state.is_corner_mode() && body.w < 54.0) {
+        let dot_alpha = (1.0 - (body.w - metrics::PUNCH_HOLE_DIAMETER) / 30.0).clamp(0.0, 1.0);
+        return renderer.fade(body, dot_alpha, || {
+            draw_corner_punch_hole(renderer, state, tokens, body)
+        });
+    }
+
     if let Some(feedback) = state.active_adjustment() {
         let alpha = feedback.alpha(Instant::now()) * ((body.w - 100.0) / 90.0).clamp(0.0, 1.0);
         let width = body.w.min(metrics::COMPACT_ADJUSTMENT_WIDTH);
@@ -2413,6 +2421,623 @@ fn compact_page_dots(count: usize, active_idx: usize) -> Vec<(usize, f32, f32)> 
             }
         })
         .collect()
+}
+
+/// Renders the minimal S10-style circular corner punch-hole with a hairline battery ring.
+fn draw_corner_punch_hole(
+    renderer: &GlassRenderer,
+    state: &AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+) -> Result<()> {
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_SIZE_F,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    };
+
+    let d = body.w.min(body.h).max(16.0);
+    let cx = body.x + body.w * 0.5;
+    let cy = body.y + body.h * 0.5;
+    let outer_r = (d * 0.5 - 0.5).max(6.0);
+    let stroke = metrics::PUNCH_HOLE_RING_STROKE;
+    let r = outer_r - metrics::PUNCH_HOLE_RING_INSET - stroke * 0.5;
+    let oled = tokens.oled_t.clamp(0.0, 1.0);
+    let glass = 1.0 - oled;
+
+    unsafe {
+        // Pure anti-aliased Direct2D circular shell (no jagged 1-bit GDI region mask).
+        let bg_col = lerp_color(rgba(0, 0, 0, 1.0), rgba(16, 19, 27, 0.90), glass);
+        let bg_brush = renderer.solid_brush(bg_col)?;
+        renderer.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: outer_r,
+                radiusY: outer_r,
+            },
+            &bg_brush,
+        );
+        if glass > 0.05 {
+            let rim_brush = renderer.solid_brush(rgba(255, 255, 255, 0.14 * glass))?;
+            renderer.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: outer_r - 0.4,
+                    radiusY: outer_r - 0.4,
+                },
+                &rim_brush,
+                0.8,
+                None,
+            );
+        }
+
+        let power = &state.live.power;
+        let ring_col = if power.has_battery {
+            let mut c = battery_accent_color(power.percent, power.ac_online, power.charging);
+            c.a *= 1.0 - oled * 0.22;
+            c
+        } else {
+            let mut c = tokens.accent;
+            c.a *= 0.82 * (1.0 - oled * 0.22);
+            c
+        };
+        let track_a = if oled > 0.5 { 0.14 } else { 0.18 };
+        let track_brush = renderer.solid_brush(rgba(255, 255, 255, track_a))?;
+        renderer.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            &track_brush,
+            stroke,
+            Some(&renderer.round_stroke),
+        );
+
+        let pct = if power.has_battery {
+            (power.percent as f32 / 100.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if pct >= 0.995 {
+            let fg_brush = renderer.solid_brush(ring_col)?;
+            renderer.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &fg_brush,
+                stroke,
+                Some(&renderer.round_stroke),
+            );
+        } else if pct > 0.01 {
+            let start_ang = -std::f32::consts::FRAC_PI_2;
+            let end_ang = start_ang + pct * std::f32::consts::TAU;
+            let sx = cx + r * start_ang.cos();
+            let sy = cy + r * start_ang.sin();
+            let ex = cx + r * end_ang.cos();
+            let ey = cy + r * end_ang.sin();
+            if let Ok(geom) = renderer.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F { x: sx, y: sy },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: D2D_POINT_2F { x: ex, y: ey },
+                        size: D2D_SIZE_F { width: r, height: r },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: if pct > 0.5 {
+                            D2D1_ARC_SIZE_LARGE
+                        } else {
+                            D2D1_ARC_SIZE_SMALL
+                        },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        let fg_brush = renderer.solid_brush(ring_col)?;
+                        renderer.rt.DrawGeometry(
+                            &geom,
+                            &fg_brush,
+                            stroke,
+                            Some(&renderer.round_stroke),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Renders the pure Direct2D fluid drag pass for hold-to-unlock glow,
+/// **Mercury Surf** (Top Notch), and **Tethered Gel Droplet** (Floating Pill).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_drag_fluid_shell(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    top_offset: f32,
+    monitor_rect: windows::Win32::Foundation::RECT,
+    dpi_scale: f32,
+    shell_screen_x: i32,
+    px_w: i32,
+) -> Result<()> {
+    let floating = state.effective_posture() == crate::config::Posture::FloatingPill
+        || state.posture_anim > 0.55;
+    let charge = state.notch_drag.charge.clamp(0.0, 1.0);
+    let flash = state.notch_drag.unlock_flash.clamp(0.0, 1.0);
+    let oled = tokens.oled_t.clamp(0.0, 1.0);
+    let glass = 1.0 - oled;
+
+    let shell_top = if floating {
+        body.y
+    } else {
+        top_offset
+    };
+
+    // 1. Growing hold-to-unlock glow halo around the shell perimeter (clipped below y0 in Notch mode)
+    if charge > 0.01 || flash > 0.01 {
+        let strength = charge.max(flash * 1.15).clamp(0.0, 1.2);
+        let spread = 10.0 + 34.0 * charge + 18.0 * flash;
+        let cx = body.x + body.w * 0.5;
+        let cy = shell_top + body.h * 0.5;
+        let mut inner = tokens.accent;
+        inner.a = (0.14 + 0.34 * strength) * (0.68 + 0.32 * glass);
+        let mut outer = tokens.accent;
+        outer.a = 0.0;
+        let draw_glow = || {
+            renderer.draw_radial_glow(
+                cx,
+                cy,
+                body.w * 0.5 + spread,
+                body.h * 0.55 + spread * 0.72,
+                inner,
+                outer,
+            )
+        };
+        if floating {
+            draw_glow()?;
+        } else {
+            let clip_rect = RectF::new(
+                cx - body.w * 0.5 - spread - 4.0,
+                top_offset,
+                body.w + (spread + 4.0) * 2.0,
+                body.h + spread + 24.0,
+            );
+            renderer.with_clip(clip_rect, draw_glow)?;
+        }
+    }
+
+    if floating {
+        draw_tethered_gel_shell(
+            renderer,
+            state,
+            tokens,
+            body,
+            shell_top,
+            monitor_rect,
+            dpi_scale,
+            shell_screen_x,
+            px_w,
+            charge,
+            flash,
+        )
+    } else {
+        draw_mercury_surf_shell(renderer, state, tokens, body, top_offset, charge, flash)
+    }
+}
+
+/// Top Notch fluid drag: liquid meniscus clinging to `y = 0` with an asymmetric
+/// surfing wake stretching behind the direction of motion, shear, sag, and corner squash.
+fn draw_mercury_surf_shell(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    top_offset: f32,
+    charge: f32,
+    flash: f32,
+) -> Result<()> {
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    };
+
+    let d = &state.notch_drag;
+    let oled = tokens.oled_t.clamp(0.0, 1.0);
+    let glass = 1.0 - oled;
+    let drag_t = if d.is_dragging() { 1.0 } else { (d.sag.value / 5.0).clamp(0.0, 1.0) };
+    let raw_morph = charge.max(drag_t).clamp(0.0, 1.0);
+    let morph = raw_morph * raw_morph * (3.0 - 2.0 * raw_morph);
+    let squash = d.squash.value.clamp(0.0, 1.0);
+    let sag = (d.sag.value + charge * 1.8 - squash * 1.5).max(0.0);
+    let wake = d.wake.value.clamp(-1.0, 1.0);
+    let shear = d.shear.value.clamp(-14.0, 14.0);
+
+    // Opposite-side surfing wake: starts at 0.0 flare (exact resting notch) and smoothly melts out.
+    let base_flare = 14.0 * drag_t + 10.0 * morph;
+    let left_tail = base_flare + wake.max(0.0) * 68.0 + squash * 6.0;
+    let right_tail = base_flare + (-wake).max(0.0) * 68.0 + squash * 6.0;
+    let left_bow_tight = (-wake).max(0.0) * 4.0;
+    let right_bow_tight = wake.max(0.0) * 4.0;
+
+    let y0 = top_offset;
+    let h = (body.h + sag + flash * 1.5).max(16.0);
+    let x_l = body.x + squash * 4.0;
+    let x_r = body.x + body.w - squash * 4.0;
+    let bx_l = x_l - shear + left_bow_tight;
+    let bx_r = x_r - shear - right_bow_tight;
+    let resting_br = 8.0_f32.min(h * 0.5);
+    let fluid_br = (h * 0.44).clamp(resting_br, 16.0);
+    let br = resting_br + (fluid_br - resting_br) * morph;
+    let y_bot = y0 + h;
+
+    let content_body = RectF::new(
+        (bx_l + bx_r) * 0.5 - body.w * 0.5,
+        y0 + sag * 0.52,
+        body.w,
+        body.h,
+    );
+
+    unsafe {
+        let mid_x = (bx_l + bx_r) * 0.5;
+        let belly_y = y_bot + wake.abs() * 2.2;
+        let p_start = D2D_POINT_2F { x: x_l - left_tail, y: y0 };
+        let seg1 = D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F {
+                x: x_l - left_tail * 0.36,
+                y: y0 + 0.5,
+            },
+            point2: D2D_POINT_2F {
+                x: bx_l - 2.0 * morph,
+                y: y0 + h * (0.5 - 0.34 * morph),
+            },
+            point3: D2D_POINT_2F {
+                x: bx_l,
+                y: y_bot - br,
+            },
+        };
+        let seg2 = D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: bx_l, y: y_bot - br * 0.42 },
+            point2: D2D_POINT_2F { x: bx_l + br * 0.42, y: y_bot },
+            point3: D2D_POINT_2F { x: bx_l + br, y: y_bot },
+        };
+        let seg3 = D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: mid_x - (bx_r - bx_l) * 0.18, y: belly_y },
+            point2: D2D_POINT_2F { x: mid_x + (bx_r - bx_l) * 0.18, y: belly_y },
+            point3: D2D_POINT_2F { x: bx_r - br, y: y_bot },
+        };
+        let seg4 = D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: bx_r - br * 0.42, y: y_bot },
+            point2: D2D_POINT_2F { x: bx_r, y: y_bot - br * 0.42 },
+            point3: D2D_POINT_2F { x: bx_r, y: y_bot - br },
+        };
+        let seg5 = D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F {
+                x: bx_r + 2.0 * morph,
+                y: y0 + h * (0.5 - 0.34 * morph),
+            },
+            point2: D2D_POINT_2F {
+                x: x_r + right_tail * 0.36,
+                y: y0 + 0.5,
+            },
+            point3: D2D_POINT_2F { x: x_r + right_tail, y: y0 },
+        };
+
+        // Closed path for solid fill flush up to top bezel (y = y0) — no white border outline.
+        let fill_geom = renderer.d2d_factory.CreatePathGeometry()?;
+        let fill_sink = fill_geom.Open()?;
+        fill_sink.BeginFigure(p_start, D2D1_FIGURE_BEGIN_FILLED);
+        fill_sink.AddBezier(&seg1);
+        fill_sink.AddBezier(&seg2);
+        fill_sink.AddBezier(&seg3);
+        fill_sink.AddBezier(&seg4);
+        fill_sink.AddBezier(&seg5);
+        fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        fill_sink.Close()?;
+
+        // Exact same smoked Liquid Glass sheen, highlight band & micro-grain as the resting shell
+        // so live DWM Acrylic blur shows through seamlessly from rest → hold → drag → settle.
+        let fill_brush = renderer.vertical_gradient_brush(
+            y0,
+            y_bot,
+            tokens.shell_sheen_top,
+            tokens.shell_sheen_bottom,
+        )?;
+        renderer.rt.FillGeometry(&fill_geom, &fill_brush, None);
+
+        // Clip highlight band, grain texture, and all internal content to the exact liquid silhouette.
+        let mask_geom: windows::Win32::Graphics::Direct2D::ID2D1Geometry =
+            windows::core::Interface::cast(&fill_geom)?;
+        let mut params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+            contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: (x_l - left_tail).min(bx_l) - 2.0,
+                top: y0,
+                right: (x_r + right_tail).max(bx_r) + 2.0,
+                bottom: y_bot + 6.0,
+            },
+            geometricMask: std::mem::ManuallyDrop::new(Some(mask_geom)),
+            maskAntialiasMode: windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+        };
+        renderer.rt.PushLayer(&params, None);
+        if glass > 0.005 {
+            let hl_h = (h * 0.38).clamp(6.0, 140.0);
+            if let Ok(hl_brush) = renderer.vertical_gradient_brush(
+                y0,
+                y0 + hl_h,
+                tokens.shell_highlight_top,
+                tokens.shell_highlight_bottom,
+            ) {
+                renderer.rt.FillRectangle(
+                    &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                        left: (x_l - left_tail).min(bx_l) - 2.0,
+                        top: y0,
+                        right: (x_r + right_tail).max(bx_r) + 2.0,
+                        bottom: y0 + hl_h,
+                    },
+                    &hl_brush,
+                );
+            }
+            if glass > 0.15 {
+                if let Some(ref grain_brush) = renderer.noise_brush {
+                    renderer.rt.FillRectangle(
+                        &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: (x_l - left_tail).min(bx_l) - 2.0,
+                            top: y0,
+                            right: (x_r + right_tail).max(bx_r) + 2.0,
+                            bottom: y_bot + 6.0,
+                        },
+                        grain_brush,
+                    );
+                }
+            }
+        }
+        let res = draw_compact_notch(renderer, state, tokens, content_body, false);
+        renderer.rt.PopLayer();
+        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+        res
+    }
+}
+
+/// Floating Pill fluid drag: lifted, squash-and-stretched, banked gel droplet
+/// anchored to the top bezel by a whisper-thin elastic glass tether over a fading guide rail.
+#[allow(clippy::too_many_arguments)]
+fn draw_tethered_gel_shell(
+    renderer: &GlassRenderer,
+    state: &mut AppState,
+    tokens: &ThemeTokens,
+    body: RectF,
+    shell_top: f32,
+    monitor_rect: windows::Win32::Foundation::RECT,
+    dpi_scale: f32,
+    shell_screen_x: i32,
+    px_w: i32,
+    charge: f32,
+    flash: f32,
+) -> Result<()> {
+    let d = &state.notch_drag;
+    let oled = tokens.oled_t.clamp(0.0, 1.0);
+    let glass = 1.0 - oled;
+    let lift = d.lift.value.clamp(0.0, 1.2);
+    let stretch = d.stretch.value.clamp(-1.0, 1.0);
+    let angle = d.swing_angle.value.clamp(-0.14, 0.14);
+    let tether_a = d.tether_alpha.value.clamp(0.0, 1.0);
+    let guide_a = d.guide_alpha.value.clamp(0.0, 1.0);
+
+    let raw_morph = charge.max(if d.is_dragging() { 1.0 } else { lift }).clamp(0.0, 1.0);
+    let morph = raw_morph * raw_morph * (3.0 - 2.0 * raw_morph);
+    let cx = body.x + body.w * 0.5;
+    let cy = shell_top + body.h * 0.5 + lift * 2.5;
+    let scale_x = 1.0 + 0.038 * lift + 0.055 * stretch.abs() + 0.04 * flash;
+    let scale_y = 1.0 + 0.038 * lift - 0.035 * stretch.abs() + 0.04 * flash;
+    let draw_w = body.w * scale_x;
+    let draw_h = body.h * scale_y;
+    let pill_rect = RectF::new(cx - draw_w * 0.5, cy - draw_h * 0.5, draw_w, draw_h);
+    let resting_r = 8.0_f32.min(draw_h * 0.5);
+    let radius = resting_r + (draw_h * 0.5 - resting_r).max(0.0) * morph;
+
+    // 1. Subtle fading horizontal guide rail along resting pill center Y
+    if guide_a > 0.01 {
+        let rail_y = shell_top + body.h * 0.5;
+        let half_span = (px_w as f32 / dpi_scale) * 0.36;
+        let x0 = cx - half_span;
+        let x1 = cx + half_span;
+        let edge_c = rgba(255, 255, 255, 0.0);
+        let mid_c = rgba(255, 255, 255, guide_a * if oled > 0.5 { 0.12 } else { 0.18 });
+        if let Ok(rail_brush) = renderer.horizontal_fade_brush(x0, x1, edge_c, mid_c) {
+            unsafe {
+                renderer.rt.DrawLine(
+                    D2D_POINT_2F { x: x0, y: rail_y },
+                    D2D_POINT_2F { x: x1, y: rail_y },
+                    &rail_brush,
+                    1.0,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 2. Whisper-thin elastic glass tether from pill top center up to monitor top edge
+    if tether_a > 0.01 {
+        let top_y = (monitor_rect.top as f32 - (monitor_rect.top as f32)) + 0.0; // canvas y = 0 at top edge
+        let _ = shell_screen_x;
+        let anchor_x = cx + d.tether_anchor_dx.value;
+        let attach_x = cx + angle.sin() * (draw_h * 0.45);
+        let attach_y = pill_rect.y + 1.0;
+        let ctrl_y = (top_y + attach_y) * 0.5;
+        unsafe {
+            if let Ok(geom) = renderer.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F { x: anchor_x, y: top_y },
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F { x: anchor_x, y: ctrl_y * 0.8 },
+                        point2: D2D_POINT_2F { x: attach_x, y: ctrl_y * 1.1 },
+                        point3: D2D_POINT_2F { x: attach_x, y: attach_y },
+                    });
+                    sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        let t_col = lerp_color(
+                            rgba(255, 255, 255, 0.34 * tether_a * (0.65 + 0.35 * glass)),
+                            D2D1_COLOR_F { a: 0.42 * tether_a, ..tokens.accent },
+                            0.32,
+                        );
+                        let t_brush = renderer.solid_brush(t_col)?;
+                        renderer.rt.DrawGeometry(
+                            &geom,
+                            &t_brush,
+                            1.3,
+                            Some(&renderer.round_stroke),
+                        );
+                        // Tiny anchor bead on top screen edge
+                        renderer.rt.FillEllipse(
+                            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: anchor_x, y: top_y + 1.5 },
+                                radiusX: 2.2,
+                                radiusY: 1.6,
+                            },
+                            &t_brush,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Soft lifted drop shadow under the floating gel droplet
+    if lift > 0.02 {
+        renderer.draw_radial_glow(
+            cx - stretch * 5.0,
+            cy + 5.0 + lift * 4.0,
+            draw_w * 0.56,
+            draw_h * 0.72,
+            rgba(0, 0, 0, 0.34 * lift),
+            rgba(0, 0, 0, 0.0),
+        )?;
+    }
+
+    // 4. Banked, stretched gel droplet body + directional specular rim
+    let prev_mtx = renderer.push_scale_at(1.0, cx, cy);
+    let cos_a = angle.cos();
+    let sin_a = angle.sin();
+    let rot = windows::Foundation::Numerics::Matrix3x2 {
+        M11: cos_a,
+        M12: sin_a,
+        M21: -sin_a,
+        M22: cos_a,
+        M31: cx - cos_a * cx + sin_a * cy,
+        M32: cy - sin_a * cx - cos_a * cy,
+    };
+    let mut base_mtx = windows::Foundation::Numerics::Matrix3x2::default();
+    unsafe {
+        renderer.rt.GetTransform(&mut base_mtx);
+        let combined = windows::Foundation::Numerics::Matrix3x2 {
+            M11: rot.M11 * base_mtx.M11 + rot.M12 * base_mtx.M21,
+            M12: rot.M11 * base_mtx.M12 + rot.M12 * base_mtx.M22,
+            M21: rot.M21 * base_mtx.M11 + rot.M22 * base_mtx.M21,
+            M22: rot.M21 * base_mtx.M12 + rot.M22 * base_mtx.M22,
+            M31: rot.M31 * base_mtx.M11 + rot.M32 * base_mtx.M21 + base_mtx.M31,
+            M32: rot.M31 * base_mtx.M12 + rot.M32 * base_mtx.M22 + base_mtx.M32,
+        };
+        renderer.rt.SetTransform(&combined);
+    }
+
+    // Exact same smoked Liquid Glass sheen, highlight band & micro-grain as the resting shell
+    // so live DWM Acrylic blur shows through seamlessly from rest → hold → drag → settle.
+    let no_rim = rgba(0, 0, 0, 0.0);
+    let res = renderer
+        .draw_glass_card(
+            pill_rect,
+            radius,
+            tokens.shell_sheen_top,
+            tokens.shell_sheen_bottom,
+            no_rim,
+            no_rim,
+        )
+        .and_then(|_| {
+            let content_body = RectF::new(
+                cx - body.w * 0.5,
+                cy - body.h * 0.5,
+                body.w,
+                body.h,
+            );
+            let d2d_rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: pill_rect.x,
+                    top: pill_rect.y,
+                    right: pill_rect.x + pill_rect.w,
+                    bottom: pill_rect.y + pill_rect.h,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                if let Ok(rr_geom) = renderer.d2d_factory.CreateRoundedRectangleGeometry(&d2d_rr) {
+                    if let Ok(mask_geom) = windows::core::Interface::cast::<
+                        windows::Win32::Graphics::Direct2D::ID2D1Geometry,
+                    >(&rr_geom)
+                    {
+                        let mut params =
+                            windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+                                contentBounds: d2d_rr.rect,
+                                geometricMask: std::mem::ManuallyDrop::new(Some(mask_geom)),
+                                maskAntialiasMode:
+                                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform:
+                                    windows::Foundation::Numerics::Matrix3x2::identity(),
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(None),
+                                layerOptions:
+                                    windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+                            };
+                        renderer.rt.PushLayer(&params, None);
+                        if glass > 0.005 {
+                            let hl_h = (pill_rect.h * 0.38).clamp(6.0, 140.0);
+                            if let Ok(hl_brush) = renderer.vertical_gradient_brush(
+                                pill_rect.y,
+                                pill_rect.y + hl_h,
+                                tokens.shell_highlight_top,
+                                tokens.shell_highlight_bottom,
+                            ) {
+                                renderer.rt.FillRectangle(
+                                    &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                        left: pill_rect.x,
+                                        top: pill_rect.y,
+                                        right: pill_rect.x + pill_rect.w,
+                                        bottom: pill_rect.y + hl_h,
+                                    },
+                                    &hl_brush,
+                                );
+                            }
+                            if glass > 0.15 {
+                                if let Some(ref grain_brush) = renderer.noise_brush {
+                                    renderer.rt.FillRectangle(&d2d_rr.rect, grain_brush);
+                                }
+                            }
+                        }
+                        let inner_res =
+                            draw_compact_notch(renderer, state, tokens, content_body, false);
+                        renderer.rt.PopLayer();
+                        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                        return inner_res;
+                    }
+                }
+            }
+            draw_compact_notch(renderer, state, tokens, content_body, false)
+        });
+    renderer.restore_transform(prev_mtx);
+    res
 }
 
 #[cfg(test)]

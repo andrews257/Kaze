@@ -23,6 +23,7 @@ pub const CMD_VIS_SMART: u32 = 1003;
 pub const CMD_VIS_ALWAYS: u32 = 1004;
 pub const CMD_VIS_AUTOHIDE: u32 = 1005;
 pub const CMD_TOGGLE_STARTUP: u32 = 1006;
+pub const CMD_RESET_POSITION: u32 = 1007;
 pub const CMD_MON_FOLLOW: u32 = 1020;
 pub const CMD_MON_PRIMARY: u32 = 1021;
 pub const CMD_MON_PIN_BASE: u32 = 1030;
@@ -246,6 +247,14 @@ impl TrayIcon {
             }
 
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let reset_pos_label: Vec<u16> = "Reset notch to top center\0".encode_utf16().collect();
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_RESET_POSITION as usize,
+                PCWSTR(reset_pos_label.as_ptr()),
+            );
 
             append_check_item(
                 hmenu,
